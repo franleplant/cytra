@@ -240,7 +240,9 @@ became visible; delayed and retried messages wake the queue through the same
 alarm and `wake/` hints actors use. A message that fails `max_retries + 1`
 deliveries moves to `dead_letter_queue`, or is dropped with a log. A crashed
 owner's leases expire and the new owner redelivers them, with the attempt
-counted; `message.id` is stable across redeliveries.
+counted; `message.id` is stable across redeliveries. Messages sent to a queue
+that no deployment consumes wait in its cell; when a node loads a deployment
+that adds the consumer, it wakes the queue and they are delivered.
 
 `max_concurrency` (1 to 250) bounds the batches leased to the consumer and
 not yet settled, as on Cloudflare; unset, the bound is Cloudflare's cap of

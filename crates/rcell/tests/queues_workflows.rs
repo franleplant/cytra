@@ -321,6 +321,46 @@ async fn queue_never_delivers_twice_across_two_nodes() {
     b.node.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_delivers_messages_sent_before_its_consumer_was_deployed() {
+    // Version 1 produces to `jobs` but nobody consumes it.
+    let full: Value = serde_json::from_str(include_str!("../../../examples/queues-workflows/rcell.json")).unwrap();
+    let mut producer_only = full.clone();
+    producer_only["queues"]["consumers"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|c| c["queue"] != "jobs");
+    let fleet = Fleet::with_wasm(&app_wasm(), producer_only).await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+
+    for body in ["early-1", "early-2"] {
+        assert_eq!(req("POST", &a, "/send/JOBS", body).await.0, 202);
+    }
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(deliveries(&a, "jobs").await.is_empty(), "delivered with no consumer");
+    assert_eq!(queue_stats(&b, "jobs").await["messages"], 2);
+
+    // Version 2 adds the consumer: the waiting messages are delivered
+    // (they were stranded: the queue had cleared its alarm and nothing set
+    // it again).
+    let config: rcell::config::AppConfig = serde_json::from_value(full).unwrap();
+    let v = rcell::deploy::publish(&fleet.bucket, &fleet.engine, config, &app_wasm()).await.unwrap().version;
+    fleet.wait_version(&a, v).await;
+    fleet.wait_version(&b, v).await;
+    eventually("early messages delivered", Duration::from_secs(15), async || {
+        let by_body = attempts_by_body(&a, "jobs").await;
+        by_body.get("early-1") == Some(&vec![1]) && by_body.get("early-2") == Some(&vec![1])
+    })
+    .await;
+    eventually("queue drained", Duration::from_secs(10), async || {
+        queue_stats(&b, "jobs").await["messages"] == 0
+    })
+    .await;
+    a.node.shutdown().await;
+    b.node.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Workflows
 // ---------------------------------------------------------------------------

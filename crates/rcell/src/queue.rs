@@ -247,13 +247,22 @@ pub async fn event(
         }
         Event::Alarm => {
             let now = now_ms();
-            match engine::read_alarm(conn)? {
-                Some((at, _)) if at <= now => {}
+            match (engine::read_alarm(conn)?, &consumer) {
+                (Some((at, _)), _) if at <= now => {}
+                // Nothing scheduled, and a consumer: the kick a deployment
+                // that adds the consumer sends ([`deployment_loaded`]).
+                // Schedule the messages that waited for it; a due batch
+                // kicks the queue again once this is durable.
+                (None, Some(cons)) => {
+                    set_alarm(conn, next_wake(conn, cons, now)?)?;
+                    return Ok(Reply::Unit);
+                }
                 // Not due, or gone: a stale hint (the cell reconciles hints).
                 _ => return Ok(Reply::Unit),
             }
             let Some(cons) = consumer else {
-                // Nobody consumes this queue: messages wait for a consumer.
+                // Nobody consumes this queue: messages wait for a consumer,
+                // and the deployment that adds one wakes the queue.
                 set_alarm(conn, None)?;
                 return Ok(Reply::Unit);
             };
@@ -321,6 +330,19 @@ pub async fn event(
             Ok(Reply::Unit)
         }
         other => bail!("unexpected event for a queue: {other:?}"),
+    }
+}
+
+/// After a node loads deployment `app`: wake every queue that `app`
+/// consumes and `previous` (the deployment the node ran before, if any) did
+/// not. A queue without a consumer holds its messages with no alarm set;
+/// the kick makes it schedule them for the new consumer.
+pub fn deployment_loaded(node: &Arc<Node>, previous: Option<&crate::engine::LoadedApp>, app: &crate::engine::LoadedApp) {
+    for c in &app.config.queues.consumers {
+        if previous.is_some_and(|p| p.config.queue_consumer(&c.queue).is_some()) {
+            continue;
+        }
+        node.kick(Scope::Queue { name: c.queue.clone() });
     }
 }
 
