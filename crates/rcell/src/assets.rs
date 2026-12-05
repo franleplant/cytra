@@ -5,10 +5,18 @@
 //! size, content type, ETag) in the deployment record. A node answers a
 //! matching `GET` or `HEAD` before the worker runs (unless `run_worker_first`),
 //! fetching bodies from the bucket into a bounded in-memory cache.
+//!
+//! `_headers` and `_redirects` at the top of the directory are parsed at
+//! deploy time ([`rules`]) and stored in the manifest: redirects run before
+//! the file lookup, and header rules apply to every asset response, from
+//! the public listener and through the binding alike.
+
+pub mod rules;
 
 use crate::bucket::Bucket;
 use crate::config::{AssetsConfig, HtmlHandling, NotFoundHandling};
 use crate::types::{HttpReq, HttpResp};
+use rules::{HeaderRule, RedirectRule, Redirected};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -25,6 +33,12 @@ const RESERVED: &[&str] = &["/_headers", "/_redirects", "/.assetsignore"];
 pub struct AssetManifest {
     /// Keyed by the URL path, e.g. `/docs/index.html`.
     pub files: BTreeMap<String, AssetEntry>,
+    /// The parsed `_redirects`, in file order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<RedirectRule>,
+    /// The parsed `_headers`, in file order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<HeaderRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -85,17 +99,45 @@ pub fn collect(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(out)
 }
 
+/// Parse `_redirects` and `_headers` at the top of `dir`, when present.
+pub fn read_rules(dir: &Path) -> Result<(Vec<RedirectRule>, Vec<HeaderRule>)> {
+    let read = |name: &str| -> Result<Option<String>> {
+        let path = dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return Ok(None) };
+        if !meta.is_file() {
+            bail!("assets: {} is not a regular file", path.display());
+        }
+        if meta.len() > rules::MAX_FILE_BYTES as u64 {
+            bail!("assets: {name} is {} bytes; the limit is {}", meta.len(), rules::MAX_FILE_BYTES);
+        }
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(Some(text))
+    };
+    let redirects = match read("_redirects")? {
+        Some(t) => rules::parse_redirects(&t).context("assets: invalid _redirects")?,
+        None => Vec::new(),
+    };
+    let headers = match read("_headers")? {
+        Some(t) => rules::parse_headers(&t).context("assets: invalid _headers")?,
+        None => Vec::new(),
+    };
+    Ok((redirects, headers))
+}
+
 /// Upload the bodies the bucket does not hold yet and build the manifest.
+/// Invalid `_redirects` or `_headers` files fail before anything uploads.
 pub async fn upload(bucket: &Bucket, dir: &Path) -> Result<AssetManifest> {
+    let files = collect(dir)?;
+    let (redirects, headers) = read_rules(dir)?;
     let existing: HashSet<String> = bucket
         .list("deploy-assets/")
         .await?
         .into_iter()
         .map(|(k, _)| k)
         .collect();
-    let mut manifest = AssetManifest::default();
+    let mut manifest = AssetManifest { redirects, headers, ..Default::default() };
     let mut uploaded = 0usize;
-    for (url, path) in collect(dir)? {
+    for (url, path) in files {
         let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         if bytes.len() as u64 > MAX_FILE_BYTES {
             bail!(
@@ -119,7 +161,13 @@ pub async fn upload(bucket: &Bucket, dir: &Path) -> Result<AssetManifest> {
             },
         );
     }
-    tracing::info!(files = manifest.files.len(), uploaded, "assets uploaded");
+    tracing::info!(
+        files = manifest.files.len(),
+        uploaded,
+        redirects = manifest.redirects.len(),
+        header_rules = manifest.headers.len(),
+        "assets uploaded"
+    );
     Ok(manifest)
 }
 
@@ -256,6 +304,29 @@ pub fn not_found_fallback(m: &AssetManifest, handling: NotFoundHandling, path: &
     }
 }
 
+/// The host a request names, lowercase and without a port: the URL's own
+/// when it is absolute, otherwise the `Host` header.
+fn request_host(req: &HttpReq) -> Option<String> {
+    let authority = match req.url.find("://") {
+        Some(i) => {
+            let after = &req.url[i + 3..];
+            &after[..after.find(['/', '?', '#']).unwrap_or(after.len())]
+        }
+        None => header(req, "host")?,
+    };
+    let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split_once(']').map(|(h, _)| h).unwrap_or(v6)
+    } else {
+        authority
+            .rsplit_once(':')
+            .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(h, _)| h)
+            .unwrap_or(authority)
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
 /// The path and query of a request URL, which may be absolute.
 fn split_url(url: &str) -> (String, String) {
     let rest = match url.find("://") {
@@ -290,25 +361,34 @@ pub enum Caller {
 }
 
 /// What the router decided, before any body is read.
+#[derive(Debug, PartialEq, Eq)]
 enum Plan {
     Serve { path: String, status: u16 },
-    Redirect(String),
+    /// Answer `status` with this `Location`.
+    Redirect { status: u16, location: String },
     Pass,
     NotFound,
 }
 
-fn plan(cfg: &AssetsConfig, m: &AssetManifest, req: &HttpReq, caller: Caller) -> Plan {
+fn plan(cfg: &AssetsConfig, m: &AssetManifest, req: &HttpReq, host: Option<&str>, caller: Caller) -> Plan {
     let (path, query) = split_url(&req.url);
-    match resolve(m, cfg.html_handling, &path) {
+    // `_redirects` runs first, whether or not a file matches the path.
+    let (lookup, rewritten) = match rules::redirect(&m.redirects, host, &path) {
+        Some(Redirected::Location { status, location }) => return Plan::Redirect { status, location },
+        Some(Redirected::Rewrite(to)) => (to, true),
+        None => (path, false),
+    };
+    match resolve(m, cfg.html_handling, &lookup) {
         Resolved::Asset(p) => Plan::Serve { path: p, status: 200 },
-        Resolved::Redirect(to) => Plan::Redirect(format!("{to}{query}")),
+        Resolved::Redirect(to) => Plan::Redirect { status: 307, location: format!("{to}{query}") },
         Resolved::NotFound => {
             // With a worker, a public miss falls back only for a browser
             // navigation; everything else goes to the worker (Cloudflare's
-            // navigation-prefers-asset-serving behaviour).
+            // navigation-prefers-asset-serving behaviour). A 200 rewrite
+            // to a missing asset always falls back, as in celld.
             let navigation = header(req, "sec-fetch-mode").is_some_and(|v| v.eq_ignore_ascii_case("navigate"));
-            if caller == Caller::Binding || navigation {
-                if let Some((p, status)) = not_found_fallback(m, cfg.not_found_handling, &path) {
+            if caller == Caller::Binding || navigation || rewritten {
+                if let Some((p, status)) = not_found_fallback(m, cfg.not_found_handling, &lookup) {
                     return Plan::Serve { path: p, status };
                 }
             }
@@ -341,18 +421,21 @@ pub async fn serve(
             }),
         });
     }
-    let (path, status) = match plan(cfg, m, req, caller) {
+    let host = request_host(req);
+    let (path, status) = match plan(cfg, m, req, host.as_deref(), caller) {
         Plan::Pass => return Ok(None),
         Plan::NotFound => return Ok(Some(HttpResp::text(404, "not found"))),
-        Plan::Redirect(location) => {
+        Plan::Redirect { status, location } => {
             return Ok(Some(HttpResp {
-                status: 307,
+                status,
                 headers: vec![("location".into(), location)],
                 body: Vec::new(),
             }))
         }
         Plan::Serve { path, status } => (path, status),
     };
+    // Header rules match the requested path, not the file it resolved to.
+    let requested = split_url(&req.url).0;
     let entry = &m.files[&path];
     let mut headers = vec![
         ("etag".to_string(), entry.etag.clone()),
@@ -361,6 +444,7 @@ pub async fn serve(
     if let Some(ct) = &entry.content_type {
         headers.push(("content-type".into(), ct.clone()));
     }
+    rules::apply_headers(&m.headers, host.as_deref(), &requested, &mut headers);
     if status == 200 && header(req, "if-none-match").is_some_and(|v| etag_matches(v, &entry.etag)) {
         return Ok(Some(HttpResp { status: 304, headers, body: Vec::new() }));
     }
@@ -468,6 +552,8 @@ mod tests {
 
     fn manifest(paths: &[&str]) -> AssetManifest {
         AssetManifest {
+            redirects: Vec::new(),
+            headers: Vec::new(),
             files: paths
                 .iter()
                 .map(|p| {
@@ -514,6 +600,46 @@ mod tests {
             Some(("/index.html".into(), 200))
         );
         assert_eq!(not_found_fallback(&m, NotFoundHandling::None, "/x"), None);
+    }
+
+    #[test]
+    fn redirects_run_before_the_lookup() {
+        let mut m = manifest(&["/index.html", "/about.html", "/people/ana.html", "/404.html"]);
+        m.redirects = rules::parse_redirects(
+            "/about /index.html 301\n/u/:id /people/:id 200\n/gone/* /missing/:splat 200\n",
+        )
+        .unwrap();
+        let cfg = AssetsConfig {
+            directory: "public".into(),
+            binding: None,
+            not_found_handling: NotFoundHandling::NotFoundPage,
+            html_handling: HtmlHandling::AutoTrailingSlash,
+            run_worker_first: false,
+        };
+        let req = |url: &str| HttpReq { method: "GET".into(), url: url.into(), headers: vec![], body: vec![] };
+        let p = |url: &str| plan(&cfg, &m, &req(url), None, Caller::Public);
+        // A redirect wins although /about.html exists.
+        assert_eq!(p("/about?x=1"), Plan::Redirect { status: 301, location: "/index.html".into() });
+        // A 200 rewrite goes through html_handling to the file.
+        assert_eq!(p("/u/ana"), Plan::Serve { path: "/people/ana.html".into(), status: 200 });
+        // A rewrite to a missing asset gets the not-found page.
+        assert_eq!(p("/gone/x"), Plan::Serve { path: "/404.html".into(), status: 404 });
+        // No rule: the usual routing (a non-navigation miss is the worker's).
+        assert_eq!(p("/nope"), Plan::Pass);
+    }
+
+    #[test]
+    fn request_hosts() {
+        let req = |url: &str, host: Option<&str>| HttpReq {
+            method: "GET".into(),
+            url: url.into(),
+            headers: host.map(|h| vec![("Host".to_string(), h.to_string())]).unwrap_or_default(),
+            body: vec![],
+        };
+        assert_eq!(request_host(&req("/x", Some("Example.COM:8080"))).as_deref(), Some("example.com"));
+        assert_eq!(request_host(&req("https://a.example/x", Some("b.example"))).as_deref(), Some("a.example"));
+        assert_eq!(request_host(&req("http://[::1]:80/", None)).as_deref(), Some("::1"));
+        assert_eq!(request_host(&req("/x", None)), None);
     }
 
     #[test]

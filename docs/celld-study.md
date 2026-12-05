@@ -94,7 +94,7 @@ engine-independent and hard to get right: LTX replication.
 | KV namespace = a cell | same: a host-implemented cell with its own SQLite (`cell.rs::kv_event`) |
 | R2 binding in the fleet bucket | `r2/<bucket>/<key>` in the fleet bucket |
 | D1 database = a cell | same: `cells/d1/<db>/`, a host-implemented cell (`d1.rs`); `rcell d1` goes through a node's signed internal route |
-| Static assets, uploaded with the deployment | `deploy-assets/<sha256>` plus a manifest in `deploy/current.json`; memory cache instead of celld's disk cache (`assets.rs`) |
+| Static assets, uploaded with the deployment | `deploy-assets/<sha256>` plus a manifest in `deploy/current.json`, with `_headers` and `_redirects` parsed into it at deploy time (celld stores the raw files and parses them when a node loads the index); memory cache instead of celld's disk cache (`assets.rs`, `assets/rules.rs`) |
 | Queue = a cell, `queue(batch)` handler | same: cell `queue/<name>` holds the messages; the owner leases a batch durably, runs the worker's `queue` export, and settles it (`queue.rs`) |
 | Workflow instance = a cell, replayed `run()` | same: cell `workflow/<name>/<id>` holds params, status, step results and deadlines; one new step per replay, durable before the next (`workflow.rs`) |
 | `celld dev` with a local store | `rcell dev` with an embedded S3 server (`crates/local-s3`) |
@@ -158,11 +158,11 @@ These are honest gaps relative to celld, roughly in order of importance:
    the process's resident set; placement does not yet weigh restore cost.
 4. **Platform surface.** No containers, dynamic workers, or outbound
    WebSocket client (a worker or actor cannot dial a WebSocket server).
-   Static assets have no `_headers` / `_redirects` files, no `Range`
-   requests, no route-pattern form of `run_worker_first`, and no asset-only
-   deployments (a component is required). D1 has no `withSession()`,
-   `dump()`, or `migrations list`. Queues lack message
-   retention limits, pull consumers and the HTTP API. Workflows lack
+   Static assets have no `Range` requests, no route-pattern form of
+   `run_worker_first`, and no asset-only deployments (a component is
+   required). D1 has no `withSession()`, `dump()`, or `migrations list`.
+   Queues lack message retention limits, pull consumers and the HTTP API.
+   Workflows lack
    `waitForEvent`/`sendEvent`, `restart`, `createBatch`, per-step timeouts,
    retention, and instance deletion; a step that exhausts its retries errors
    the instance instead of returning the error to `run`.

@@ -164,6 +164,133 @@ async fn not_found_page_html_none_and_run_worker_first() {
     n.node.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn headers_and_redirects_files() {
+    let fleet = TestFleet::start().await;
+    deploy(&fleet, serde_json::json!({})).await;
+    let n = fleet.node("a", |_| {}).await;
+
+    // Both files are parsed into the deployment record and never served.
+    let (dep, _) = fleet
+        .bucket
+        .get_json::<rcell::node::Deployment>("deploy/current.json")
+        .await
+        .unwrap()
+        .unwrap();
+    let manifest = dep.assets.unwrap();
+    assert_eq!(manifest.redirects.len(), 6);
+    assert_eq!(manifest.redirects[3].from.source(), "/blog/*");
+    assert_eq!(manifest.headers.len(), 5);
+    assert!(!manifest.files.contains_key("/_headers") && !manifest.files.contains_key("/_redirects"));
+    assert_eq!(send("GET", &n, "/_redirects", &[], "").await.body, "worker: /_redirects");
+
+    // Redirects, first match wins, before any file lookup.
+    for (from, status, to) in [
+        ("/home", 301, "/"),
+        ("/old-about", 308, "/about"),
+        ("/blog/featured", 303, "/about"),
+        ("/blog/2024/notes", 302, "/docs/2024/notes"),
+        ("/source", 307, "https://example.com/rcell"),
+    ] {
+        let r = send("GET", &n, from, &[], "").await;
+        assert_eq!((r.status, r.header("location")), (status, Some(to)), "{from}");
+        assert_eq!(r.header("x-content-type-options"), None, "{from}: headers apply to assets only");
+    }
+    // A 200 rule serves another asset under the requested URL.
+    let r = send("GET", &n, "/people/ana", &[], "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, file("about.html").as_str()));
+    assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
+    // A non-GET still goes to the worker.
+    assert_eq!(send("POST", &n, "/home", &[], "").await.body, "worker: /home");
+
+    // Header rules: every match applies, in order.
+    let r = send("GET", &n, "/app.js", &[], "").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("cache-control"), Some("public, max-age=31536000, immutable"));
+    assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
+    let etag = r.header("etag").unwrap().to_string();
+    let r = send("GET", &n, "/app.js", &[("if-none-match", &etag)], "").await;
+    assert_eq!(r.status, 304);
+    assert_eq!(r.header("cache-control"), Some("public, max-age=31536000, immutable"));
+    let r = send("GET", &n, "/style.css", &[], "").await;
+    assert_eq!(r.header("cache-control"), Some("public, max-age=0, must-revalidate"));
+    assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(r.header("x-section"), None);
+    let r = send("GET", &n, "/docs/", &[], "").await;
+    assert_eq!(r.body, file("docs/index.html"));
+    assert_eq!((r.header("x-section"), r.header("x-robots-tag")), (Some("docs"), Some("noindex")));
+    assert_eq!(r.header("x-doc-page"), None);
+    // `/docs/404` serves docs/404.html; the later rule removes a header and
+    // substitutes its placeholder.
+    let r = send("GET", &n, "/docs/404", &[], "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, file("docs/404.html").as_str()));
+    assert_eq!((r.header("x-section"), r.header("x-robots-tag")), (Some("docs"), None));
+    assert_eq!(r.header("x-doc-page"), Some("404"));
+    // A rule on an absolute URL matches the request's host.
+    let r = send("GET", &n, "/style.css", &[("host", "acme.rcell.test:8080")], "").await;
+    assert_eq!(r.header("x-tenant"), Some("acme"));
+    assert_eq!(send("GET", &n, "/style.css", &[], "").await.header("x-tenant"), None);
+    // Rules match the requested path: a not-found fallback gets them too.
+    let r = send("GET", &n, "/docs/nowhere/deep", &[NAVIGATE], "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, file("index.html").as_str()));
+    assert_eq!(r.header("x-section"), Some("docs"));
+
+    // The ASSETS binding applies both files too.
+    let r = send("GET", &n, "/api/asset?path=/app.js", &[], "").await;
+    assert_eq!((r.status, r.header("x-via")), (200, Some("binding")));
+    assert_eq!(r.header("cache-control"), Some("public, max-age=31536000, immutable"));
+    let r = send("GET", &n, "/api/asset?path=/blog/a", &[], "").await;
+    assert_eq!((r.status, r.header("location")), (302, Some("/docs/a")));
+    let r = send("GET", &n, "/api/asset?path=/people/bo", &[], "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, file("about.html").as_str()));
+    let r = send("GET", &n, "/api/asset?path=https://globex.rcell.test/style.css", &[], "").await;
+    assert_eq!(r.header("x-tenant"), Some("globex"));
+
+    // With run_worker_first the public listener leaves everything to the
+    // worker; the binding still redirects.
+    let v = deploy(&fleet, serde_json::json!({ "run_worker_first": true })).await;
+    fleet.wait_version(&n, v).await;
+    assert_eq!(send("GET", &n, "/home", &[], "").await.body, "worker: /home");
+    let r = send("GET", &n, "/api/asset?path=/home", &[], "").await;
+    assert_eq!((r.status, r.header("location")), (301, Some("/")));
+    n.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_rule_files_stop_the_deployment() {
+    let fleet = TestFleet::start().await;
+    let v1 = deploy(&fleet, serde_json::json!({})).await;
+    let wasm = common::example_wasm(APP);
+    let cfg: AppConfig =
+        serde_json::from_str(&std::fs::read_to_string(example_dir(APP).join("rcell.json")).unwrap()).unwrap();
+    for (name, text, want) in [
+        ("_redirects", "/ok / 301\n/bad /x 404\n", "_redirects line 2"),
+        ("_redirects", "/a https://example.com 200\n", "local destination"),
+        ("_redirects", "/a/*/* /b\n", "one splat"),
+        ("_headers", "  X-Orphan: 1\n", "_headers line 1"),
+        ("_headers", "/*\n  Content-Length: 1\n", "cannot change content-length"),
+        ("_headers", "/*\n  No Colon\n", "_headers line 2"),
+    ] {
+        let dir = std::env::temp_dir().join(format!("rcell-bad-rules-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        std::fs::write(dir.join("public/index.html"), "hi").unwrap();
+        std::fs::write(dir.join("public").join(name), text).unwrap();
+        let err = rcell::deploy::publish_app(&fleet.bucket, &fleet.engine, cfg.clone(), &dir.join("rcell.json"), &wasm)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains(want), "{name} {text:?}: {err}");
+    }
+    // Nothing was published.
+    let (dep, _) = fleet
+        .bucket
+        .get_json::<rcell::node::Deployment>("deploy/current.json")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dep.version, v1);
+}
+
 async fn d1(fleet: &TestFleet, sql: &str) -> Vec<rcell::types::D1Result> {
     match rcell::d1::admin_dispatch(&fleet.bucket, "main", D1Op::Exec { sql: sql.into() }).await.unwrap() {
         Reply::D1Results { results } => results,

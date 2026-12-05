@@ -145,7 +145,7 @@ The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 | KV | `Kv::new("BINDING")`; each namespace is itself a replicated cell |
 | R2 | `Bucket::new("BINDING")`; objects stored directly in the fleet bucket |
 | D1 | `D1::new("DB").prepare(sql).bind(params![..]).all()/first()/run()`, `batch(..)` (one transaction), `exec(sql)`; each database is a replicated cell with one owner, reads never upload |
-| Static assets | `assets.directory` served by every node before the worker (ETag/304, `html_handling`, `not_found_handling`, `run_worker_first`); `Assets::new("ASSETS").fetch(req)` from the worker |
+| Static assets | `assets.directory` served by every node before the worker (ETag/304, `html_handling`, `not_found_handling`, `run_worker_first`, `_headers` and `_redirects` files); `Assets::new("ASSETS").fetch(req)` from the worker |
 | Cron | `triggers.crons`, run once per occurrence across the fleet (5 or 6 fields) |
 | WebSockets | an actor accepts an upgrade (`websocket::accept(tags)` + `Response::websocket`); messages and closes arrive as events (`websocket_message`, `websocket_close`, `websocket_error`); `ws.send`/`ws.close`, `websocket::all(tag)`, per-connection attachments; hibernatable: the actor may be evicted or fail over while connections stay open |
 | Streams | `stream::request_body()` reads a request incrementally, `stream::respond()` writes a response as it is produced, `stub.fetch_streaming()` and `stream::fetch()` stream both ways, `StreamedResponse::respond()` proxies without copying |
@@ -270,6 +270,44 @@ up, `auto-trailing-slash` maps `/about` to `about.html` and `/docs/` to
 `not_found_handling` applies to browser navigations (`Sec-Fetch-Mode:
 navigate`) while other misses go to the worker; through the binding it always
 applies.
+
+`_redirects` and `_headers` at the top of the asset directory follow
+Cloudflare's syntax. `rcell deploy` parses them, stores the rules in the
+manifest, and refuses an invalid file with its line number. Patterns are
+paths with `:placeholder`s (one segment) and one `*` splat (captured as
+`:splat`); destinations and header values substitute them.
+
+```text
+# _redirects: <from> <to> [status], the first matching line wins
+/home             /                  301
+/blog/*           /docs/:splat
+/people/:name     /about             200
+```
+
+```text
+# _headers: a pattern, then indented headers to add or `! Name` to remove
+/app.js
+  Cache-Control: public, max-age=31536000, immutable
+/docs/*
+  X-Robots-Tag: noindex
+https://:tenant.example.com/*
+  X-Tenant: :tenant
+```
+
+Redirects run before the file lookup, even when a file matches. Status 301,
+302 (the default), 303, 307 and 308 answer with the destination as
+`Location` (the request's query string is not appended); 200 serves the asset
+at a local destination under the original URL, and a missing destination gets
+`not_found_handling`. Every matching `_headers` rule applies, in file order,
+to asset responses (including 304s and not-found fallbacks, matched against
+the requested path), never to redirects or to worker responses. The first
+rule that sets a header replaces its default value, and later ones append to
+it with `, `. Limits follow Cloudflare: 2,000 static and 100 dynamic
+redirects, 1,000 characters per redirect line, 100 header rules, 2,000
+characters per header line; each file is at most 100 KiB, and a rule cannot
+change `connection`, `content-length` or `transfer-encoding`. With
+`run_worker_first`, both files apply only to requests made through the
+binding.
 
 `rcell d1` finds a live node through the leases in the bucket and sends the
 SQL to its internal listener, signed with the fleet secret; the node routes it

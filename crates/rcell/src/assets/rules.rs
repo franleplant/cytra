@@ -1,0 +1,597 @@
+//! `_headers` and `_redirects`, Cloudflare's static-asset rule files.
+//!
+//! Both are parsed by `rcell deploy` and stored, parsed, in the asset
+//! manifest; an invalid file stops the deployment. A rule's URL pattern is a
+//! path that may hold `:placeholder`s (one path segment each) and one `*`
+//! splat (anything, `/` included), captured as `:splat`. A `_headers`
+//! pattern may also be an absolute `https://` URL whose host takes the same
+//! syntax. Values and destinations substitute the captures.
+//!
+//! - `_redirects`: `<from> <to> [status]` per line, first match wins.
+//!   301, 302 (the default), 303, 307 and 308 answer with a `Location`;
+//!   200 serves the asset at the local path `to` under the original URL.
+//! - `_headers`: a pattern line, then indented `Name: value` lines that add
+//!   a header and `! Name` lines that remove one. Every matching rule
+//!   applies, in order; a header set by several rules is joined with `, `.
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// The largest `_headers` or `_redirects` file accepted.
+pub const MAX_FILE_BYTES: usize = 100 * 1024;
+/// Cloudflare's `_headers` limits.
+pub const MAX_HEADER_RULES: usize = 100;
+pub const MAX_HEADER_LINE: usize = 2_000;
+/// Cloudflare's `_redirects` limits.
+pub const MAX_STATIC_REDIRECTS: usize = 2_000;
+pub const MAX_DYNAMIC_REDIRECTS: usize = 100;
+pub const MAX_REDIRECT_LINE: usize = 1_000;
+
+/// Headers a rule may not touch: the transport owns them.
+const PROTECTED: &[&str] = &["connection", "content-length", "transfer-encoding"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Lit(String),
+    Param(String),
+    Splat,
+}
+
+/// A compiled URL pattern. It is stored as its source text and compiled
+/// again when a deployment record is read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Pattern {
+    source: String,
+    host: Option<Vec<Token>>,
+    path: Vec<Token>,
+}
+
+impl TryFrom<String> for Pattern {
+    type Error = anyhow::Error;
+    fn try_from(s: String) -> Result<Self> {
+        Pattern::parse(&s, true)
+    }
+}
+
+impl From<Pattern> for String {
+    fn from(p: Pattern) -> String {
+        p.source
+    }
+}
+
+/// Captured values by name (`splat` for `*`).
+pub type Captures = HashMap<String, String>;
+
+impl Pattern {
+    /// Parse a pattern; `allow_host` admits an absolute `https://` URL.
+    pub fn parse(source: &str, allow_host: bool) -> Result<Pattern> {
+        let mut names = Vec::new();
+        let (host, path) = if let Some(rest) = source.strip_prefix("https://") {
+            if !allow_host {
+                bail!("a source must be a path starting with '/', not an absolute URL");
+            }
+            let (host, path) = match rest.find('/') {
+                Some(i) => (&rest[..i], &rest[i..]),
+                None => (rest, "/"),
+            };
+            if host.is_empty() || host.contains(['?', '#', '@']) || host.rsplit_once(':').is_some_and(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())) {
+                bail!("an absolute pattern needs a host without a port, user, query or fragment");
+            }
+            (Some(tokens(&host.to_ascii_lowercase(), &mut names)?), path)
+        } else if source.starts_with('/') {
+            (None, source)
+        } else {
+            bail!("a pattern must start with '/' or 'https://'");
+        };
+        if path.contains(['?', '#']) {
+            bail!("a pattern cannot hold a query or a fragment");
+        }
+        Ok(Pattern { source: source.to_string(), host, path: tokens(path, &mut names)? })
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Whether the pattern has a splat or a placeholder.
+    pub fn is_dynamic(&self) -> bool {
+        self.host.is_some() || self.path.iter().any(|t| !matches!(t, Token::Lit(_)))
+    }
+
+    /// The captures when `host` (lowercase, no port) and `path` (decoded)
+    /// match.
+    pub fn matches(&self, host: Option<&str>, path: &str) -> Option<Captures> {
+        let mut caps = Vec::new();
+        if let Some(h) = &self.host {
+            if !match_tokens(h, host?, '.', &mut caps) {
+                return None;
+            }
+        }
+        if !match_tokens(&self.path, path, '/', &mut caps) {
+            return None;
+        }
+        Some(caps.into_iter().collect())
+    }
+}
+
+fn is_name_start(c: char) -> bool {
+    c.is_ascii_alphabetic()
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn tokens(s: &str, names: &mut Vec<String>) -> Result<Vec<Token>> {
+    let mut out = Vec::new();
+    let mut lit = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        let token = if c == '*' {
+            Some(("splat".to_string(), Token::Splat))
+        } else if c == ':' && chars.peek().copied().is_some_and(is_name_start) {
+            let mut name = String::new();
+            while let Some(&n) = chars.peek().filter(|n| is_name_char(**n)) {
+                name.push(n);
+                chars.next();
+            }
+            Some((name.clone(), Token::Param(name)))
+        } else {
+            lit.push(c);
+            None
+        };
+        if let Some((name, token)) = token {
+            if names.contains(&name) {
+                bail!(if token == Token::Splat || name == "splat" {
+                    "a pattern may hold only one splat".to_string()
+                } else {
+                    format!("placeholder :{name} appears twice")
+                });
+            }
+            names.push(name);
+            if !lit.is_empty() {
+                out.push(Token::Lit(std::mem::take(&mut lit)));
+            }
+            out.push(token);
+        }
+    }
+    if !lit.is_empty() {
+        out.push(Token::Lit(lit));
+    }
+    Ok(out)
+}
+
+/// Backtracking match: a placeholder takes one or more characters other
+/// than `delim`, a splat takes any, both as many as the rest allows.
+fn match_tokens(tokens: &[Token], s: &str, delim: char, caps: &mut Vec<(String, String)>) -> bool {
+    let Some((first, rest)) = tokens.split_first() else { return s.is_empty() };
+    let (name, min, max) = match first {
+        Token::Lit(l) => {
+            return s.strip_prefix(l.as_str()).is_some_and(|r| match_tokens(rest, r, delim, caps));
+        }
+        Token::Param(n) => (n.as_str(), 1, s.find(delim).unwrap_or(s.len())),
+        Token::Splat => ("splat", 0, s.len()),
+    };
+    for end in (min..=max).rev() {
+        if !s.is_char_boundary(end) {
+            continue;
+        }
+        caps.push((name.to_string(), s[..end].to_string()));
+        if match_tokens(rest, &s[end..], delim, caps) {
+            return true;
+        }
+        caps.pop();
+    }
+    false
+}
+
+/// Replace each `:name` in `template` by its capture; unknown names stay.
+pub fn substitute(template: &str, caps: &Captures) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != ':' || !chars.peek().copied().is_some_and(is_name_start) {
+            out.push(c);
+            continue;
+        }
+        let mut name = String::new();
+        while let Some(&n) = chars.peek().filter(|n| is_name_char(**n)) {
+            name.push(n);
+            chars.next();
+        }
+        match caps.get(&name) {
+            Some(v) => out.push_str(v),
+            None => {
+                out.push(':');
+                out.push_str(&name);
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// _redirects
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedirectRule {
+    pub from: Pattern,
+    pub to: String,
+    pub status: u16,
+}
+
+/// What the first matching `_redirects` rule asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Redirected {
+    /// Answer `status` with this `Location`.
+    Location { status: u16, location: String },
+    /// Serve the asset at this path (status 200).
+    Rewrite(String),
+}
+
+pub fn parse_redirects(text: &str) -> Result<Vec<RedirectRule>> {
+    if text.len() > MAX_FILE_BYTES {
+        bail!("_redirects is {} bytes; the limit is {MAX_FILE_BYTES}", text.len());
+    }
+    let mut rules = Vec::new();
+    let (mut statics, mut dynamics) = (0usize, 0usize);
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let rule = parse_redirect(line).with_context(|| format!("_redirects line {n}: {line:?}"))?;
+        if rule.from.is_dynamic() {
+            dynamics += 1;
+        } else {
+            statics += 1;
+        }
+        if statics > MAX_STATIC_REDIRECTS {
+            bail!("_redirects line {n}: more than {MAX_STATIC_REDIRECTS} static rules");
+        }
+        if dynamics > MAX_DYNAMIC_REDIRECTS {
+            bail!("_redirects line {n}: more than {MAX_DYNAMIC_REDIRECTS} dynamic rules (with a splat or a placeholder)");
+        }
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
+fn parse_redirect(line: &str) -> Result<RedirectRule> {
+    if line.len() > MAX_REDIRECT_LINE {
+        bail!("the line is longer than {MAX_REDIRECT_LINE} characters");
+    }
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let (from, to, status) = match parts[..] {
+        [from, to] => (from, to, 302),
+        [from, to, status] => {
+            let status = status.parse().map_err(|_| anyhow!("status {status:?} is not a number"))?;
+            (from, to, status)
+        }
+        _ => bail!("expected `<from> <to> [status]`"),
+    };
+    if ![200, 301, 302, 303, 307, 308].contains(&status) {
+        bail!("status {status} is not one of 200, 301, 302, 303, 307, 308");
+    }
+    let from = Pattern::parse(from, false)?;
+    let local = to.starts_with('/');
+    if status == 200 && !local {
+        bail!("a 200 rewrite needs a local destination starting with '/'");
+    }
+    if !local && !is_http_url(to) {
+        bail!("the destination must start with '/' or be an http(s) URL");
+    }
+    Ok(RedirectRule { from, to: to.to_string(), status })
+}
+
+fn is_http_url(s: &str) -> bool {
+    let rest = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://"));
+    rest.is_some_and(|r| {
+        let host = &r[..r.find(['/', '?', '#']).unwrap_or(r.len())];
+        !host.is_empty()
+    })
+}
+
+/// The first rule matching `path`, applied.
+pub fn redirect(rules: &[RedirectRule], host: Option<&str>, path: &str) -> Option<Redirected> {
+    rules.iter().find_map(|r| {
+        let caps = r.from.matches(host, path)?;
+        let to = substitute(&r.to, &caps);
+        Some(if r.status == 200 {
+            let end = to.find(['?', '#']).unwrap_or(to.len());
+            Redirected::Rewrite(to[..end].to_string())
+        } else {
+            Redirected::Location { status: r.status, location: to }
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// _headers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderRule {
+    pub pattern: Pattern,
+    pub ops: Vec<HeaderOp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeaderOp {
+    /// Add `name: value` (lowercase name; the value may use captures).
+    Set { name: String, value: String },
+    /// `! Name`: remove the header.
+    Remove { name: String },
+}
+
+pub fn parse_headers(text: &str) -> Result<Vec<HeaderRule>> {
+    if text.len() > MAX_FILE_BYTES {
+        bail!("_headers is {} bytes; the limit is {MAX_FILE_BYTES}", text.len());
+    }
+    let mut rules: Vec<HeaderRule> = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let n = i + 1;
+        let ctx = || format!("_headers line {n}: {:?}", raw.trim());
+        if raw.len() > MAX_HEADER_LINE {
+            bail!("_headers line {n}: longer than {MAX_HEADER_LINE} characters");
+        }
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !raw.starts_with(char::is_whitespace) {
+            if rules.len() >= MAX_HEADER_RULES {
+                bail!("_headers line {n}: more than {MAX_HEADER_RULES} rules");
+            }
+            let pattern = Pattern::parse(line, true).with_context(ctx)?;
+            rules.push(HeaderRule { pattern, ops: Vec::new() });
+            continue;
+        }
+        let rule = rules
+            .last_mut()
+            .ok_or_else(|| anyhow!("a header line must follow an unindented URL pattern"))
+            .with_context(ctx)?;
+        let op = if let Some(name) = line.strip_prefix('!') {
+            HeaderOp::Remove { name: header_name(name).with_context(ctx)? }
+        } else {
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| anyhow!("expected `Name: value` or `! Name`"))
+                .with_context(ctx)?;
+            let value = value.trim();
+            if value.chars().any(|c| c.is_control() && c != '\t') {
+                return Err(anyhow!("the value holds a control character")).with_context(ctx);
+            }
+            HeaderOp::Set { name: header_name(name).with_context(ctx)?, value: value.to_string() }
+        };
+        rule.ops.push(op);
+    }
+    Ok(rules)
+}
+
+fn header_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    let token = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+    if name.is_empty() || !name.chars().all(token) {
+        bail!("{name:?} is not a valid header name");
+    }
+    let name = name.to_ascii_lowercase();
+    if PROTECTED.contains(&name.as_str()) {
+        bail!("a rule cannot change {name}");
+    }
+    Ok(name)
+}
+
+/// Apply every rule matching the request (`host`, decoded `path`) to a
+/// response's headers. The first rule that sets a header replaces the
+/// default value; later ones append to it.
+pub fn apply_headers(rules: &[HeaderRule], host: Option<&str>, path: &str, headers: &mut Vec<(String, String)>) {
+    let mut touched: Vec<String> = Vec::new();
+    for rule in rules {
+        let Some(caps) = rule.pattern.matches(host, path) else { continue };
+        for op in &rule.ops {
+            match op {
+                HeaderOp::Remove { name } => {
+                    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                    if !touched.contains(name) {
+                        touched.push(name.clone());
+                    }
+                }
+                HeaderOp::Set { name, value } => {
+                    let value = substitute(value, &caps);
+                    if !touched.contains(name) {
+                        touched.push(name.clone());
+                        headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                    }
+                    match headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                        Some((_, v)) => {
+                            v.push_str(", ");
+                            v.push_str(&value);
+                        }
+                        None => headers.push((name.clone(), value)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(p: &str, path: &str) -> Option<Vec<(String, String)>> {
+        let mut v: Vec<_> = Pattern::parse(p, true).unwrap().matches(None, path)?.into_iter().collect();
+        v.sort();
+        Some(v)
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn patterns_match_splats_and_placeholders() {
+        assert_eq!(caps("/about", "/about"), Some(vec![]));
+        assert_eq!(caps("/about", "/about/"), None);
+        assert_eq!(caps("/blog/*", "/blog/a/b"), Some(pairs(&[("splat", "a/b")])));
+        assert_eq!(caps("/blog/*", "/blog/"), Some(pairs(&[("splat", "")])));
+        assert_eq!(caps("/blog/*", "/blog"), None);
+        assert_eq!(caps("/*", "/x.css"), Some(pairs(&[("splat", "x.css")])));
+        assert_eq!(
+            caps("/u/:id/posts/:post", "/u/7/posts/hello"),
+            Some(pairs(&[("id", "7"), ("post", "hello")]))
+        );
+        // A placeholder is one non-empty segment.
+        assert_eq!(caps("/u/:id", "/u/7/8"), None);
+        assert_eq!(caps("/u/:id", "/u/"), None);
+        assert_eq!(caps("/*.js", "/a/b.js"), Some(pairs(&[("splat", "a/b")])));
+        assert_eq!(caps("/:name.html", "/x.y.html"), Some(pairs(&[("name", "x.y")])));
+        assert_eq!(caps("/:a/*", "/x/y/z"), Some(pairs(&[("a", "x"), ("splat", "y/z")])));
+
+        let host = Pattern::parse("https://:sub.example.com/*", true).unwrap();
+        let m = host.matches(Some("blog.example.com"), "/p").unwrap();
+        assert_eq!((m["sub"].as_str(), m["splat"].as_str()), ("blog", "p"));
+        assert!(host.matches(Some("example.com"), "/p").is_none());
+        assert!(host.matches(None, "/p").is_none());
+
+        for bad in ["about", "/a/*/*", "/:x/:x", "/*/:splat", "/a?x=1", "https://h:8080/", "http://h/x"] {
+            assert!(Pattern::parse(bad, true).is_err(), "{bad}");
+        }
+        assert!(Pattern::parse("https://h/x", false).is_err());
+    }
+
+    #[test]
+    fn substitution() {
+        let c: Captures = [("splat".to_string(), "a/b".to_string()), ("id".to_string(), "7".to_string())].into();
+        assert_eq!(substitute("/new/:splat?u=:id", &c), "/new/a/b?u=7");
+        assert_eq!(substitute("/x/:unknown/:", &c), "/x/:unknown/:");
+        assert_eq!(substitute("https://h.example/:id", &c), "https://h.example/7");
+    }
+
+    #[test]
+    fn redirects_parse_and_first_match_wins() {
+        let rules = parse_redirects(
+            "# comment\n\
+             /home / 301\n\
+             /old /new\n\
+             /blog/* /posts/:splat 308\n\
+             /u/:id/profile /people/:id 200\n\
+             /blog/special /nope 301\n\
+             /ext https://example.com/x 302\n\
+             \n",
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 6);
+        assert_eq!(rules[1].status, 302, "302 is the default");
+        let r = |p| redirect(&rules, None, p);
+        assert_eq!(r("/home"), Some(Redirected::Location { status: 301, location: "/".into() }));
+        assert_eq!(r("/old"), Some(Redirected::Location { status: 302, location: "/new".into() }));
+        assert_eq!(r("/blog/special"), Some(Redirected::Location { status: 308, location: "/posts/special".into() }));
+        assert_eq!(r("/u/ana/profile"), Some(Redirected::Rewrite("/people/ana".into())));
+        assert_eq!(r("/ext"), Some(Redirected::Location { status: 302, location: "https://example.com/x".into() }));
+        assert_eq!(r("/other"), None);
+    }
+
+    #[test]
+    fn redirects_reject_invalid_lines() {
+        for (bad, why) in [
+            ("/a", "expected"),
+            ("/a /b 301 extra", "expected"),
+            ("/a /b 404", "not one of"),
+            ("/a /b abc", "not a number"),
+            ("/a https://x.example/ 200", "local destination"),
+            ("/a ftp://x 301", "destination"),
+            ("a /b", "start with"),
+            ("https://h.example/a /b", "absolute URL"),
+            ("/a/*/* /b", "one splat"),
+        ] {
+            let e = format!("{:#}", parse_redirects(&format!("# x\n{bad}\n")).unwrap_err());
+            assert!(e.contains("line 2") && e.contains(why), "{bad}: {e}");
+        }
+        let long = format!("/{} /b", "a".repeat(MAX_REDIRECT_LINE));
+        assert!(parse_redirects(&long).is_err());
+    }
+
+    #[test]
+    fn redirect_limits() {
+        let statics: String = (0..MAX_STATIC_REDIRECTS).map(|i| format!("/s{i} /t\n")).collect();
+        let dynamics: String = (0..MAX_DYNAMIC_REDIRECTS).map(|i| format!("/d{i}/* /t\n")).collect();
+        let ok = format!("{statics}{dynamics}");
+        assert_eq!(parse_redirects(&ok).unwrap().len(), MAX_STATIC_REDIRECTS + MAX_DYNAMIC_REDIRECTS);
+        let e = parse_redirects(&format!("{dynamics}/x/* /t\n")).unwrap_err().to_string();
+        assert!(e.contains("dynamic"), "{e}");
+        let e = parse_redirects(&format!("{statics}/x /t\n")).unwrap_err().to_string();
+        assert!(e.contains("static"), "{e}");
+    }
+
+    #[test]
+    fn headers_parse_and_apply() {
+        let rules = parse_headers(
+            "# all files\n\
+             /*\n  X-Frame-Options: DENY\n  X-Robots-Tag: noindex\n\
+             \n\
+             /assets/*\n  Cache-Control: public, max-age=31536000, immutable\n  ! X-Robots-Tag\n\
+             /u/:id\n  X-User: :id\n  Link: </a.css>; rel=preload\n\
+             /*\n  Link: </b.js>; rel=preload\n",
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[1].ops[1], HeaderOp::Remove { name: "x-robots-tag".into() });
+
+        let base = || pairs(&[("etag", "\"e\""), ("cache-control", "public, max-age=0, must-revalidate")]);
+        let mut h = base();
+        apply_headers(&rules, None, "/assets/app.js", &mut h);
+        let get = |h: &[(String, String)], k: &str| h.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get(&h, "cache-control").as_deref(), Some("public, max-age=31536000, immutable"));
+        assert_eq!(get(&h, "x-frame-options").as_deref(), Some("DENY"));
+        assert_eq!(get(&h, "x-robots-tag"), None, "removed by the later rule");
+        assert_eq!(get(&h, "etag").as_deref(), Some("\"e\""));
+
+        let mut h = base();
+        apply_headers(&rules, None, "/u/7", &mut h);
+        assert_eq!(get(&h, "x-user").as_deref(), Some("7"));
+        assert_eq!(get(&h, "link").as_deref(), Some("</a.css>; rel=preload, </b.js>; rel=preload"));
+        assert_eq!(get(&h, "cache-control").as_deref(), Some("public, max-age=0, must-revalidate"));
+
+        let host = parse_headers("https://:s.example.com/*\n  X-Site: :s\n").unwrap();
+        let mut h = Vec::new();
+        apply_headers(&host, Some("docs.example.com"), "/x", &mut h);
+        assert_eq!(h, pairs(&[("x-site", "docs")]));
+    }
+
+    #[test]
+    fn headers_reject_invalid_files() {
+        for (bad, why) in [
+            ("  X-A: b\n", "must follow"),
+            ("/a\n  X-A b\n", "expected"),
+            ("/a\n  Bad Name: b\n", "valid header name"),
+            ("/a\n  Content-Length: 3\n", "cannot change"),
+            ("/a\n  ! Transfer-Encoding\n", "cannot change"),
+            ("a\n  X-A: b\n", "start with"),
+            ("/a\n  X-A: b\u{1}\n", "control"),
+        ] {
+            let e = format!("{:#}", parse_headers(bad).unwrap_err());
+            assert!(e.contains("line") && e.contains(why), "{bad:?}: {e}");
+        }
+        let many: String = (0..=MAX_HEADER_RULES).map(|i| format!("/p{i}\n  X-A: b\n")).collect();
+        assert!(parse_headers(&many).unwrap_err().to_string().contains("rules"));
+    }
+
+    #[test]
+    fn rules_round_trip_through_the_manifest() {
+        let rules = parse_redirects("/blog/* /posts/:splat 301\n").unwrap();
+        let json = serde_json::to_string(&rules).unwrap();
+        assert!(json.contains("\"/blog/*\""), "{json}");
+        let back: Vec<RedirectRule> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, rules);
+        let headers = parse_headers("/*\n  X-A: b\n  ! X-B\n").unwrap();
+        let back: Vec<HeaderRule> = serde_json::from_str(&serde_json::to_string(&headers).unwrap()).unwrap();
+        assert_eq!(back, headers);
+    }
+}
