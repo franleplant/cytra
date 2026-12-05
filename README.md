@@ -166,12 +166,12 @@ Application config is `rcell.json`, the analogue of `wrangler.json`:
   "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
   "d1_databases": [{ "binding": "DB", "database_name": "main", "migrations_dir": "migrations" }],
   "assets": { "directory": "public", "binding": "ASSETS", "not_found_handling": "single-page-application" },
-  "triggers": { "crons": ["*/5 * * * *"] }
   "triggers": { "crons": ["*/5 * * * *"] },
   "queues": {
     "producers": [{ "binding": "JOBS", "queue": "jobs" }],
     "consumers": [{ "queue": "jobs", "max_batch_size": 10, "max_batch_timeout": 5,
-                    "max_retries": 3, "dead_letter_queue": "jobs-dlq", "retry_delay": 0 }]
+                    "max_retries": 3, "dead_letter_queue": "jobs-dlq", "retry_delay": 0,
+                    "max_concurrency": 4 }]
   },
   "workflows": [{ "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" }]
 }
@@ -210,6 +210,12 @@ alarm and `wake/` hints actors use. A message that fails `max_retries + 1`
 deliveries moves to `dead_letter_queue`, or is dropped with a log. A crashed
 owner's leases expire and the new owner redelivers them, with the attempt
 counted; `message.id` is stable across redeliveries.
+
+`max_concurrency` (1 to 250) bounds the batches leased to the consumer and
+not yet settled, as on Cloudflare; unset, the bound is Cloudflare's cap of
+250, and 1 makes delivery strictly serial. While that many batches are in
+flight the queue leases nothing new; a settle frees a slot at once, and an
+expired lease frees its slot when it expires.
 
 ### Workflows
 

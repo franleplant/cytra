@@ -5,7 +5,9 @@
   "queues": {
     "producers": [
       { "binding": "JOBS", "queue": "jobs" },
-      { "binding": "BATCH", "queue": "batched" }
+      { "binding": "BATCH", "queue": "batched" },
+      { "binding": "SERIAL", "queue": "serial" },
+      { "binding": "PAIR", "queue": "pair" }
     ],
     "consumers": [
       {
@@ -17,7 +19,9 @@
         "retry_delay": 0
       },
       { "queue": "jobs-dlq", "max_batch_timeout": 0 },
-      { "queue": "batched", "max_batch_size": 5, "max_batch_timeout": 2 }
+      { "queue": "batched", "max_batch_size": 5, "max_batch_timeout": 2 },
+      { "queue": "serial", "max_batch_size": 1, "max_batch_timeout": 0, "max_concurrency": 1 },
+      { "queue": "pair", "max_batch_size": 1, "max_batch_timeout": 0, "max_concurrency": 2 }
     ]
   },
   "workflows": [{ "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" }]

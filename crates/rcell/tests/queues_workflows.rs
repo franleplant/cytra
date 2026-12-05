@@ -197,6 +197,50 @@ async fn queue_retries_then_dead_letters() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn queue_max_concurrency_bounds_batches_in_flight() {
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+
+    // `serial` (max_concurrency 1) and `pair` (2) take one message per
+    // batch; a `hold` batch runs for 600 ms inside the Sink's in-flight
+    // gauge. Six messages each, sent at once, are all due immediately.
+    let bodies: Vec<String> = (0..6).map(|i| format!("hold-{i}")).collect();
+    let started = Instant::now();
+    for (binding, n) in [("SERIAL", &a), ("PAIR", &b)] {
+        let (s, body) = req("POST", n, &format!("/send-batch/{binding}"), &serde_json::to_string(&bodies).unwrap()).await;
+        assert_eq!(s, 202, "{body}");
+    }
+    eventually("both queues delivered", Duration::from_secs(30), async || {
+        deliveries(&a, "serial").await.len() >= 6 && deliveries(&a, "pair").await.len() >= 6
+    })
+    .await;
+    for queue in ["serial", "pair"] {
+        // Asked through b: dispatch routes to whichever node owns the queue.
+        eventually(&format!("{queue} drained"), Duration::from_secs(10), async || {
+            queue_stats(&b, queue).await["messages"] == 0
+        })
+        .await;
+    }
+    let s = sink(&a).await;
+    let counters = &s["counters"];
+    assert_eq!(counters["serial:in-flight"], 0, "{counters}");
+    assert_eq!(counters["pair:in-flight"], 0, "{counters}");
+    assert_eq!(counters["serial:peak"], 1, "serial ran batches concurrently: {counters}");
+    assert_eq!(counters["pair:peak"], 2, "pair: {counters}");
+    // Serial delivery: six 600 ms batches one after the other.
+    assert!(started.elapsed() >= Duration::from_millis(3600), "{:?}", started.elapsed());
+    for queue in ["serial", "pair"] {
+        let mut seen: Vec<String> =
+            deliveries(&a, queue).await.iter().map(|d| d["body"].as_str().unwrap().to_string()).collect();
+        seen.sort();
+        assert_eq!(seen, bodies, "{queue}: each message delivered once");
+    }
+    a.node.shutdown().await;
+    b.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn queue_redelivers_after_the_owner_crashes() {
     let fleet = qw_fleet().await;
     // A short event timeout keeps the lease (timeout + 2 s) short.

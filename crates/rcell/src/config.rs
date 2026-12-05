@@ -14,7 +14,8 @@
 //!   "queues": {
 //!     "producers": [{ "binding": "JOBS", "queue": "jobs" }],
 //!     "consumers": [{ "queue": "jobs", "max_batch_size": 10, "max_batch_timeout": 5,
-//!                     "max_retries": 3, "dead_letter_queue": "jobs-dlq", "retry_delay": 0 }]
+//!                     "max_retries": 3, "dead_letter_queue": "jobs-dlq", "retry_delay": 0,
+//!                     "max_concurrency": 4 }]
 //!   },
 //!   "workflows": [{ "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" }]
 //! }
@@ -168,7 +169,22 @@ pub struct QueueConsumer {
     /// Default delay in seconds before a retried message is delivered again.
     #[serde(default)]
     pub retry_delay: u32,
+    /// Most batches leased to the consumer and not yet settled at once
+    /// (1 = strictly serial). Unset means Cloudflare's cap,
+    /// [`MAX_QUEUE_CONCURRENCY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
 }
+
+impl QueueConsumer {
+    /// The effective `max_concurrency`.
+    pub fn concurrency(&self) -> u32 {
+        self.max_concurrency.unwrap_or(MAX_QUEUE_CONCURRENCY)
+    }
+}
+
+/// Cloudflare's ceiling on concurrent consumer invocations per queue.
+pub const MAX_QUEUE_CONCURRENCY: u32 = 250;
 
 fn default_batch_size() -> u32 {
     10
@@ -264,6 +280,11 @@ impl AppConfig {
             }
             if c.retry_delay > MAX_DELAY_SECONDS {
                 bail!("queue consumer {}: retry_delay is at most {MAX_DELAY_SECONDS}", c.queue);
+            }
+            if let Some(n) = c.max_concurrency {
+                if !(1..=MAX_QUEUE_CONCURRENCY).contains(&n) {
+                    bail!("queue consumer {}: max_concurrency must be 1..={MAX_QUEUE_CONCURRENCY}", c.queue);
+                }
             }
             match c.dead_letter_queue.as_deref() {
                 Some("") => bail!("queue consumer {}: empty dead_letter_queue", c.queue),
@@ -363,6 +384,7 @@ mod tests {
         .unwrap();
         let q = c.queue_consumer("jobs").unwrap();
         assert_eq!((q.max_batch_size, q.max_batch_timeout, q.max_retries, q.retry_delay), (10, 5, 3, 0));
+        assert_eq!((q.max_concurrency, q.concurrency()), (None, MAX_QUEUE_CONCURRENCY));
         assert_eq!(c.queue_producer("JOBS").unwrap().queue, "jobs");
         assert_eq!(c.workflow("W").unwrap().class_name, "Flow");
 
@@ -370,6 +392,8 @@ mod tests {
             serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a" }, { "queue": "a" }] } }),
             serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "max_batch_size": 0 }] } }),
             serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "max_batch_timeout": 61 }] } }),
+            serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "max_concurrency": 0 }] } }),
+            serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "max_concurrency": 251 }] } }),
             serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "dead_letter_queue": "a" }] } }),
             serde_json::json!({ "name": "x", "queues": { "producers": [{ "binding": "A", "queue": "a" }, { "binding": "A", "queue": "b" }] } }),
             serde_json::json!({ "name": "x", "workflows": [{ "binding": "A", "name": "a", "class_name": "C" }, { "binding": "B", "name": "a", "class_name": "C" }] }),

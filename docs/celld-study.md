@@ -161,8 +161,7 @@ These are honest gaps relative to celld, roughly in order of importance:
    Static assets have no `_headers` / `_redirects` files, no `Range`
    requests, no route-pattern form of `run_worker_first`, and no asset-only
    deployments (a component is required). D1 has no `withSession()`,
-   `dump()`, or `migrations list`. Queues lack `max_concurrency` (a queue may
-   have several batches in flight, but no limit is configurable), message
+   `dump()`, or `migrations list`. Queues lack message
    retention limits, pull consumers and the HTTP API. Workflows lack
    `waitForEvent`/`sendEvent`, `restart`, `createBatch`, per-step timeouts,
    retention, and instance deletion; a step that exhausts its retries errors
