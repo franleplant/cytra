@@ -10,7 +10,9 @@
 //! The consumer records every delivery in the `Sink` actor, then settles
 //! by body prefix: `retry...` retries the message, `throw...` makes the
 //! handler fail (unsettled messages retry), `slow...` takes 1.5 s, anything
-//! else is acknowledged. After `max_retries` a message moves to the
+//! else is acknowledged. A batch holding a `hold...` message takes 600 ms
+//! and is counted in the Sink's `<queue>:in-flight` gauge while it runs,
+//! whose peak is the `<queue>:peak` counter. After `max_retries` a message moves to the
 //! dead-letter queue, whose deliveries are recorded and acknowledged.
 use rcell_sdk::prelude::*;
 use rcell_sdk::serde_json::{self, json, Value};
@@ -51,6 +53,21 @@ impl Actor for Sink {
                     .scalar_i64()
                     .unwrap_or(0);
                 Ok(serde_json::to_vec(&n)?)
+            }
+            // A gauge of handlers running at once, and its peak.
+            "enter" | "leave" => {
+                let key: String = serde_json::from_slice(&payload)?;
+                let delta: i64 = if method == "enter" { 1 } else { -1 };
+                storage::sql(
+                    "INSERT INTO counters(key, n) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET n = n + ?2",
+                    params![format!("{key}:in-flight"), delta],
+                )?;
+                storage::sql(
+                    "INSERT INTO counters(key, n) SELECT ?1, n FROM counters WHERE key = ?2 \
+                     ON CONFLICT(key) DO UPDATE SET n = max(n, excluded.n)",
+                    params![format!("{key}:peak"), format!("{key}:in-flight")],
+                )?;
+                Ok(b"null".to_vec())
             }
             _ => Err(err!("unknown method {method}")),
         }
@@ -194,6 +211,10 @@ impl Worker for App {
 
     fn queue(batch: MessageBatch) -> Result<()> {
         let size = batch.messages.len();
+        let hold = batch.messages.iter().any(|m| m.text().unwrap_or_default().starts_with("hold"));
+        if hold {
+            sink().call_json::<_, ()>("enter", &batch.queue)?;
+        }
         let mut fail = false;
         for m in &batch.messages {
             let body = m.text().unwrap_or_default();
@@ -223,6 +244,10 @@ impl Worker for App {
             } else {
                 m.ack();
             }
+        }
+        if hold {
+            std::thread::sleep(Duration::from_millis(600));
+            sink().call_json::<_, ()>("leave", &batch.queue)?;
         }
         if fail {
             return Err(err!("deliberate consumer failure"));

@@ -13,6 +13,9 @@
 //!   carrying the lease id: acked messages are deleted, retried ones become
 //!   visible again after their delay, and a message past `max_retries`
 //!   moves to the dead-letter queue (or is dropped with a log).
+//! - **Concurrency.** At most `max_concurrency` batches are leased and
+//!   unsettled at once (Cloudflare's cap, 250, when unset); while that many
+//!   are in flight the alarm waits for a settle or the first lease expiry.
 //! - **At least once, never concurrently.** A leased message stays hidden
 //!   for the event timeout plus a margin, and the guest cannot run longer
 //!   than the event timeout, so a lease that expires (owner crash, lost
@@ -104,17 +107,37 @@ fn fallback_consumer(queue: &str) -> QueueConsumer {
         max_retries: 3,
         dead_letter_queue: None,
         retry_delay: 0,
+        max_concurrency: None,
     }
 }
 
-/// When the next batch is due, or `None` with no messages.
+/// Batches leased and neither settled nor expired at `now`, and the moment
+/// the first of their leases expires.
+fn in_flight(conn: &Connection, now: i64) -> Result<(i64, Option<i64>)> {
+    Ok(conn.query_row(
+        "SELECT count(DISTINCT lease), min(visible_ms) FROM q_messages WHERE lease IS NOT NULL AND visible_ms > ?",
+        [now],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+/// When the next batch is due, or `None` with no messages. With
+/// `max_concurrency` batches in flight, no batch is due before a slot
+/// frees: a settle reschedules the alarm, and an expiring lease frees its
+/// slot at its expiry.
 fn next_wake(conn: &Connection, c: &QueueConsumer, now: i64) -> Result<Option<i64>> {
     let visible: i64 = conn.query_row("SELECT count(*) FROM q_messages WHERE visible_ms <= ?", [now], |r| r.get(0))?;
-    if visible >= c.max_batch_size as i64 {
-        return Ok(Some(now));
-    }
-    let oldest: Option<i64> = conn.query_row("SELECT min(visible_ms) FROM q_messages", [], |r| r.get(0))?;
-    Ok(oldest.map(|t| t + c.max_batch_timeout as i64 * 1000))
+    let due = if visible >= c.max_batch_size as i64 {
+        Some(now)
+    } else {
+        let oldest: Option<i64> = conn.query_row("SELECT min(visible_ms) FROM q_messages", [], |r| r.get(0))?;
+        oldest.map(|t| t + c.max_batch_timeout as i64 * 1000)
+    };
+    let (leased, first_expiry) = in_flight(conn, now)?;
+    Ok(match (due, first_expiry) {
+        (Some(due), Some(expiry)) if leased >= c.concurrency() as i64 => Some(due.max(expiry)),
+        (due, _) => due,
+    })
 }
 
 /// Handle one event of the queue cell `name`.
@@ -256,10 +279,11 @@ pub async fn event(
                     params![now, cons.max_retries],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
+                let (leased, _) = in_flight(c, now)?;
                 let due = match oldest {
                     Some(t) => visible >= cons.max_batch_size as i64 || t + cons.max_batch_timeout as i64 * 1000 <= now,
                     None => false,
-                };
+                } && leased < cons.concurrency() as i64;
                 let mut delivery = None;
                 if due {
                     let lease = uuid::Uuid::new_v4().simple().to_string();

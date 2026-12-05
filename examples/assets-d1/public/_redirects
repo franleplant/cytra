@@ -1,0 +1,10 @@
+# Moved pages; the first matching line wins.
+/home / 301
+/old-about /about 308
+/blog/featured /about 303
+# A whole section moved, keeping the rest of the path.
+/blog/* /docs/:splat
+# Every profile URL serves the about page under its own URL.
+/people/:name /about 200
+# Off-site.
+/source https://example.com/rcell 307
