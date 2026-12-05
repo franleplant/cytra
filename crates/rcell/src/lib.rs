@@ -25,6 +25,7 @@ pub mod spectrace;
 pub mod server;
 pub mod types;
 pub mod ws;
+pub mod ws_client;
 pub mod workflow;
 
 use anyhow::{Context, Result};

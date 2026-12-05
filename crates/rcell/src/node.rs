@@ -609,7 +609,8 @@ impl Node {
                 key: scope.clone(),
                 idle_ms: (now - h.last_used.load(Ordering::Relaxed)).max(0) as u64,
                 memory: h.memory.load(Ordering::Relaxed),
-                busy: false,
+                // Outbound WebSockets pin an actor to this node.
+                busy: self.ws.has_clients(scope),
             })
             .collect()
     }

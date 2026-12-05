@@ -63,6 +63,7 @@ pub use serde_json;
 use bindings::rcell::app::storage as wit_storage;
 use bindings::rcell::app::streams as wit_streams;
 use bindings::rcell::app::types as wit;
+use bindings::rcell::app::websocket_client as wit_wsc;
 use bindings::rcell::app::websockets as wit_ws;
 
 pub use wit::SqlValue;
@@ -1058,7 +1059,8 @@ impl WebSocket {
     }
 }
 
-/// Accept and enumerate WebSockets (inside an actor).
+/// Accept, dial and enumerate WebSockets (inside an actor), and dial a
+/// request-scoped WebSocket from a worker ([`websocket::dial`]).
 pub mod websocket {
     use super::*;
 
@@ -1111,6 +1113,77 @@ pub mod websocket {
     /// The connections themselves (`ctx.getWebSockets(tag)`).
     pub fn all(tag: Option<&str>) -> Result<Vec<WebSocket>> {
         Ok(list(tag)?.into_iter().map(|i| i.ws).collect())
+    }
+
+    /// Dial a WebSocket server from an actor (Cloudflare: `fetch()` with
+    /// `Upgrade: websocket`, then `accept()`). `url` is `ws://`, `wss://`,
+    /// `http://` or `https://`; `headers` go with the handshake (e.g.
+    /// `Authorization`, `Sec-WebSocket-Protocol`).
+    ///
+    /// The returned [`WebSocket`] works like an accepted one: messages from
+    /// the server arrive in [`Actor::websocket_message`], its close in
+    /// [`Actor::websocket_close`], each as its own event; sends leave once
+    /// the event's writes are durable. The owner node holds the connection
+    /// and the actor stays resident while it is open. If the actor moves to
+    /// another node (failover), the connection closes and the actor gets a
+    /// close event (code 1006) on its new owner; dial again there.
+    pub fn connect(url: &str, headers: &[(&str, &str)]) -> Result<WebSocket> {
+        connect_with(url, headers, &[], None)
+    }
+
+    /// [`connect`] with tags (for [`list`] and [`all`]) and an attachment.
+    pub fn connect_with(url: &str, headers: &[(&str, &str)], tags: &[&str], attachment: Option<&[u8]>) -> Result<WebSocket> {
+        let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
+        Ok(WebSocket {
+            id: wit_wsc::connect(url, &headers, &tags, attachment)?,
+        })
+    }
+
+    /// Dial a WebSocket server from a worker, for use within the current
+    /// request. See [`ClientSocket`].
+    pub fn dial(url: &str, headers: &[(&str, &str)]) -> Result<ClientSocket> {
+        let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Ok(ClientSocket(wit_wsc::dial(url, &headers)?))
+    }
+
+    /// What [`ClientSocket::receive`] got.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ClientEvent {
+        Message(Message),
+        /// The server closed the connection (1006: lost without a close
+        /// frame). The socket is unusable afterwards.
+        Close { code: u16, reason: String },
+    }
+
+    /// A worker's WebSocket connection, scoped to the request: it closes
+    /// when dropped or when the request ends. Sends go out immediately (a
+    /// worker has no storage to wait for).
+    pub struct ClientSocket(wit_wsc::ClientSocket);
+
+    impl ClientSocket {
+        pub fn send(&self, msg: impl Into<Message>) -> Result<()> {
+            let m = match msg.into() {
+                Message::Text(t) => wit::WsMessage::Text(t),
+                Message::Binary(b) => wit::WsMessage::Binary(b),
+            };
+            Ok(self.0.send(&m)?)
+        }
+
+        /// The next message or close, or `None` if nothing arrived within
+        /// `timeout`.
+        pub fn receive(&self, timeout: Duration) -> Result<Option<ClientEvent>> {
+            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            Ok(self.0.receive(ms)?.map(|e| match e {
+                wit_wsc::ClientEvent::Message(m) => ClientEvent::Message(m.into()),
+                wit_wsc::ClientEvent::Close((code, reason)) => ClientEvent::Close { code, reason },
+            }))
+        }
+
+        /// Close with `code` (1000 or 3000-4999).
+        pub fn close(&self, code: u16, reason: &str) -> Result<()> {
+            Ok(self.0.close(code, reason)?)
+        }
     }
 }
 

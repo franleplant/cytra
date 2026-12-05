@@ -45,7 +45,11 @@ hmac = "0.12"
 croner = "2"
 wasmtime = { version = "51", features = ["component-model", "async", "cranelift", "cache"] }
 wasmtime-wasi = "51"
+# Outbound WebSockets (`websocket-client`): TLS through rustls with the
+# webpki roots, as reqwest uses.
+tokio-tungstenite = { version = "0.24", features = ["__rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 libc = "0.2"
-tokio-tungstenite = "0.24"

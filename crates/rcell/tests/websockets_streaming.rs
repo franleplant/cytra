@@ -8,6 +8,8 @@ use common::{eventually, get, Fleet};
 use futures_util::{SinkExt, StreamExt};
 use rcell::types::Scope;
 use rcell::Running;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -422,4 +424,246 @@ async fn streaming_outbound_fetch_and_worker_streams() {
     let r = reqwest::get(format!("http://{}/gen?size={size}", a.public_addr)).await.unwrap();
     assert_eq!(check_pattern(r).await, size);
     a.node.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Outbound WebSockets: the room dials an echo server the test runs.
+// ---------------------------------------------------------------------------
+
+/// A WebSocket server that answers each text message `t` with `echo: t`,
+/// and closes the connection with 4000 when it receives `close-me`.
+#[derive(Clone, Default)]
+struct Echo {
+    addr: Option<std::net::SocketAddr>,
+    /// Every text message received, in order.
+    received: Arc<Mutex<Vec<String>>>,
+    /// Connections currently open.
+    open: Arc<AtomicUsize>,
+    /// Close codes the server received (None: the connection dropped).
+    closes: Arc<Mutex<Vec<Option<u16>>>>,
+    /// The `x-room-dials` handshake header of each connection.
+    dial_headers: Arc<Mutex<Vec<String>>>,
+}
+
+impl Echo {
+    async fn start() -> Echo {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo = Echo {
+            addr: Some(listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let e = echo.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(e.clone().serve(tcp));
+            }
+        });
+        echo
+    }
+
+    fn url(&self) -> String {
+        format!("ws://{}/echo", self.addr.unwrap())
+    }
+
+    fn received(&self) -> Vec<String> {
+        self.received.lock().unwrap().clone()
+    }
+
+    fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    async fn serve(self, tcp: tokio::net::TcpStream) {
+        let headers = self.dial_headers.clone();
+        let callback = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                             resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+            if let Some(v) = req.headers().get("x-room-dials") {
+                headers.lock().unwrap().push(v.to_str().unwrap_or("").to_string());
+            }
+            Ok(resp)
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tcp, callback).await else { return };
+        self.open.fetch_add(1, Ordering::SeqCst);
+        let mut close = None;
+        while let Some(m) = ws.next().await {
+            match m {
+                Ok(Message::Text(t)) => {
+                    self.received.lock().unwrap().push(t.to_string());
+                    if t == "close-me" {
+                        let frame = CloseFrame {
+                            code: CloseCode::Library(4000),
+                            reason: "server bye".into(),
+                        };
+                        let _ = ws.close(Some(frame)).await;
+                    } else {
+                        let _ = ws.send(Message::text(format!("echo: {t}"))).await;
+                    }
+                }
+                Ok(Message::Close(f)) => {
+                    close = f.map(|f| u16::from(f.code));
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        self.closes.lock().unwrap().push(close);
+        self.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn text(n: &Running, method: &str, path: &str) -> (u16, String) {
+    common::req(method, n, path, "").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_dials_a_websocket_server() {
+    let echo = Echo::start().await;
+    let fleet = chat().await;
+    // A short idle timeout: the room must stay resident while it holds an
+    // outbound connection, and may be evicted once it holds none.
+    let a = fleet.node("a", |c| c.idle_evict = Duration::from_millis(500)).await;
+    let scope = Scope::actor("Room", "up");
+    let url = echo.url();
+
+    let (s, conn) = text(&a, "POST", &format!("/room/up/dial?url={url}")).await;
+    assert_eq!(s, 200, "{conn}");
+    eventually("server side open", Duration::from_secs(5), async || echo.open() == 1).await;
+    assert_eq!(echo.dial_headers.lock().unwrap().clone(), vec!["1".to_string()]);
+    assert_eq!(text(&a, "GET", "/room/up/upstreams").await.1, "1");
+
+    // Sends reach the server; its replies come back as message events,
+    // in order, one transaction each.
+    for t in ["hi", "one", "two"] {
+        assert_eq!(text(&a, "POST", &format!("/room/up/upsend?text={t}")).await, (200, "1".into()));
+    }
+    eventually("echoes delivered as events", Duration::from_secs(10), async || {
+        json(&a, "/room/up/upstream").await == serde_json::json!(["echo: hi", "echo: one", "echo: two"])
+    })
+    .await;
+    assert_eq!(echo.received(), vec!["hi", "one", "two"]);
+
+    // Long past the idle timeout the room is still resident: the
+    // connection pins it to its owner.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(a.node.resident().contains(&scope));
+    assert_eq!(a.node.ws.clients(), 1);
+
+    // The server closes: a close event with the server's code.
+    assert_eq!(text(&a, "POST", "/room/up/upsend?text=close-me").await.1, "1");
+    eventually("server close event", Duration::from_secs(10), async || {
+        json(&a, "/room/up/closes").await == serde_json::json!([{ "user": "upstream", "code": 4000, "clean": true }])
+    })
+    .await;
+    assert_eq!(text(&a, "GET", "/room/up/upstreams").await.1, "0");
+    eventually("server side closed", Duration::from_secs(10), async || echo.open() == 0).await;
+
+    // The actor closes: a close frame to the server, no close event.
+    assert_eq!(text(&a, "POST", &format!("/room/up/dial?url={url}")).await.0, 200);
+    assert_eq!(text(&a, "POST", "/room/up/upclose").await.0, 200);
+    eventually("server saw the actor's close", Duration::from_secs(10), async || {
+        echo.closes.lock().unwrap().contains(&Some(1000))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(json(&a, "/room/up/closes").await.as_array().unwrap().len(), 1, "no close event for the actor's close");
+    assert_eq!(text(&a, "GET", "/room/up/upstreams").await.1, "0");
+
+    // An event that fails after dialing leaves no connection behind.
+    let (s, body) = text(&a, "POST", &format!("/room/up/dial?url={url}&fail=1")).await;
+    assert_eq!(s, 500, "{body}");
+    eventually("failed event's connection closed", Duration::from_secs(10), async || echo.open() == 0).await;
+    assert_eq!(text(&a, "GET", "/room/up/upstreams").await.1, "0");
+    // Dialing is an output point: each handshake carried the counter the
+    // event had written (and made durable) before it.
+    assert_eq!(echo.dial_headers.lock().unwrap().clone(), vec!["1", "2", "3"]);
+
+    // With no connection left, the room hibernates again.
+    eventually("evicted", Duration::from_secs(10), async || !a.node.resident().contains(&scope)).await;
+
+    // A worker's request-scoped client.
+    assert_eq!(text(&a, "GET", &format!("/wsecho?url={url}&text=yo")).await, (200, "echo: yo".into()));
+    eventually("worker client closed", Duration::from_secs(10), async || echo.open() == 0).await;
+    assert_eq!(a.node.ws.clients(), 0);
+
+    // A server that refuses the upgrade.
+    let (s, body) = text(&a, "POST", &format!("/room/up/dial?url=http://{}/nope", a.public_addr)).await;
+    assert_eq!(s, 500, "{body}");
+    assert!(body.contains("refused the upgrade"), "{body}");
+    a.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outbound_websocket_send_waits_for_the_output_gate() {
+    let echo = Echo::start().await;
+    let fleet = chat().await;
+    let a = fleet.node("a", |_| {}).await;
+    let url = echo.url();
+    assert_eq!(text(&a, "POST", &format!("/room/og/dial?url={url}")).await.0, 200);
+    assert_eq!(text(&a, "POST", "/room/og/upsend?text=before").await.1, "1");
+    // The echo is an event too: wait until the room handled it.
+    eventually("echo handled", Duration::from_secs(10), async || {
+        json(&a, "/room/og/upstream").await == serde_json::json!(["echo: before"])
+    })
+    .await;
+    assert_eq!(echo.received(), vec!["before"]);
+
+    // Another owner takes the record. The handler writes, then sends
+    // upstream: the write cannot be proven durable, so the request is not
+    // acknowledged and the send must never leave the node.
+    let scope = Scope::actor("Room", "og");
+    fleet.steal(&scope).await;
+    let (s, body) = text(&a, "POST", "/room/og/upsend?text=secret").await;
+    assert_eq!(s, 503, "{body}");
+    assert!(body.contains("not acknowledged"), "{body}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(echo.received(), vec!["before"]);
+    // The fenced cell stops, and its outbound connection closes with it.
+    assert!(!a.node.resident().contains(&scope), "a fenced cell stops");
+    eventually("connection closed", Duration::from_secs(10), async || echo.open() == 0).await;
+    a.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outbound_websocket_closes_when_the_owner_fails_over() {
+    let echo = Echo::start().await;
+    let fleet = chat().await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+    let url = echo.url();
+    let scope = Scope::actor("Room", "fo");
+
+    // Placement chooses the room's owner; the owner holds the connection.
+    assert_eq!(text(&a, "POST", &format!("/room/fo/dial?url={url}")).await.0, 200);
+    let owner = fleet.owner(&scope).await.unwrap().node;
+    let (dead, alive) = if owner == "a" { (&a, &b) } else { (&b, &a) };
+    assert_eq!(dead.node.ws.clients(), 1);
+    assert_eq!(alive.node.ws.clients(), 0);
+    assert_eq!(text(alive, "POST", "/room/fo/upsend?text=x").await.1, "1");
+    eventually("echo delivered", Duration::from_secs(10), async || {
+        json(alive, "/room/fo/upstream").await == serde_json::json!(["echo: x"])
+    })
+    .await;
+
+    // The owner dies: the connection closes with it (outbound sockets do
+    // not move), and the new owner gives the room a close event (1006).
+    dead.node.fence("test crash");
+    eventually("server side closed", Duration::from_secs(10), async || echo.open() == 0).await;
+    eventually("close event on the new owner", Duration::from_secs(40), async || {
+        json(alive, "/room/fo/closes").await == serde_json::json!([{ "user": "upstream", "code": 1006, "clean": false }])
+    })
+    .await;
+    assert_eq!(fleet.owner(&scope).await.unwrap().node, alive.node.cfg.node_id);
+    assert_eq!(text(alive, "GET", "/room/fo/upstreams").await.1, "0");
+    assert_eq!(json(alive, "/room/fo/upstream").await, serde_json::json!(["echo: x"]));
+
+    // The room can dial again from its new owner.
+    assert_eq!(text(alive, "POST", &format!("/room/fo/dial?url={url}")).await.0, 200);
+    assert_eq!(text(alive, "POST", "/room/fo/upsend?text=y").await.1, "1");
+    eventually("echo after redial", Duration::from_secs(10), async || {
+        json(alive, "/room/fo/upstream").await == serde_json::json!(["echo: x", "echo: y"])
+    })
+    .await;
+    assert_eq!(alive.node.ws.clients(), 1);
+    alive.node.shutdown().await;
 }

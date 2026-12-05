@@ -10,6 +10,12 @@
 //!   GET  /gen?size=N                  -> N streamed bytes from the worker
 //!   GET  /fetch?url=U                 -> streaming outbound fetch: "bytes=N chunks=K"
 //!   GET  /proxy?url=U                 -> outbound fetch passed through to the client
+//!   GET  /wsecho?url=U&text=T         -> the worker dials U, sends T, returns the reply
+//!   POST /room/<name>/dial?url=U      -> the room dials a WebSocket server (tag "upstream")
+//!   POST /room/<name>/upsend?text=T   -> the room writes, then sends T upstream
+//!   POST /room/<name>/upclose         -> the room closes its upstream connections
+//!   GET  /room/<name>/upstream        -> messages the room received upstream (JSON)
+//!   GET  /room/<name>/upstreams       -> number of open upstream connections
 //!
 //! Messages on a socket: any text is broadcast as "<user>: <text>";
 //! "/to <user> <text>" goes only to sockets tagged <user>; "whoami" answers
@@ -50,6 +56,9 @@ fn consume(mut body: stream::IncomingBody) -> Result<(u64, u64, u64)> {
     }
     Ok((bytes, sum, chunks))
 }
+
+/// The tag of connections the room dialed.
+const UPSTREAM: &str = "upstream";
 
 #[derive(Serialize, Deserialize)]
 struct Who {
@@ -92,6 +101,7 @@ impl Actor for Room {
             &[],
         )
         .expect("schema");
+        storage::sql("CREATE TABLE IF NOT EXISTS upstream(id INTEGER PRIMARY KEY, text TEXT)", &[]).expect("schema");
         Room { handled: 0 }
     }
 
@@ -152,12 +162,59 @@ impl Actor for Room {
                 storage::put_json("last_upload", &bytes)?;
                 Ok(Response::text(format!("bytes={bytes} sum={sum}")))
             }
+            "/dial" => {
+                let url = req.query("url").ok_or_else(|| err!("url required"))?;
+                let dials: i64 = storage::get_json("dials")?.unwrap_or(0) + 1;
+                storage::put_json("dials", &dials)?;
+                let who = serde_json::to_vec(&Who { user: "upstream".into(), joined_ms: now_ms() })?;
+                let ws = websocket::connect_with(&url, &[("x-room-dials", &dials.to_string())], &[UPSTREAM], Some(&who))?;
+                if req.query("fail").is_some() {
+                    // The event fails: the connection it opened closes.
+                    return Err(err!("deliberate failure after dialing"));
+                }
+                Ok(Response::text(ws.id()))
+            }
+            "/upsend" => {
+                // A write, then a send upstream: the send waits until the
+                // write is durable.
+                let text = req.query("text").unwrap_or_default();
+                storage::sql(
+                    "INSERT INTO messages(user, text, at) VALUES ('room', ?, ?)",
+                    params![text.clone(), now_ms()],
+                )?;
+                let ups = websocket::all(Some(UPSTREAM))?;
+                for ws in &ups {
+                    ws.send(text.as_str())?;
+                }
+                Ok(Response::text(ups.len().to_string()))
+            }
+            "/upclose" => {
+                for ws in websocket::all(Some(UPSTREAM))? {
+                    ws.close(1000, "room done")?;
+                }
+                Ok(Response::text("ok"))
+            }
+            "/upstreams" => Ok(Response::text(websocket::list(Some(UPSTREAM))?.len().to_string())),
+            "/upstream" => {
+                let rows = storage::sql("SELECT text FROM upstream ORDER BY id", &[])?;
+                let out: Vec<&str> = rows.rows.iter().filter_map(|r| r[0].as_str()).collect();
+                Response::json(&out)
+            }
             _ => Ok(Response::not_found()),
         }
     }
 
     fn websocket_message(&mut self, ws: WebSocket, msg: Message) -> Result<()> {
         self.handled += 1;
+        if ws.info()?.is_some_and(|i| i.tags.iter().any(|t| t == UPSTREAM)) {
+            // A message from a server the room dialed.
+            let text = match msg {
+                Message::Text(t) => t,
+                Message::Binary(b) => format!("{} bytes", b.len()),
+            };
+            storage::sql("INSERT INTO upstream(text) VALUES (?)", params![text])?;
+            return Ok(());
+        }
         let text = match msg {
             Message::Binary(b) => return ws.send(b),
             Message::Text(t) => t,
@@ -247,6 +304,20 @@ impl Worker for App {
             ["proxy"] => {
                 let url = req.query("url").ok_or_else(|| err!("url required"))?;
                 stream::fetch(Request::get(url), None)?.respond()
+            }
+            ["wsecho"] => {
+                // A request-scoped client: send one message, wait for the reply.
+                let url = req.query("url").ok_or_else(|| err!("url required"))?;
+                let text = req.query("text").unwrap_or_default();
+                let ws = websocket::dial(&url, &[])?;
+                ws.send(text.as_str())?;
+                let reply = ws.receive(std::time::Duration::from_secs(5))?;
+                ws.close(1000, "done")?;
+                match reply {
+                    Some(websocket::ClientEvent::Message(Message::Text(t))) => Ok(Response::text(t)),
+                    Some(other) => Ok(Response::new(502, format!("{other:?}"))),
+                    None => Ok(Response::new(504, "no reply")),
+                }
             }
             _ => Ok(Response::not_found()),
         }

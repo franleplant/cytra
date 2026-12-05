@@ -113,6 +113,37 @@ stay resident while connections are open, and after a failover the new owner
 sends through the same edge. If the edge node dies, its connections close;
 the actor gets a close event (code 1006) when it next sends to one of them.
 
+An actor can also dial a WebSocket server (Cloudflare: `fetch()` with
+`Upgrade: websocket`, then `accept()`):
+
+```rust
+fn fetch(&mut self, _req: Request) -> Result<Response> {
+    let up = websocket::connect_with("wss://feed.example/ws", &[("authorization", "Bearer t")], &["feed"], None)?;
+    up.send("subscribe")?;                     // leaves once this event is durable
+    Ok(Response::text(up.id()))
+}
+
+fn websocket_message(&mut self, ws: WebSocket, msg: Message) -> Result<()> {
+    // The server's messages arrive here like a client's, one event each.
+    Ok(())
+}
+```
+
+The node that owns the actor holds an outbound connection, and the actor
+stays resident while it is open (no idle eviction, shedding or
+rebalancing). Its messages, errors and close are the actor's
+`websocket_message` / `websocket_error` / `websocket_close` events,
+serialized with its other events, one transaction each; sends and closes go
+through the same output gate as server-side sockets. Dialing is itself an
+output point: the event's earlier writes are durable before the handshake
+leaves, and if the event fails the connection closes. An outbound connection
+does not move: if the owner fails over, the connection closes and the new
+owner gives the actor a close event (code 1006) when it activates, so the
+actor can dial again (Cloudflare does not migrate outbound sockets either).
+A worker dials a request-scoped socket instead: `websocket::dial(url,
+headers)` returns a `ClientSocket` with `send`, `receive(timeout)` and
+`close`, closed when dropped or when the request ends.
+
 ### Streamed bodies
 
 ```rust
@@ -147,7 +178,7 @@ The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 | D1 | `D1::new("DB").prepare(sql).bind(params![..]).all()/first()/run()`, `batch(..)` (one transaction), `exec(sql)`; each database is a replicated cell with one owner, reads never upload |
 | Static assets | `assets.directory` served by every node before the worker (ETag/304, `html_handling`, `not_found_handling`, `run_worker_first`); `Assets::new("ASSETS").fetch(req)` from the worker |
 | Cron | `triggers.crons`, run once per occurrence across the fleet (5 or 6 fields) |
-| WebSockets | an actor accepts an upgrade (`websocket::accept(tags)` + `Response::websocket`); messages and closes arrive as events (`websocket_message`, `websocket_close`, `websocket_error`); `ws.send`/`ws.close`, `websocket::all(tag)`, per-connection attachments; hibernatable: the actor may be evicted or fail over while connections stay open |
+| WebSockets | an actor accepts an upgrade (`websocket::accept(tags)` + `Response::websocket`); messages and closes arrive as events (`websocket_message`, `websocket_close`, `websocket_error`); `ws.send`/`ws.close`, `websocket::all(tag)`, per-connection attachments; hibernatable: the actor may be evicted or fail over while connections stay open; outbound: `websocket::connect(url, headers)` from an actor (events and output gate as above, held by the owner node), `websocket::dial` from a worker (request-scoped) |
 | Streams | `stream::request_body()` reads a request incrementally, `stream::respond()` writes a response as it is produced, `stub.fetch_streaming()` and `stream::fetch()` stream both ways, `StreamedResponse::respond()` proxies without copying |
 | Queues | `Queue::new("BINDING").send(body, opts)` / `send_batch`, acknowledged once durable; `Worker::queue(batch)` consumes with per-message `ack`/`retry`, batching, delays, retries and a dead-letter queue; at least once, each queue is a replicated cell |
 | Workflows | `WorkflowEntrypoint::run(event, step)` with durable `step.do_`, `do_with` (retries, backoff), `sleep`, `sleep_until`, `wait_for_event`; `Workflow::new("BINDING").create/get`, `status`, `pause`, `resume`, `terminate`, `send_event`; each instance is a replicated cell, replayed on resume |
@@ -349,7 +380,11 @@ just verify   # specs, tests, a simulation soak, simulator trace conformance, fu
   hibernation, owner failover with sockets kept open, edge node death, sends
   and streamed responses held by the output gate, a 300 MB streamed response
   across a peer hop with bounded memory, streamed uploads, and streaming
-  outbound fetch.
+  outbound fetch; outbound WebSockets to an echo server the test runs
+  (echoes as events, server and actor closes, a failed dialing event, the
+  actor pinned while connected, a worker's request-scoped socket), their
+  sends held by the output gate, and the close event after an owner
+  failover.
 - `crates/rcell/tests/queues_workflows.rs`: the
   [queues-workflows example](examples/queues-workflows/src/lib.rs) on
   in-process fleets: send and consume, batching, retries then the

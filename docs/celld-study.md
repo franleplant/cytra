@@ -101,6 +101,7 @@ engine-independent and hard to get right: LTX replication.
 | `celld dev` with a local store | `rcell dev` with an embedded S3 server (`crates/local-s3`) |
 | `ctx.acceptWebSocket`, hibernation, `ws_registry.rs` | `websocket::accept`, connections held by the edge node, metadata in `_rcell_ws` (`ws.rs`) |
 | WebSocket sends batched behind the output gate | an event's sends flushed after its durability proof (`cell.rs`, `Node::ws_flush`) |
+| Outbound WebSockets (`ws_client.rs`, `new WebSocket()`, `fetch()` upgrade) | `websocket::connect` in an actor (held by the owner node, events and output gate shared with accepted sockets), `websocket::dial` in a worker (request-scoped) (`ws_client.rs`) |
 | HTTP streams (`http_streams.rs`) | `streams` WIT interface, framed peer dispatch (`body.rs`) |
 | `celld diagnose`, `cell list` | `rcell diagnose`, `rcell cells` |
 
@@ -157,9 +158,8 @@ These are honest gaps relative to celld, roughly in order of importance:
    to four levels.
 3. **Placement inputs.** Memory pressure counts actors' linear memory, not
    the process's resident set; placement does not yet weigh restore cost.
-4. **Platform surface.** No containers, dynamic workers, or outbound
-   WebSocket client (a worker or actor cannot dial a WebSocket server).
-   Static assets have no `_headers` / `_redirects` files, no `Range`
+4. **Platform surface.** No containers or dynamic workers. Static assets
+   have no `_headers` / `_redirects` files, no `Range`
    requests, no route-pattern form of `run_worker_first`, and no asset-only
    deployments (a component is required). D1 has no `withSession()`,
    `dump()`, or `migrations list`. Queues lack `max_concurrency` (a queue may
@@ -206,6 +206,31 @@ node that holds a socket and the cell that owns the actor:
 - A close the actor makes produces no close event. The close handler can
   still read the connection's attachment; the connection leaves
   `websocket::list` when the handler returns.
+
+Outbound connections (an actor's `websocket::connect`):
+
+- The owner node dials, during the event, after an output point (the
+  event's earlier writes are durable before the handshake leaves). The
+  connection gets a row in `_rcell_ws` naming the owner as its edge, plus a
+  row in `_rcell_ws_client`, both in the event's transaction; if the event
+  fails, the rows roll back and the connection closes.
+- From then on it is served like an accepted connection: the server's
+  messages, errors and close are actor events, one at a time and in order,
+  each in its own transaction; sends and closes wait for the event's
+  durability proof and go to the local socket.
+- An outbound connection cannot hibernate: while one is open, the actor is
+  not evicted when idle and placement treats it as busy (no shedding or
+  rebalancing).
+- It does not move. When the actor stops on its node for any reason
+  (owner crash or fence, ownership lost), the connection closes without a
+  close event, and the actor's next activation, on whichever node, gives it
+  a close event with code 1006 for every outbound connection still
+  recorded. An actor nothing reaches stays unaware until something
+  activates it. celld (and Cloudflare) do not migrate outbound sockets
+  either; the actor dials again from its new owner.
+- A worker's `websocket::dial` socket belongs to the request: the worker
+  sends and receives on it directly (`receive` with a timeout), and it
+  closes when dropped or when the request's instance ends.
 
 Streamed bodies:
 
