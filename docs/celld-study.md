@@ -95,6 +95,8 @@ engine-independent and hard to get right: LTX replication.
 | R2 binding in the fleet bucket | `r2/<bucket>/<key>` in the fleet bucket |
 | D1 database = a cell | same: `cells/d1/<db>/`, a host-implemented cell (`d1.rs`); `rcell d1` goes through a node's signed internal route |
 | Static assets, uploaded with the deployment | `deploy-assets/<sha256>` plus a manifest in `deploy/current.json`; memory cache instead of celld's disk cache (`assets.rs`) |
+| Queue = a cell, `queue(batch)` handler | same: cell `queue/<name>` holds the messages; the owner leases a batch durably, runs the worker's `queue` export, and settles it (`queue.rs`) |
+| Workflow instance = a cell, replayed `run()` | same: cell `workflow/<name>/<id>` holds params, status, step results and deadlines; one new step per replay, durable before the next (`workflow.rs`) |
 | `celld dev` with a local store | `rcell dev` with an embedded S3 server (`crates/local-s3`) |
 | `ctx.acceptWebSocket`, hibernation, `ws_registry.rs` | `websocket::accept`, connections held by the edge node, metadata in `_rcell_ws` (`ws.rs`) |
 | WebSocket sends batched behind the output gate | an event's sends flushed after its durability proof (`cell.rs`, `Node::ws_flush`) |
@@ -146,12 +148,17 @@ These are honest gaps relative to celld, roughly in order of importance:
    event's SQLite commit is durable.
 5. **Placement.** No rebalancing, memory-pressure shedding, or resident-cell
    limit. Ownership goes to whichever node first receives traffic for a cell.
-6. **Platform surface.** No Queues, Workflows, containers, dynamic workers,
-   or outbound WebSocket client (a worker or actor cannot dial a WebSocket
-   server). Static assets have no `_headers` / `_redirects` files, no `Range`
+6. **Platform surface.** No containers, dynamic workers, or outbound
+   WebSocket client (a worker or actor cannot dial a WebSocket server).
+   Static assets have no `_headers` / `_redirects` files, no `Range`
    requests, no route-pattern form of `run_worker_first`, and no asset-only
    deployments (a component is required). D1 has no `withSession()`,
-   `dump()`, or `migrations list`.
+   `dump()`, or `migrations list`. Queues lack `max_concurrency` (a queue may
+   have several batches in flight, but no limit is configurable), message
+   retention limits, pull consumers and the HTTP API. Workflows lack
+   `waitForEvent`/`sendEvent`, `restart`, `createBatch`, per-step timeouts,
+   retention, and instance deletion; a step that exhausts its retries errors
+   the instance instead of returning the error to `run`.
 7. **Operations.** No OTLP telemetry, no waker lease (every node scans
    `wake/`), no GC of `cron/` claims, no GCS or Azure backends, and no replay
    protection on peer requests beyond the 60 s clock window.

@@ -32,7 +32,9 @@ wasmtime::component::bindgen!({
     },
 });
 
+use rcell::app::queue_types::{OutgoingMessage, QueueBatch, QueueMessage, Settlement};
 use rcell::app::types::{ActorId, HttpRequest, HttpResponse, ResponseHead, SqlResult, SqlValue, WsMessage};
+pub use rcell::app::workflow_types::{Backoff, InstanceAction, InstanceInfo, InstanceStatus, RetryPolicy, RunOutcome, WorkflowEvent};
 use rcell::app::websockets::WebsocketInfo;
 
 /// A body the guest reads incrementally (`incoming-body`).
@@ -137,6 +139,7 @@ impl Engine {
             config,
             pre,
             classes: Vec::new(),
+            workflow_classes: Vec::new(),
             limits: Limits::default(),
             assets: None,
         };
@@ -145,6 +148,11 @@ impl Engine {
             .bindings
             .rcell_app_handlers()
             .call_actor_classes(&mut inst.store)
+            .await?;
+        app.workflow_classes = inst
+            .bindings
+            .rcell_app_workflow_runner()
+            .call_workflow_classes(&mut inst.store)
             .await?;
         Ok(Arc::new(app))
     }
@@ -172,6 +180,7 @@ pub struct LoadedApp {
     pub config: AppConfig,
     pre: AppPre<HostState>,
     pub classes: Vec<String>,
+    pub workflow_classes: Vec<String>,
     pub limits: Limits,
     /// The deployment's static asset manifest.
     pub assets: Option<Arc<crate::assets::AssetManifest>>,
@@ -252,6 +261,71 @@ impl LoadedApp {
             .await?
             .map_err(|e| anyhow!(e))
     }
+
+    /// Deliver a batch to the worker's `queue` export in a fresh instance.
+    /// `Err` means the instance trapped; a handler error is returned with
+    /// the settlements the SDK computed for it.
+    pub async fn queue_batch(
+        &self,
+        node: &Arc<Node>,
+        queue: &str,
+        messages: &[crate::queue::Delivered],
+    ) -> Result<(Vec<(String, types::Settle)>, Option<String>)> {
+        let mut inst = self.instantiate(HostState::worker(node)).await?;
+        let batch = QueueBatch {
+            queue: queue.to_string(),
+            messages: messages
+                .iter()
+                .map(|m| QueueMessage {
+                    id: m.id.clone(),
+                    timestamp_ms: m.timestamp_ms,
+                    body: m.body.clone(),
+                    content_type: m.content_type.clone(),
+                    attempts: m.attempts,
+                })
+                .collect(),
+        };
+        let out = inst
+            .bindings
+            .rcell_app_queue_consumer()
+            .call_queue(&mut inst.store, &batch)
+            .await?;
+        let settlements = out
+            .settlements
+            .into_iter()
+            .map(|(id, s)| {
+                let s = match s {
+                    Settlement::Ack => types::Settle::Ack,
+                    Settlement::Retry(delay_seconds) => types::Settle::Retry { delay_seconds },
+                };
+                (id, s)
+            })
+            .collect();
+        Ok((settlements, out.error))
+    }
+
+    /// Replay a workflow class once in a fresh instance. `Err` means the
+    /// instance trapped.
+    pub async fn workflow_run(
+        &self,
+        node: &Arc<Node>,
+        chain: Vec<String>,
+        class: &str,
+        event: &WorkflowEvent,
+        completed: &[(String, Vec<u8>)],
+    ) -> Result<RunOutcome> {
+        if !self.workflow_classes.iter().any(|c| c == class) {
+            return Ok(RunOutcome::Failed(format!("the deployment has no workflow class {class:?}")));
+        }
+        let mut state = HostState::worker(node);
+        state.chain = chain;
+        let mut inst = self.instantiate(state).await?;
+        Ok(inst
+            .bindings
+            .rcell_app_workflow_runner()
+            .call_run(&mut inst.store, class, event, completed)
+            .await?)
+    }
 }
 
 /// What the worker answered.
@@ -305,8 +379,9 @@ impl Instance {
                 Ok(()) => Reply::Unit,
                 Err(message) => Reply::Error { message },
             },
-            Event::Kv { .. } => return Err(anyhow!("kv event sent to an actor")),
-            Event::D1 { .. } => return Err(anyhow!("d1 event sent to an actor")),
+            Event::Kv { .. } | Event::D1 { .. } | Event::Queue { .. } | Event::Workflow { .. } => {
+                return Err(anyhow!("a service event was sent to an actor"))
+            }
         })
     }
 }
@@ -977,6 +1052,153 @@ impl HostState {
             .r2_bucket(binding)
             .ok_or_else(|| format!("no r2 bucket bound as {binding}"))?;
         Ok((node.clone(), format!("r2/{}/{key}", types::enc(b))))
+    }
+
+    /// Dispatch a service event, mapping a handler error to `Err`.
+    fn service(&self, scope: Scope, event: Event) -> impl std::future::Future<Output = Result<Reply, String>> + Send + 'static {
+        let fut = self.dispatcher(scope, event);
+        async move {
+            match fut.await? {
+                Reply::Error { message } => Err(message),
+                r => Ok(r),
+            }
+        }
+    }
+
+    /// The workflow name bound as `binding`.
+    fn workflow_name(&self, binding: &str) -> Result<(Arc<Node>, String), String> {
+        let node = self.node()?;
+        let app = node.app().ok_or("no deployment loaded")?;
+        let name = app
+            .config
+            .workflow(binding)
+            .map(|w| w.name.clone())
+            .ok_or_else(|| format!("no workflow bound as {binding}"))?;
+        Ok((node, name))
+    }
+
+    /// Resolve a workflow instance that must already exist. Checking the
+    /// ownership record first keeps unknown ids from creating cells.
+    fn existing_instance(&self, binding: &str, id: &str) -> impl std::future::Future<Output = Result<Scope, String>> + Send + 'static {
+        let resolved = self.workflow_name(binding);
+        let id = id.to_string();
+        async move {
+            let (node, name) = resolved?;
+            if !crate::workflow::valid_id(&id) {
+                return Err("workflow instance not found".into());
+            }
+            let scope = Scope::Workflow { name, id };
+            let key = format!("cells/{}/own.json", scope.key());
+            match node.bucket.get(&key).await {
+                Ok(Some(_)) => Ok(scope),
+                Ok(None) => Err("workflow instance not found".into()),
+                Err(e) => Err(format!("{e:#}")),
+            }
+        }
+    }
+}
+
+impl rcell::app::queue_types::Host for HostState {}
+impl rcell::app::workflow_types::Host for HostState {}
+
+impl rcell::app::queues::Host for HostState {
+    async fn send(&mut self, binding: String, messages: Vec<OutgoingMessage>) -> Result<(), String> {
+        use crate::queue::{MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, MAX_MESSAGE_BYTES};
+        let node = self.node()?;
+        let app = node.app().ok_or("no deployment loaded")?;
+        let producer = app
+            .config
+            .queue_producer(&binding)
+            .ok_or_else(|| format!("no queue bound as {binding}"))?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        if messages.len() > MAX_BATCH_MESSAGES {
+            return Err(format!("at most {MAX_BATCH_MESSAGES} messages per send"));
+        }
+        let mut total = 0;
+        let mut out = Vec::with_capacity(messages.len());
+        for m in messages {
+            if m.body.len() > MAX_MESSAGE_BYTES {
+                return Err(format!("a message is at most {MAX_MESSAGE_BYTES} bytes"));
+            }
+            total += m.body.len();
+            let delay = m.delay_seconds.unwrap_or(producer.delivery_delay);
+            if delay > crate::config::MAX_DELAY_SECONDS {
+                return Err(format!("delay_seconds is at most {}", crate::config::MAX_DELAY_SECONDS));
+            }
+            out.push(types::QueueSend {
+                body: m.body,
+                content_type: if m.content_type.is_empty() { "bytes".into() } else { m.content_type },
+                delay_seconds: delay,
+            });
+        }
+        if total > MAX_BATCH_BYTES {
+            return Err(format!("a send is at most {MAX_BATCH_BYTES} bytes"));
+        }
+        let scope = Scope::Queue { name: producer.queue.clone() };
+        match self.service(scope, Event::Queue { op: types::QueueOp::Send { messages: out } }).await? {
+            Reply::Unit => Ok(()),
+            other => Err(format!("queue send not acknowledged: {other:?}")),
+        }
+    }
+}
+
+fn instance_status(s: &str) -> InstanceStatus {
+    match s {
+        "queued" => InstanceStatus::Queued,
+        "running" => InstanceStatus::Running,
+        "paused" => InstanceStatus::Paused,
+        "waiting" => InstanceStatus::Waiting,
+        "complete" => InstanceStatus::Complete,
+        "terminated" => InstanceStatus::Terminated,
+        _ => InstanceStatus::Errored,
+    }
+}
+
+impl rcell::app::workflows::Host for HostState {
+    async fn create(&mut self, binding: String, id: Option<String>, params: Vec<u8>) -> Result<String, String> {
+        let (_, name) = self.workflow_name(&binding)?;
+        let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        if !crate::workflow::valid_id(&id) {
+            return Err("a workflow instance id is 1-100 characters of [A-Za-z0-9_-]".into());
+        }
+        if params.len() > crate::workflow::MAX_PAYLOAD {
+            return Err("workflow params are at most 1 MiB".into());
+        }
+        let scope = Scope::Workflow { name, id: id.clone() };
+        match self.service(scope, Event::Workflow { op: types::WorkflowOp::Create { params } }).await? {
+            Reply::Unit => Ok(id),
+            other => Err(format!("workflow create not acknowledged: {other:?}")),
+        }
+    }
+
+    async fn status(&mut self, binding: String, id: String) -> Result<InstanceInfo, String> {
+        let scope = self.existing_instance(&binding, &id).await?;
+        match self.service(scope, Event::Workflow { op: types::WorkflowOp::Status }).await? {
+            Reply::Bytes { data } => {
+                let info: crate::workflow::Info = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+                Ok(InstanceInfo {
+                    status: instance_status(&info.status),
+                    output: info.output.map(|v| serde_json::to_vec(&v).unwrap_or_default()),
+                    error: info.error,
+                })
+            }
+            other => Err(format!("unexpected reply {other:?}")),
+        }
+    }
+
+    async fn control(&mut self, binding: String, id: String, action: InstanceAction) -> Result<(), String> {
+        let scope = self.existing_instance(&binding, &id).await?;
+        let op = match action {
+            InstanceAction::Pause => types::WorkflowOp::Pause,
+            InstanceAction::Resume => types::WorkflowOp::Resume,
+            InstanceAction::Terminate => types::WorkflowOp::Terminate,
+        };
+        match self.service(scope, Event::Workflow { op }).await? {
+            Reply::Unit => Ok(()),
+            other => Err(format!("workflow {action:?} not acknowledged: {other:?}")),
+        }
     }
 }
 

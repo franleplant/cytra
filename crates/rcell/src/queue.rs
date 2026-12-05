@@ -1,0 +1,389 @@
+//! Queues: each queue is a host-implemented cell (`queue/<name>`) whose
+//! replicated SQLite database holds the messages.
+//!
+//! - **Send.** A producer call inserts the messages in one transaction; the
+//!   reply waits for the bucket proof like any other cell write.
+//! - **Delivery.** The queue's alarm (`_rcell_alarm` + a `wake/` hint) is
+//!   kept at the next moment a batch is due: now when `max_batch_size`
+//!   messages are visible, otherwise the oldest message's visibility time
+//!   plus `max_batch_timeout`. The alarm event *leases* a batch: it bumps
+//!   each message's `attempts`, hides it until the lease expires, and makes
+//!   that durable before the owner node hands the batch to the worker's
+//!   `queue` export. The handler's outcome comes back as a `Settle` event
+//!   carrying the lease id: acked messages are deleted, retried ones become
+//!   visible again after their delay, and a message past `max_retries`
+//!   moves to the dead-letter queue (or is dropped with a log).
+//! - **At least once, never concurrently.** A leased message stays hidden
+//!   for the event timeout plus a margin, and the guest cannot run longer
+//!   than the event timeout, so a lease that expires (owner crash, lost
+//!   settle) is redelivered only after the first handler is gone. Leasing
+//!   runs inside the queue cell, which has one owner fleet-wide; a new owner
+//!   restores the leases from the bucket and redelivers when they expire.
+
+use crate::config::QueueConsumer;
+use crate::engine;
+use crate::node::Node;
+use crate::types::{now_ms, Event, QueueOp, QueueSend, Reply, Scope, Settle};
+use anyhow::{anyhow, bail, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS q_messages(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  body BLOB NOT NULL,
+  content_type TEXT NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  visible_ms INTEGER NOT NULL,
+  lease TEXT
+);
+CREATE INDEX IF NOT EXISTS q_messages_visible ON q_messages(visible_ms);
+";
+
+/// Cloudflare's producer limits.
+pub const MAX_MESSAGE_BYTES: usize = 128_000;
+pub const MAX_BATCH_MESSAGES: usize = 100;
+pub const MAX_BATCH_BYTES: usize = 256_000;
+
+/// Extra time a lease outlives the event timeout (clock skew, settle trip).
+const LEASE_MARGIN: Duration = Duration::from_secs(2);
+
+/// A message handed to the consumer.
+#[derive(Debug, Clone)]
+pub struct Delivered {
+    pub id: String,
+    pub body: Vec<u8>,
+    pub content_type: String,
+    pub timestamp_ms: i64,
+    pub attempts: u32,
+}
+
+/// Work a queue event asks for once its writes are durable.
+pub struct Delivery {
+    pub queue: String,
+    pub lease: String,
+    pub messages: Vec<Delivered>,
+}
+
+/// Run `f` in one write transaction.
+pub fn in_txn<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    match f(conn) {
+        Ok(v) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+pub fn set_alarm(conn: &Connection, at: Option<i64>) -> Result<()> {
+    match at {
+        Some(at) => conn.execute(
+            "INSERT INTO _rcell_alarm(id, at_ms, retries) VALUES (1, ?, 0) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, retries = 0",
+            [at],
+        )?,
+        None => conn.execute("DELETE FROM _rcell_alarm WHERE id = 1", [])?,
+    };
+    Ok(())
+}
+
+/// The defaults Cloudflare applies, used to settle messages of a queue whose
+/// consumer was removed while a batch was in flight.
+fn fallback_consumer(queue: &str) -> QueueConsumer {
+    QueueConsumer {
+        queue: queue.to_string(),
+        max_batch_size: 10,
+        max_batch_timeout: 5,
+        max_retries: 3,
+        dead_letter_queue: None,
+        retry_delay: 0,
+    }
+}
+
+/// When the next batch is due, or `None` with no messages.
+fn next_wake(conn: &Connection, c: &QueueConsumer, now: i64) -> Result<Option<i64>> {
+    let visible: i64 = conn.query_row("SELECT count(*) FROM q_messages WHERE visible_ms <= ?", [now], |r| r.get(0))?;
+    if visible >= c.max_batch_size as i64 {
+        return Ok(Some(now));
+    }
+    let oldest: Option<i64> = conn.query_row("SELECT min(visible_ms) FROM q_messages", [], |r| r.get(0))?;
+    Ok(oldest.map(|t| t + c.max_batch_timeout as i64 * 1000))
+}
+
+/// Handle one event of the queue cell `name`.
+pub async fn event(
+    conn: &Connection,
+    node: &Arc<Node>,
+    scope: &Scope,
+    name: &str,
+    event: Event,
+    chain: &[String],
+    deliveries: &mut Vec<Delivery>,
+) -> Result<Reply> {
+    let app = node.app().ok_or_else(|| anyhow!("no deployment loaded"))?;
+    let consumer = app.config.queue_consumer(name).cloned();
+    let mut chain = chain.to_vec();
+    chain.push(scope.key());
+    match event {
+        Event::Queue { op: QueueOp::Send { messages } } => {
+            let now = now_ms();
+            in_txn(conn, |c| {
+                for m in &messages {
+                    c.execute(
+                        "INSERT INTO q_messages(id, body, content_type, timestamp_ms, attempts, visible_ms) VALUES (?, ?, ?, ?, 0, ?)",
+                        params![
+                            uuid::Uuid::new_v4().simple().to_string(),
+                            m.body,
+                            m.content_type,
+                            now,
+                            now + m.delay_seconds as i64 * 1000
+                        ],
+                    )?;
+                }
+                if let Some(cons) = &consumer {
+                    set_alarm(c, next_wake(c, cons, now)?)?;
+                }
+                Ok(())
+            })?;
+            Ok(Reply::Unit)
+        }
+        Event::Queue { op: QueueOp::Settle { lease, settlements } } => {
+            let cons = consumer.unwrap_or_else(|| fallback_consumer(name));
+            let now = now_ms();
+            let mut acks = Vec::new();
+            let mut retries = Vec::new();
+            let mut exhausted = Vec::new();
+            for (id, s) in settlements {
+                let row: Option<(u32, Vec<u8>, String)> = conn
+                    .query_row(
+                        "SELECT attempts, body, content_type FROM q_messages WHERE id = ? AND lease = ?",
+                        params![id, lease],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                // A settle for a lease that expired and was re-leased is stale.
+                let Some((attempts, body, content_type)) = row else { continue };
+                match s {
+                    Settle::Ack => acks.push(id),
+                    Settle::Retry { .. } if attempts > cons.max_retries => {
+                        exhausted.push((id, body, content_type));
+                    }
+                    Settle::Retry { delay_seconds } => {
+                        retries.push((id, delay_seconds.unwrap_or(cons.retry_delay).min(crate::config::MAX_DELAY_SECONDS)))
+                    }
+                }
+            }
+            dead_letter(node, &cons, &exhausted, &chain).await?;
+            in_txn(conn, |c| {
+                for id in acks.iter().chain(exhausted.iter().map(|(id, _, _)| id)) {
+                    c.execute("DELETE FROM q_messages WHERE id = ?", [id])?;
+                }
+                for (id, delay) in &retries {
+                    c.execute(
+                        "UPDATE q_messages SET lease = NULL, visible_ms = ? WHERE id = ?",
+                        params![now + *delay as i64 * 1000, id],
+                    )?;
+                }
+                set_alarm(c, next_wake(c, &cons, now)?)?;
+                Ok(())
+            })?;
+            Ok(Reply::Unit)
+        }
+        Event::Queue { op: QueueOp::Stats } => {
+            let now = now_ms();
+            let mut stmt = conn.prepare(
+                "SELECT id, attempts, visible_ms, lease IS NOT NULL, body FROM q_messages ORDER BY seq LIMIT 1000",
+            )?;
+            let messages = stmt
+                .query_map([], |r| {
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "attempts": r.get::<_, i64>(1)?,
+                        "visible_ms": r.get::<_, i64>(2)?,
+                        "leased": r.get::<_, bool>(3)?,
+                        "body": String::from_utf8_lossy(&r.get::<_, Vec<u8>>(4)?),
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let visible: i64 =
+                conn.query_row("SELECT count(*) FROM q_messages WHERE visible_ms <= ?", [now], |r| r.get(0))?;
+            let out = serde_json::json!({
+                "queue": name,
+                "messages": messages.len(),
+                "visible": visible,
+                "list": messages,
+            });
+            Ok(Reply::Bytes { data: serde_json::to_vec(&out)? })
+        }
+        Event::Alarm => {
+            let now = now_ms();
+            match engine::read_alarm(conn)? {
+                Some((at, _)) if at <= now => {}
+                // Not due, or gone: a stale hint (the cell reconciles hints).
+                _ => return Ok(Reply::Unit),
+            }
+            let Some(cons) = consumer else {
+                // Nobody consumes this queue: messages wait for a consumer.
+                set_alarm(conn, None)?;
+                return Ok(Reply::Unit);
+            };
+            // Leases that expired after the last allowed attempt: the handler
+            // never settled them (a crash, or a lost settle).
+            let exhausted = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, body, content_type FROM q_messages WHERE visible_ms <= ? AND attempts > ? ORDER BY seq LIMIT 100",
+                )?;
+                let rows = stmt
+                    .query_map(params![now, cons.max_retries], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<(String, Vec<u8>, String)>, _>>()?;
+                rows
+            };
+            dead_letter(node, &cons, &exhausted, &chain).await?;
+            let visibility = app.limits.event_timeout + LEASE_MARGIN;
+            let delivery = in_txn(conn, |c| {
+                for (id, _, _) in &exhausted {
+                    c.execute("DELETE FROM q_messages WHERE id = ?", [id])?;
+                }
+                let (visible, oldest): (i64, Option<i64>) = c.query_row(
+                    "SELECT count(*), min(visible_ms) FROM q_messages WHERE visible_ms <= ? AND attempts <= ?",
+                    params![now, cons.max_retries],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let due = match oldest {
+                    Some(t) => visible >= cons.max_batch_size as i64 || t + cons.max_batch_timeout as i64 * 1000 <= now,
+                    None => false,
+                };
+                let mut delivery = None;
+                if due {
+                    let lease = uuid::Uuid::new_v4().simple().to_string();
+                    let mut stmt = c.prepare(
+                        "SELECT id, body, content_type, timestamp_ms, attempts FROM q_messages WHERE visible_ms <= ? AND attempts <= ? ORDER BY seq LIMIT ?",
+                    )?;
+                    let messages = stmt
+                        .query_map(params![now, cons.max_retries, cons.max_batch_size], |r| {
+                            Ok(Delivered {
+                                id: r.get(0)?,
+                                body: r.get(1)?,
+                                content_type: r.get(2)?,
+                                timestamp_ms: r.get(3)?,
+                                attempts: r.get::<_, u32>(4)? + 1,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let until = now + visibility.as_millis() as i64;
+                    for m in &messages {
+                        c.execute(
+                            "UPDATE q_messages SET attempts = attempts + 1, lease = ?, visible_ms = ? WHERE id = ?",
+                            params![lease, until, m.id],
+                        )?;
+                    }
+                    delivery = Some(Delivery {
+                        queue: name.to_string(),
+                        lease,
+                        messages,
+                    });
+                }
+                set_alarm(c, next_wake(c, &cons, now)?)?;
+                Ok(delivery)
+            })?;
+            deliveries.extend(delivery);
+            Ok(Reply::Unit)
+        }
+        other => bail!("unexpected event for a queue: {other:?}"),
+    }
+}
+
+/// Send exhausted messages to the consumer's dead-letter queue (durable
+/// there before the caller deletes them here), or drop them with a log.
+async fn dead_letter(
+    node: &Arc<Node>,
+    cons: &QueueConsumer,
+    exhausted: &[(String, Vec<u8>, String)],
+    chain: &[String],
+) -> Result<()> {
+    if exhausted.is_empty() {
+        return Ok(());
+    }
+    let Some(dlq) = &cons.dead_letter_queue else {
+        for (id, _, _) in exhausted {
+            tracing::warn!(queue = %cons.queue, message = %id, "message exceeded max_retries and there is no dead_letter_queue: dropped");
+        }
+        return Ok(());
+    };
+    let messages = exhausted
+        .iter()
+        .map(|(_, body, content_type)| QueueSend {
+            body: body.clone(),
+            content_type: content_type.clone(),
+            delay_seconds: 0,
+        })
+        .collect();
+    let reply = node
+        .dispatch(
+            Scope::Queue { name: dlq.clone() },
+            Event::Queue { op: QueueOp::Send { messages } },
+            chain.to_vec(),
+        )
+        .await?;
+    match reply {
+        Reply::Unit => {
+            tracing::info!(queue = %cons.queue, dlq = %dlq, count = exhausted.len(), "moved messages to the dead-letter queue");
+            Ok(())
+        }
+        other => bail!("dead-letter queue {dlq} refused the messages: {other:?}"),
+    }
+}
+
+/// Hand a leased batch to the consumer on this node, then settle it with
+/// the queue cell, wherever that cell lives by then.
+pub fn spawn_delivery(node: &Arc<Node>, d: Delivery) {
+    let node = node.clone();
+    node.rt.clone().spawn(async move {
+        let outcome = match node.app() {
+            Some(app) => app.queue_batch(&node, &d.queue, &d.messages).await,
+            None => Err(anyhow!("no deployment loaded")),
+        };
+        let mut given = match outcome {
+            Ok((s, error)) => {
+                if let Some(e) = error {
+                    tracing::warn!(queue = %d.queue, "queue handler failed: {e}");
+                }
+                s
+            }
+            Err(e) => {
+                tracing::warn!(queue = %d.queue, "queue handler trapped: {e:#}");
+                Vec::new()
+            }
+        };
+        // Every delivered message is settled exactly once; missing ones retry.
+        let settlements: Vec<(String, Settle)> = d
+            .messages
+            .iter()
+            .map(|m| {
+                let s = given
+                    .iter()
+                    .position(|(id, _)| *id == m.id)
+                    .map(|i| given.swap_remove(i).1)
+                    .unwrap_or(Settle::Retry { delay_seconds: None });
+                (m.id.clone(), s)
+            })
+            .collect();
+        let scope = Scope::Queue { name: d.queue.clone() };
+        match node
+            .dispatch(scope, Event::Queue { op: QueueOp::Settle { lease: d.lease, settlements } }, vec![])
+            .await
+        {
+            Ok(Reply::Unit) => {}
+            Ok(other) => tracing::warn!(queue = %d.queue, "settle failed: {other:?}"),
+            // The lease expires and the batch is redelivered.
+            Err(e) => tracing::warn!(queue = %d.queue, "settle failed: {e:#}"),
+        }
+    });
+}

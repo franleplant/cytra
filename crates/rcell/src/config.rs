@@ -10,13 +10,19 @@
 //!   "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
 //!   "d1_databases": [{ "binding": "DB", "database_name": "main" }],
 //!   "assets": { "directory": "public", "binding": "ASSETS" },
-//!   "triggers": { "crons": ["*/5 * * * *"] }
+//!   "triggers": { "crons": ["*/5 * * * *"] },
+//!   "queues": {
+//!     "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+//!     "consumers": [{ "queue": "jobs", "max_batch_size": 10, "max_batch_timeout": 5,
+//!                     "max_retries": 3, "dead_letter_queue": "jobs-dlq", "retry_delay": 0 }]
+//!   },
+//!   "workflows": [{ "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" }]
 //! }
 //! ```
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -41,6 +47,10 @@ pub struct AppConfig {
     pub assets: Option<AssetsConfig>,
     #[serde(default)]
     pub triggers: Triggers,
+    #[serde(default)]
+    pub queues: Queues,
+    #[serde(default)]
+    pub workflows: Vec<WorkflowBinding>,
     /// Source paths `rcell dev` watches (default: `src`, `Cargo.toml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch: Vec<String>,
@@ -124,6 +134,64 @@ pub struct Triggers {
     pub crons: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Queues {
+    #[serde(default)]
+    pub producers: Vec<QueueProducer>,
+    #[serde(default)]
+    pub consumers: Vec<QueueConsumer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueProducer {
+    pub binding: String,
+    pub queue: String,
+    /// Default delay in seconds for messages sent through this binding.
+    #[serde(default)]
+    pub delivery_delay: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueConsumer {
+    pub queue: String,
+    #[serde(default = "default_batch_size")]
+    pub max_batch_size: u32,
+    /// Seconds to wait for a full batch before delivering a partial one.
+    #[serde(default = "default_batch_timeout")]
+    pub max_batch_timeout: u32,
+    /// Redeliveries after the first attempt before a message moves to the
+    /// dead-letter queue (or is dropped when none is set).
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_queue: Option<String>,
+    /// Default delay in seconds before a retried message is delivered again.
+    #[serde(default)]
+    pub retry_delay: u32,
+}
+
+fn default_batch_size() -> u32 {
+    10
+}
+fn default_batch_timeout() -> u32 {
+    5
+}
+fn default_max_retries() -> u32 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowBinding {
+    pub binding: String,
+    /// The workflow's name; instances are cells `workflow/<name>/<id>`.
+    pub name: String,
+    /// The `WorkflowEntrypoint` class in the component.
+    pub class_name: String,
+}
+
+/// The longest message delay Cloudflare allows, enforced the same way.
+pub const MAX_DELAY_SECONDS: u32 = 86_400;
+
 impl AppConfig {
     pub fn load(path: &Path) -> Result<AppConfig> {
         let raw = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -166,6 +234,58 @@ impl AppConfig {
                 bail!("assets.directory is empty");
             }
         }
+        for p in &self.queues.producers {
+            if p.binding.is_empty() || p.queue.is_empty() {
+                bail!("a queue producer needs a binding and a queue");
+            }
+            if !bindings.insert(p.binding.as_str()) {
+                bail!("queue producer binding {:?} is declared twice", p.binding);
+            }
+            if p.delivery_delay > MAX_DELAY_SECONDS {
+                bail!("queue producer {}: delivery_delay is at most {MAX_DELAY_SECONDS}", p.binding);
+            }
+        }
+        let mut consumed = HashSet::new();
+        for c in &self.queues.consumers {
+            if c.queue.is_empty() {
+                bail!("a queue consumer needs a queue");
+            }
+            if !consumed.insert(c.queue.as_str()) {
+                bail!("queue {:?} has two consumers (one consumer per queue)", c.queue);
+            }
+            if !(1..=100).contains(&c.max_batch_size) {
+                bail!("queue consumer {}: max_batch_size must be 1..=100", c.queue);
+            }
+            if c.max_batch_timeout > 60 {
+                bail!("queue consumer {}: max_batch_timeout is at most 60 seconds", c.queue);
+            }
+            if c.max_retries > 100 {
+                bail!("queue consumer {}: max_retries is at most 100", c.queue);
+            }
+            if c.retry_delay > MAX_DELAY_SECONDS {
+                bail!("queue consumer {}: retry_delay is at most {MAX_DELAY_SECONDS}", c.queue);
+            }
+            match c.dead_letter_queue.as_deref() {
+                Some("") => bail!("queue consumer {}: empty dead_letter_queue", c.queue),
+                Some(d) if d == c.queue => {
+                    bail!("queue consumer {}: the dead-letter queue cannot be the queue itself", c.queue)
+                }
+                _ => {}
+            }
+        }
+        let mut wf_bindings = HashSet::new();
+        let mut wf_names = HashSet::new();
+        for w in &self.workflows {
+            if w.binding.is_empty() || w.name.is_empty() || w.class_name.is_empty() {
+                bail!("a workflow needs a binding, a name and a class_name");
+            }
+            if !wf_bindings.insert(w.binding.as_str()) {
+                bail!("workflow binding {:?} is declared twice", w.binding);
+            }
+            if !wf_names.insert(w.name.as_str()) {
+                bail!("workflow name {:?} is declared twice", w.name);
+            }
+        }
         Ok(())
     }
 
@@ -201,5 +321,60 @@ impl AppConfig {
             .iter()
             .find(|k| k.binding == binding)
             .map(|k| k.bucket_name.as_str())
+    }
+
+    pub fn queue_producer(&self, binding: &str) -> Option<&QueueProducer> {
+        self.queues.producers.iter().find(|p| p.binding == binding)
+    }
+
+    pub fn queue_consumer(&self, queue: &str) -> Option<&QueueConsumer> {
+        self.queues.consumers.iter().find(|c| c.queue == queue)
+    }
+
+    pub fn workflow(&self, binding: &str) -> Option<&WorkflowBinding> {
+        self.workflows.iter().find(|w| w.binding == binding)
+    }
+
+    pub fn workflow_by_name(&self, name: &str) -> Option<&WorkflowBinding> {
+        self.workflows.iter().find(|w| w.name == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(v: serde_json::Value) -> Result<AppConfig> {
+        let c: AppConfig = serde_json::from_value(v)?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    #[test]
+    fn queue_and_workflow_config() {
+        let c = parse(serde_json::json!({
+            "name": "x",
+            "queues": {
+                "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+                "consumers": [{ "queue": "jobs", "dead_letter_queue": "dlq" }]
+            },
+            "workflows": [{ "binding": "W", "name": "w", "class_name": "Flow" }]
+        }))
+        .unwrap();
+        let q = c.queue_consumer("jobs").unwrap();
+        assert_eq!((q.max_batch_size, q.max_batch_timeout, q.max_retries, q.retry_delay), (10, 5, 3, 0));
+        assert_eq!(c.queue_producer("JOBS").unwrap().queue, "jobs");
+        assert_eq!(c.workflow("W").unwrap().class_name, "Flow");
+
+        for bad in [
+            serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a" }, { "queue": "a" }] } }),
+            serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "max_batch_size": 0 }] } }),
+            serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "max_batch_timeout": 61 }] } }),
+            serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "dead_letter_queue": "a" }] } }),
+            serde_json::json!({ "name": "x", "queues": { "producers": [{ "binding": "A", "queue": "a" }, { "binding": "A", "queue": "b" }] } }),
+            serde_json::json!({ "name": "x", "workflows": [{ "binding": "A", "name": "a", "class_name": "C" }, { "binding": "B", "name": "a", "class_name": "C" }] }),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
     }
 }

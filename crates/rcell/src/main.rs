@@ -105,6 +105,11 @@ enum Cmd {
         /// Only this actor class.
         class: Option<String>,
     },
+    /// Inspect workflow instances.
+    Workflows {
+        #[command(subcommand)]
+        op: WorkflowsOp,
+    },
     /// Read and write R2-binding objects directly in the bucket.
     R2 {
         #[command(subcommand)]
@@ -161,6 +166,23 @@ enum MigrationsCmd {
         binding: String,
         #[arg(long, default_value = ".")]
         path: PathBuf,
+        #[command(flatten)]
+        bucket: BucketArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkflowsOp {
+    /// Instances of the workflow bound as BINDING, with their owners.
+    List {
+        binding: String,
+        #[command(flatten)]
+        bucket: BucketArgs,
+    },
+    /// Status, output and steps of one instance (asks a live node).
+    Status {
+        binding: String,
+        id: String,
         #[command(flatten)]
         bucket: BucketArgs,
     },
@@ -264,6 +286,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Workflows { op } => workflows(op).await,
         Cmd::R2 { op } => match op {
             R2Op::Put { bucket_name, key, path, bucket } => {
                 let data = std::fs::read(&path)?;
@@ -370,6 +393,65 @@ async fn d1_cli(op: D1Cmd) -> Result<()> {
                 println!("Applied {name}");
             }
             Ok(())
+        }
+    }
+}
+
+/// The workflow name a binding refers to in the current deployment.
+async fn workflow_name(bucket: &Bucket, binding: &str) -> Result<String> {
+    let Some((dep, _)) = bucket.get_json::<Deployment>("deploy/current.json").await? else {
+        bail!("no deployment in the bucket");
+    };
+    match dep.config.workflow(binding) {
+        Some(w) => Ok(w.name.clone()),
+        None => bail!("the deployment has no workflow bound as {binding}"),
+    }
+}
+
+async fn workflows(op: WorkflowsOp) -> Result<()> {
+    match op {
+        WorkflowsOp::List { binding, bucket } => {
+            let b = bucket.open()?;
+            let name = workflow_name(&b, &binding).await?;
+            let prefix = format!("cells/workflow/{}/", rcell::types::enc(&name));
+            for (key, _) in b.list(&prefix).await? {
+                let Some(scope_key) = key.strip_prefix("cells/").and_then(|k| k.strip_suffix("/own.json")) else { continue };
+                let Some(Scope::Workflow { id, .. }) = Scope::from_key(scope_key) else { continue };
+                let owner = match b.get_json::<OwnRecord>(&key).await?.map(|(r, _)| r) {
+                    Some(r) if r.node.is_empty() => format!("released (epoch {})", r.epoch),
+                    Some(r) => format!("{} (epoch {})", r.node, r.epoch),
+                    None => "-".into(),
+                };
+                println!("{id}\t{owner}");
+            }
+            Ok(())
+        }
+        WorkflowsOp::Status { binding, id, bucket } => {
+            let b = bucket.open()?;
+            let name = workflow_name(&b, &binding).await?;
+            let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
+            for (key, _) in b.list("nodes/").await? {
+                let Some((lease, _)) = b.get_json::<NodeLease>(&key).await? else { continue };
+                if lease.expires_ms <= now_ms() {
+                    continue;
+                }
+                let url = format!(
+                    "http://{}/workflow/{}/{}",
+                    lease.advertise,
+                    percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC),
+                    percent_encoding::utf8_percent_encode(&id, percent_encoding::NON_ALPHANUMERIC)
+                );
+                let Ok(r) = http.get(url).send().await else { continue };
+                let status = r.status();
+                let body = r.text().await.unwrap_or_default();
+                if status.is_success() {
+                    let v: serde_json::Value = serde_json::from_str(&body)?;
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                    return Ok(());
+                }
+                bail!("{status}: {body}");
+            }
+            bail!("no live node answered (is the fleet running?)")
         }
     }
 }

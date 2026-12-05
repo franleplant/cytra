@@ -235,6 +235,22 @@ enum Kind {
     D1 {
         conn: rusqlite::Connection,
     },
+    Queue {
+        name: String,
+        conn: rusqlite::Connection,
+    },
+    Workflow {
+        name: String,
+        conn: rusqlite::Connection,
+    },
+}
+
+/// Work an event asks for once its writes are durable.
+enum Effect {
+    /// The cell's alarm is due: dispatch it now instead of waiting for the
+    /// next `wake/` scan.
+    Kick,
+    Deliver(crate::queue::Delivery),
 }
 
 struct ActiveCell {
@@ -270,11 +286,20 @@ fn ltx_client(node: &Node, scope: &Scope, epoch: u64) -> ObjectStoreClient {
 const KV_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;";
 
 async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
-    if let Scope::Actor { class, .. } = scope {
-        let app = node.app().ok_or_else(|| anyhow!("no deployment loaded"))?;
-        if !app.classes.iter().any(|c| c == class) {
-            bail!("the deployment has no actor class {class:?}");
+    match scope {
+        Scope::Actor { class, .. } => {
+            let app = node.app().ok_or_else(|| anyhow!("no deployment loaded"))?;
+            if !app.classes.iter().any(|c| c == class) {
+                bail!("the deployment has no actor class {class:?}");
+            }
         }
+        Scope::Workflow { name, .. } => {
+            let app = node.app().ok_or_else(|| anyhow!("no deployment loaded"))?;
+            if app.config.workflow_by_name(name).is_none() {
+                bail!("the deployment has no workflow {name:?}");
+            }
+        }
+        Scope::Kv { .. } | Scope::D1 { .. } | Scope::Queue { .. } => {}
     }
     let key = own_key(scope);
     let mine = |epoch| OwnRecord {
@@ -343,6 +368,14 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
         Scope::Actor { .. } => conn.execute_batch(engine::SYSTEM_SCHEMA)?,
         Scope::Kv { .. } => conn.execute_batch(KV_SCHEMA)?,
         Scope::D1 { .. } => {}
+        Scope::Queue { .. } => {
+            conn.execute_batch(engine::SYSTEM_SCHEMA)?;
+            conn.execute_batch(crate::queue::SCHEMA)?;
+        }
+        Scope::Workflow { .. } => {
+            conn.execute_batch(engine::SYSTEM_SCHEMA)?;
+            conn.execute_batch(crate::workflow::SCHEMA)?;
+        }
     }
     let mut replica = Replica::new(db, ltx_client(node, scope, epoch));
     replica.seed_pos(Pos::ZERO);
@@ -362,6 +395,8 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
             },
             Scope::Kv { .. } => Kind::Kv { conn },
             Scope::D1 { .. } => Kind::D1 { conn },
+            Scope::Queue { name } => Kind::Queue { name: name.clone(), conn },
+            Scope::Workflow { name, .. } => Kind::Workflow { name: name.clone(), conn },
         },
         fenced: false,
     };
@@ -401,7 +436,7 @@ async fn restore_latest(node: &Node, scope: &Scope, epoch: u64, out: &Path) -> R
 impl ActiveCell {
     fn conn(&mut self) -> &rusqlite::Connection {
         match &mut self.kind {
-            Kind::Kv { conn } | Kind::D1 { conn } => conn,
+            Kind::Kv { conn } | Kind::D1 { conn } | Kind::Queue { conn, .. } | Kind::Workflow { conn, .. } => conn,
             Kind::Actor { inst: Some((i, _)), .. } => i.store.data().conn.as_ref().expect("actor conn"),
             Kind::Actor { conn: Some(c), .. } => c,
             Kind::Actor { .. } => unreachable!("actor connection lost"),
@@ -436,12 +471,13 @@ impl ActiveCell {
         reply: &SharedReply,
     ) -> Result<Reply> {
         let before = engine::total_changes(self.conn());
-        let alarm_before = match self.kind {
-            Kind::Actor { .. } => engine::read_alarm(self.conn())?,
-            Kind::Kv { .. } | Kind::D1 { .. } => None,
-        };
+        let has_alarm = !matches!(self.kind, Kind::Kv { .. } | Kind::D1 { .. });
+        let is_actor = matches!(self.kind, Kind::Actor { .. });
+        let is_alarm = matches!(event, Event::Alarm);
+        let alarm_before = if has_alarm { engine::read_alarm(self.conn())? } else { None };
+        let mut effects = Vec::new();
         let mut d1_wrote = false;
-        let (reply, outbox) = match &self.kind {
+        let (reply, outbox) = match &mut self.kind {
             Kind::Kv { .. } => {
                 let Event::Kv { op } = event else { bail!("non-kv event sent to a kv namespace") };
                 (self.kv_event(op)?, Vec::new())
@@ -455,6 +491,15 @@ impl ActiveCell {
                 (reply, Vec::new())
             }
             Kind::Actor { .. } => self.actor_event(node, event, chain, body, reply).await?,
+            Kind::Queue { name, conn } => {
+                let mut deliveries = Vec::new();
+                let r = crate::queue::event(conn, node, &self.scope, name, event, &chain, &mut deliveries).await?;
+                effects.extend(deliveries.into_iter().map(Effect::Deliver));
+                (r, Vec::new())
+            }
+            Kind::Workflow { name, conn } => {
+                (crate::workflow::event(conn, node, &self.scope, name, event, &chain).await?, Vec::new())
+            }
         };
         let wrote = d1_wrote || engine::total_changes(self.conn()) != before;
         if self.fenced {
@@ -466,16 +511,29 @@ impl ActiveCell {
         if wrote {
             if let Err(e) = self.make_durable(node).await {
                 self.fenced = true;
-                // Never acknowledge: the write may not survive.
+                // Never acknowledge (and start nothing): the write may not
+                // survive.
                 return Ok(Reply::Http {
                     resp: HttpResp::text(503, format!("write not acknowledged: {e:#}")),
                 });
             }
         }
-        if let Kind::Actor { .. } = self.kind {
-            let alarm_after = engine::read_alarm(self.conn())?;
-            if alarm_after.map(|a| a.0) != alarm_before.map(|a| a.0) {
-                self.publish_wake(node, alarm_after.map(|a| a.0)).await?;
+        if has_alarm {
+            let alarm_after = engine::read_alarm(self.conn())?.map(|a| a.0);
+            let changed = alarm_after != alarm_before.map(|a| a.0);
+            // Service cells reconcile their hints on every alarm event, as an
+            // actor does for a stale one.
+            if changed || (is_alarm && !is_actor) {
+                self.publish_wake(node, alarm_after).await?;
+            }
+            if !is_actor && (changed || is_alarm) && alarm_after.is_some_and(|at| at <= now_ms()) {
+                effects.push(Effect::Kick);
+            }
+        }
+        for effect in effects {
+            match effect {
+                Effect::Kick => node.kick(self.scope.clone()),
+                Effect::Deliver(d) => crate::queue::spawn_delivery(node, d),
             }
         }
         // The output gate is open: the event's writes are durable.

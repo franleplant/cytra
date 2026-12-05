@@ -1,0 +1,24 @@
+{
+  "name": "queues-workflows",
+  "main": "target/wasm32-wasip2/release/queues_workflows.wasm",
+  "build": "cargo build --release --target wasm32-wasip2",
+  "queues": {
+    "producers": [
+      { "binding": "JOBS", "queue": "jobs" },
+      { "binding": "BATCH", "queue": "batched" }
+    ],
+    "consumers": [
+      {
+        "queue": "jobs",
+        "max_batch_size": 10,
+        "max_batch_timeout": 1,
+        "max_retries": 2,
+        "dead_letter_queue": "jobs-dlq",
+        "retry_delay": 0
+      },
+      { "queue": "jobs-dlq", "max_batch_timeout": 0 },
+      { "queue": "batched", "max_batch_size": 5, "max_batch_timeout": 2 }
+    ]
+  },
+  "workflows": [{ "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" }]
+}

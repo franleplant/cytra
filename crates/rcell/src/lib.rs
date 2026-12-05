@@ -18,9 +18,11 @@ pub mod d1;
 pub mod deploy;
 pub mod engine;
 pub mod node;
+pub mod queue;
 pub mod server;
 pub mod types;
 pub mod ws;
+pub mod workflow;
 
 use anyhow::{Context, Result};
 use std::net::SocketAddr;

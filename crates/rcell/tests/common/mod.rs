@@ -28,6 +28,8 @@ pub fn example_wasm(name: &str) -> Vec<u8> {
     let out = std::process::Command::new("cargo")
         .args(["build", "--release", "--target", "wasm32-wasip2"])
         .current_dir(&dir)
+        // The artifact is read from the example's own target directory.
+        .env_remove("CARGO_TARGET_DIR")
         .output()
         .expect("cargo");
     if !out.status.success() {
@@ -124,6 +126,25 @@ impl Fleet {
             .await
             .unwrap();
         fleet
+    }
+
+    /// A fleet running a prebuilt component with the given config.
+    pub async fn with_wasm(wasm: &[u8], config: serde_json::Value) -> Fleet {
+        let fleet = Fleet::start().await;
+        let config: AppConfig = serde_json::from_value(config).unwrap();
+        rcell::deploy::publish(&fleet.bucket, &fleet.engine, config, wasm).await.unwrap();
+        fleet
+    }
+
+    /// Keys of the current `wake/` hints.
+    pub async fn wake_hints(&self) -> Vec<String> {
+        self.bucket
+            .list("wake/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
     }
 
     /// A local S3 server with one bucket and an engine; nothing deployed.

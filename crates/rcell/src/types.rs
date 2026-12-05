@@ -51,14 +51,17 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// One cell: an actor instance, a KV namespace or a D1 database. Each cell
-/// has its own SQLite database, ownership record and replication prefix.
+/// One cell: an actor instance, a KV namespace, a D1 database, a queue,
+/// or a workflow instance. Each cell has its own SQLite database, ownership
+/// record and replication prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Scope {
     Actor { class: String, name: String },
     Kv { namespace: String },
     D1 { database: String },
+    Queue { name: String },
+    Workflow { name: String, id: String },
 }
 
 impl Scope {
@@ -75,6 +78,8 @@ impl Scope {
             Scope::Actor { class, name } => format!("actor/{}/{}", enc(class), enc(name)),
             Scope::Kv { namespace } => format!("kv/{}", enc(namespace)),
             Scope::D1 { database } => format!("d1/{}", enc(database)),
+            Scope::Queue { name } => format!("queue/{}", enc(name)),
+            Scope::Workflow { name, id } => format!("workflow/{}/{}", enc(name), enc(id)),
         }
     }
 
@@ -84,6 +89,11 @@ impl Scope {
             ("actor", Some(c), Some(n), None) => Some(Scope::actor(&dec(c), &dec(n))),
             ("kv", Some(ns), None, None) => Some(Scope::Kv { namespace: dec(ns) }),
             ("d1", Some(db), None, None) => Some(Scope::D1 { database: dec(db) }),
+            ("queue", Some(q), None, None) => Some(Scope::Queue { name: dec(q) }),
+            ("workflow", Some(w), Some(id), None) => Some(Scope::Workflow {
+                name: dec(w),
+                id: dec(id),
+            }),
             _ => None,
         }
     }
@@ -93,6 +103,26 @@ impl Scope {
             Scope::Actor { class, name } => format!("{class}:{name}"),
             Scope::Kv { namespace } => format!("kv:{namespace}"),
             Scope::D1 { database } => format!("d1:{database}"),
+            Scope::Queue { name } => format!("queue:{name}"),
+            Scope::Workflow { name, id } => format!("workflow:{name}/{id}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::Scope;
+
+    #[test]
+    fn scope_keys_round_trip() {
+        for s in [
+            Scope::actor("Counter", "a/b"),
+            Scope::Kv { namespace: "cache".into() },
+            Scope::D1 { database: "main".into() },
+            Scope::Queue { name: "jobs-dlq".into() },
+            Scope::Workflow { name: "signup".into(), id: "x/y z".into() },
+        ] {
+            assert_eq!(Scope::from_key(&s.key()), Some(s));
         }
     }
 }
@@ -233,6 +263,8 @@ pub enum Event {
     Alarm,
     Kv { op: KvOp },
     D1 { op: D1Op },
+    Queue { op: QueueOp },
+    Workflow { op: WorkflowOp },
     WsMessage { conn: String, msg: WsMsg },
     WsClose {
         conn: String,
@@ -295,6 +327,48 @@ pub struct PeerWsSend {
 pub struct PeerWsResult {
     /// Connections the edge node does not hold (closed or never held).
     pub missing: Vec<String>,
+}
+
+/// A message as stored by a queue cell's producer call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueSend {
+    #[serde(with = "b64")]
+    pub body: Vec<u8>,
+    pub content_type: String,
+    pub delay_seconds: u32,
+}
+
+/// How a consumer settled one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "settle", rename_all = "snake_case")]
+pub enum Settle {
+    Ack,
+    /// Deliver again after this many seconds (None: the consumer's default).
+    Retry { delay_seconds: Option<u32> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum QueueOp {
+    /// Producer call; replies once the messages are durable.
+    Send { messages: Vec<QueueSend> },
+    /// The outcome of a delivery leased under `lease`.
+    Settle { lease: String, settlements: Vec<(String, Settle)> },
+    /// Counts and message summaries, for operators and tests.
+    Stats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WorkflowOp {
+    Create {
+        #[serde(with = "b64")]
+        params: Vec<u8>,
+    },
+    Status,
+    Pause,
+    Resume,
+    Terminate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,0 +1,234 @@
+//! Queues and Workflows on rcell.
+//!
+//!   POST /send/<BINDING>?delay=s     body -> one message (text)
+//!   POST /send-batch/<BINDING>       ["a","b",...] -> one durable batch
+//!   GET  /sink                       every delivery and step side effect
+//!   POST /wf/<BINDING>?id=<id>       params JSON -> creates an instance
+//!   GET  /wf/<BINDING>/<id>          instance status
+//!   POST /wf/<BINDING>/<id>/<pause|resume|terminate>
+//!
+//! The consumer records every delivery in the `Sink` actor, then settles
+//! by body prefix: `retry...` retries the message, `throw...` makes the
+//! handler fail (unsettled messages retry), `slow...` takes 1.5 s, anything
+//! else is acknowledged. After `max_retries` a message moves to the
+//! dead-letter queue, whose deliveries are recorded and acknowledged.
+use rcell_sdk::prelude::*;
+use rcell_sdk::serde_json::{self, json, Value};
+use std::time::Duration;
+
+/// Records queue deliveries and counts workflow side effects.
+pub struct Sink;
+
+impl Actor for Sink {
+    fn new(_id: ActorId) -> Self {
+        storage::sql(
+            "CREATE TABLE IF NOT EXISTS deliveries(seq INTEGER PRIMARY KEY, record TEXT NOT NULL)",
+            &[],
+        )
+        .expect("schema");
+        storage::sql(
+            "CREATE TABLE IF NOT EXISTS counters(key TEXT PRIMARY KEY, n INTEGER NOT NULL)",
+            &[],
+        )
+        .expect("schema");
+        Sink
+    }
+
+    fn call(&mut self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
+        match method {
+            "record" => {
+                let record = String::from_utf8(payload)?;
+                storage::sql("INSERT INTO deliveries(record) VALUES (?)", params![record])?;
+                Ok(b"null".to_vec())
+            }
+            "bump" => {
+                let key: String = serde_json::from_slice(&payload)?;
+                storage::sql(
+                    "INSERT INTO counters(key, n) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET n = n + 1",
+                    params![key.clone()],
+                )?;
+                let n = storage::sql("SELECT n FROM counters WHERE key = ?", params![key])?
+                    .scalar_i64()
+                    .unwrap_or(0);
+                Ok(serde_json::to_vec(&n)?)
+            }
+            _ => Err(err!("unknown method {method}")),
+        }
+    }
+
+    fn fetch(&mut self, _req: Request) -> Result<Response> {
+        let deliveries: Vec<Value> = storage::sql("SELECT record FROM deliveries ORDER BY seq", &[])?
+            .rows
+            .iter()
+            .filter_map(|r| r[0].as_str().and_then(|s| serde_json::from_str(s).ok()))
+            .collect();
+        let mut counters = serde_json::Map::new();
+        for r in storage::sql("SELECT key, n FROM counters", &[])?.rows {
+            if let (Some(k), Some(n)) = (r[0].as_str(), r[1].as_i64()) {
+                counters.insert(k.to_string(), json!(n));
+            }
+        }
+        Response::json(&json!({ "deliveries": deliveries, "counters": counters }))
+    }
+}
+
+fn sink() -> ActorStub {
+    actor("Sink", "main")
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct SignupParams {
+    name: String,
+    /// Sleep this long between the first and second step.
+    sleep_ms: u64,
+    /// The `flaky` step fails this many times before it succeeds.
+    fail_times: i64,
+    /// Retries allowed for the `flaky` step.
+    retries: u32,
+}
+
+/// create-user -> sleep -> flaky (retried) -> send-email.
+pub struct SignupFlow;
+
+impl WorkflowEntrypoint for SignupFlow {
+    fn new() -> Self {
+        SignupFlow
+    }
+
+    fn run(&mut self, event: WorkflowEvent, step: &mut WorkflowStep) -> Result<Value> {
+        let p: SignupParams = event.payload_json()?;
+        let id = event.instance_id.clone();
+        // Side effects live inside steps; the Sink counts how often each ran.
+        let bump = |what: &str| -> Result<i64> { sink().call_json("bump", &format!("{id}:{what}")) };
+
+        let user: String = step.do_("create-user", || {
+            bump("create-user")?;
+            Ok(format!("user-{}", p.name))
+        })?;
+        if p.sleep_ms > 0 {
+            step.sleep("wait", Duration::from_millis(p.sleep_ms))?;
+        }
+        let config = StepConfig {
+            retries: RetryPolicy {
+                limit: p.retries,
+                delay: Duration::from_millis(200),
+                backoff: Backoff::Constant,
+            },
+        };
+        let attempts: i64 = step.do_with("flaky", config, || {
+            let n = bump("flaky")?;
+            if n <= p.fail_times {
+                Err(err!("flaky failure {n}"))
+            } else {
+                Ok(n)
+            }
+        })?;
+        step.do_("send-email", || {
+            bump("send-email")?;
+            Ok(())
+        })?;
+        Ok(json!({ "user": user, "flaky_attempts": attempts }))
+    }
+}
+
+struct App;
+
+impl Worker for App {
+    fn fetch(req: Request) -> Result<Response> {
+        let segs: Vec<String> = req.segments().into_iter().map(String::from).collect();
+        let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        match (req.method.as_str(), segs.as_slice()) {
+            ("POST", ["send", binding]) => {
+                let opts = SendOptions {
+                    delay_seconds: req.query("delay").and_then(|d| d.parse().ok()),
+                    content_type: Some("text".into()),
+                };
+                Queue::new(binding).send(req.body.clone(), opts)?;
+                Ok(Response::new(202, "queued"))
+            }
+            ("POST", ["send-batch", binding]) => {
+                let bodies: Vec<String> = req.json()?;
+                Queue::new(binding).send_batch(bodies.into_iter().map(SendRequest::text))?;
+                Ok(Response::new(202, "queued"))
+            }
+            ("GET", ["sink"]) => sink().fetch(Request::get("/")),
+            ("POST", ["wf", binding]) => {
+                let params: Value = if req.body.is_empty() { json!({}) } else { req.json()? };
+                let id = req.query("id");
+                match Workflow::new(binding).create(id.as_deref(), &params) {
+                    Ok(inst) => Ok(Response::text(inst.id)),
+                    Err(e) => Ok(Response::new(409, e.0)),
+                }
+            }
+            ("GET", ["wf", binding, id]) => match Workflow::new(binding).get(id) {
+                Ok(inst) => {
+                    let s = inst.status()?;
+                    Response::json(&json!({
+                        "status": s.status.as_str(),
+                        "output": s.output,
+                        "error": s.error,
+                    }))
+                }
+                Err(e) => Ok(Response::new(404, e.0)),
+            },
+            ("POST", ["wf", binding, id, action]) => {
+                let inst = match Workflow::new(binding).get(id) {
+                    Ok(i) => i,
+                    Err(e) => return Ok(Response::new(404, e.0)),
+                };
+                let r = match *action {
+                    "pause" => inst.pause(),
+                    "resume" => inst.resume(),
+                    "terminate" => inst.terminate(),
+                    _ => return Ok(Response::not_found()),
+                };
+                match r {
+                    Ok(()) => Ok(Response::text("ok")),
+                    Err(e) => Ok(Response::new(409, e.0)),
+                }
+            }
+            _ => Ok(Response::not_found()),
+        }
+    }
+
+    fn queue(batch: MessageBatch) -> Result<()> {
+        let size = batch.messages.len();
+        let mut fail = false;
+        for m in &batch.messages {
+            let body = m.text().unwrap_or_default();
+            sink().call(
+                "record",
+                &serde_json::to_vec(&json!({
+                    "queue": batch.queue,
+                    "id": m.id,
+                    "body": body,
+                    "attempts": m.attempts,
+                    "batch_size": size,
+                    "timestamp": m.timestamp_ms,
+                    "at": now_ms(),
+                }))?,
+            )?;
+            if body.starts_with("slow") {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            if batch.queue.ends_with("-dlq") {
+                // Dead letters are only recorded.
+                m.ack();
+            } else if body.starts_with("retry") {
+                m.retry();
+            } else if body.starts_with("throw") {
+                // Left unsettled: the failed handler retries it.
+                fail = true;
+            } else {
+                m.ack();
+            }
+        }
+        if fail {
+            return Err(err!("deliberate consumer failure"));
+        }
+        Ok(())
+    }
+}
+
+rcell_sdk::app!(worker = App, actors = [Sink], workflows = [SignupFlow]);

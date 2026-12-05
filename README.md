@@ -136,6 +136,8 @@ The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 | Cron | `triggers.crons`, run once per occurrence across the fleet (5 or 6 fields) |
 | WebSockets | an actor accepts an upgrade (`websocket::accept(tags)` + `Response::websocket`); messages and closes arrive as events (`websocket_message`, `websocket_close`, `websocket_error`); `ws.send`/`ws.close`, `websocket::all(tag)`, per-connection attachments; hibernatable: the actor may be evicted or fail over while connections stay open |
 | Streams | `stream::request_body()` reads a request incrementally, `stream::respond()` writes a response as it is produced, `stub.fetch_streaming()` and `stream::fetch()` stream both ways, `StreamedResponse::respond()` proxies without copying |
+| Queues | `Queue::new("BINDING").send(body, opts)` / `send_batch`, acknowledged once durable; `Worker::queue(batch)` consumes with per-message `ack`/`retry`, batching, delays, retries and a dead-letter queue; at least once, each queue is a replicated cell |
+| Workflows | `WorkflowEntrypoint::run(event, step)` with durable `step.do_`, `do_with` (retries, backoff), `sleep`, `sleep_until`; `Workflow::new("BINDING").create/get`, `status`, `pause`, `resume`, `terminate`; each instance is a replicated cell, replayed on resume |
 | Other | `var()`, outbound `fetch()`, `log::*`, `now_ms()` |
 | Limits | 128 MB memory per instance, 30 s per event (a streamed body resets it on progress), buffered bodies up to 100 MB, streamed bodies unlimited, re-entrant call cycles refused |
 
@@ -152,8 +154,80 @@ Application config is `rcell.json`, the analogue of `wrangler.json`:
   "d1_databases": [{ "binding": "DB", "database_name": "main", "migrations_dir": "migrations" }],
   "assets": { "directory": "public", "binding": "ASSETS", "not_found_handling": "single-page-application" },
   "triggers": { "crons": ["*/5 * * * *"] }
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "queues": {
+    "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+    "consumers": [{ "queue": "jobs", "max_batch_size": 10, "max_batch_timeout": 5,
+                    "max_retries": 3, "dead_letter_queue": "jobs-dlq", "retry_delay": 0 }]
+  },
+  "workflows": [{ "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" }]
 }
 ```
+
+### Queues
+
+A producer sends through a binding; `send` returns once the message is
+durable in the queue's cell. The consumer is the worker's `queue` export:
+
+```rust
+impl Worker for App {
+    fn fetch(req: Request) -> Result<Response> {
+        Queue::new("JOBS").send(req.body, SendOptions::delay(30))?;
+        Ok(Response::status(202))
+    }
+
+    fn queue(batch: MessageBatch) -> Result<()> {
+        for m in &batch.messages {
+            match process(&m.body) {
+                Ok(()) => m.ack(),
+                Err(_) => m.retry_after(10 * m.attempts), // or m.retry()
+            }
+        }
+        Ok(()) // unsettled messages: acked on Ok, retried on Err or a trap
+    }
+}
+```
+
+The queue's owner node leases a batch (bumping each message's `attempts` and
+hiding it until the lease expires), makes the lease durable, runs the
+handler, and settles the batch. A batch is due when `max_batch_size`
+messages are visible or `max_batch_timeout` seconds after the oldest one
+became visible; delayed and retried messages wake the queue through the same
+alarm and `wake/` hints actors use. A message that fails `max_retries + 1`
+deliveries moves to `dead_letter_queue`, or is dropped with a log. A crashed
+owner's leases expire and the new owner redelivers them, with the attempt
+counted; `message.id` is stable across redeliveries.
+
+### Workflows
+
+```rust
+pub struct SignupFlow;
+
+impl WorkflowEntrypoint for SignupFlow {
+    fn new() -> Self { SignupFlow }
+
+    fn run(&mut self, event: WorkflowEvent, step: &mut WorkflowStep) -> Result<serde_json::Value> {
+        let p: Params = event.payload_json()?;
+        let user: String = step.do_("create-user", || create_user(&p))?;
+        step.sleep("cool-off", Duration::from_secs(3600))?;
+        let cfg = StepConfig { retries: RetryPolicy { limit: 3, delay: Duration::from_secs(5), backoff: Backoff::Exponential } };
+        step.do_with("welcome-email", cfg, || send_email(&user))?;
+        Ok(serde_json::json!({ "user": user }))
+    }
+}
+
+rcell_sdk::app!(worker = App, actors = [], workflows = [SignupFlow]);
+// elsewhere: Workflow::new("SIGNUP").create(Some("ann"), &params)?.status()?
+```
+
+`run` is replayed from its first line whenever the instance resumes. A
+finished step returns its stored result without running again; a replay
+runs at most one new step, whose result is durable in the bucket before the
+replay that uses it. Put side effects and anything that must stay stable
+inside steps, and propagate step errors with `?`. Sleeps and retry back-offs
+store their deadline and arm the instance's alarm, so a waiting instance
+holds no wasm instance and survives failover. `rcell workflows list SIGNUP`
+and `rcell workflows status SIGNUP <id>` inspect instances.
 
 ## Running a fleet
 
@@ -222,6 +296,13 @@ just test     # = cargo test --workspace
   and streamed responses held by the output gate, a 300 MB streamed response
   across a peer hop with bounded memory, streamed uploads, and streaming
   outbound fetch.
+- `crates/rcell/tests/queues_workflows.rs`: the
+  [queues-workflows example](examples/queues-workflows/src/lib.rs) on
+  in-process fleets: send and consume, batching, retries then the
+  dead-letter queue, delayed delivery, redelivery after the owner crashes,
+  no double delivery across two nodes; workflow steps and sleeps, step
+  retries then `errored`, failover mid-run without re-running finished
+  steps, pause, resume and terminate.
 
 To run against another S3-compatible store instead, start nodes with
 `--endpoint`; every node runs the conditional-write self-test before serving
@@ -239,6 +320,7 @@ and refuses a store that ignores conditions.
 | `examples/counter` | an example application |
 | `examples/assets-d1` | static assets plus a D1 database |
 | `examples/chat` | WebSocket chat rooms and streamed bodies |
+| `examples/queues-workflows` | a queue consumer and a workflow |
 
 ## License
 

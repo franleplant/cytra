@@ -4,9 +4,10 @@
 test:
     cargo test --workspace
 
-# Build the example actor component.
+# Build the example components.
 example:
     cd examples/counter && cargo build --release --target wasm32-wasip2
+    cd examples/queues-workflows && cargo build --release --target wasm32-wasip2
 
 # Local development loop for the example (embedded S3, hot redeploy).
 dev:
