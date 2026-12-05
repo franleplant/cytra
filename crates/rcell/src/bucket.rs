@@ -30,6 +30,11 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Bucket {
     pub store: Arc<dyn ObjectStore>,
+    /// A second client with its own connection pool, used only by page
+    /// faults (paged restore). A fault blocks the thread that runs SQLite,
+    /// which may be the thread driving some of `store`'s pooled
+    /// connections; sharing them would deadlock.
+    pub fault_store: Arc<dyn ObjectStore>,
     /// Key prefix with no leading or trailing slash; may be empty.
     pub prefix: String,
     /// The bucket name, for display and for the LTX client config.
@@ -74,9 +79,11 @@ impl Bucket {
         } else if std::env::var("AWS_REGION").is_err() && std::env::var("AWS_DEFAULT_REGION").is_err() {
             b = b.with_region("us-east-1");
         }
+        let fault_store = b.clone().build().context("building S3 client")?;
         let store = b.build().context("building S3 client")?;
         Ok(Bucket {
             store: Arc::new(store),
+            fault_store: Arc::new(fault_store),
             prefix: prefix.trim_matches('/').to_string(),
             name: name.to_string(),
         })

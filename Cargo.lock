@@ -2136,6 +2136,7 @@ dependencies = [
  "object_store",
  "percent-encoding",
  "rand 0.8.8",
+ "rcell-logic",
  "reqwest",
  "rusqlite",
  "serde",

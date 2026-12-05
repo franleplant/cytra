@@ -53,6 +53,9 @@ pub struct NodeConfig {
     pub rebalance: bool,
     /// Write spec traces of every protocol step here (see `spectrace`).
     pub trace_dir: Option<PathBuf>,
+    /// Fault injection for tests: while set, this node's LTX uploads fail
+    /// (a bucket outage seen from one node).
+    pub fail_uploads: Option<Arc<AtomicBool>>,
 }
 
 impl NodeConfig {
@@ -75,6 +78,7 @@ impl NodeConfig {
             max_memory: 0,
             rebalance: true,
             trace_dir: None,
+            fail_uploads: None,
         }
     }
 }

@@ -282,7 +282,7 @@ impl Env for HostEnv {
             .iter()
             .map(|(e, lo)| {
                 let r: Box<dyn RangeReader> = Box::new(BucketRangeReader {
-                    store: self.node.bucket.store.clone(),
+                    store: self.node.bucket.fault_store.clone(),
                     root: self.epoch_path(*e),
                 });
                 (TXID(*lo), r)
@@ -347,6 +347,9 @@ impl Env for HostEnv {
     }
 
     async fn upload(&self, epoch: Epoch, txid: Txid) -> Result<()> {
+        if self.node.cfg.fail_uploads.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+            anyhow::bail!("upload {txid}: injected bucket outage");
+        }
         let data = self.frame(txid)?;
         let client = self.client(epoch);
         self
@@ -515,8 +518,9 @@ impl Env for HostEnv {
     }
 }
 
-/// Page faults read through the node's object store from a helper thread:
-/// SQLite's `xRead` is synchronous and may run on a runtime thread.
+/// Page faults read through the bucket's dedicated fault client, on a
+/// runtime of their own: SQLite's `xRead` is synchronous and blocks the
+/// calling thread (often a cell thread) until the page arrives.
 struct BucketRangeReader {
     store: Arc<dyn ObjectStore>,
     root: String,
@@ -536,7 +540,8 @@ fn fault_runtime() -> &'static tokio::runtime::Runtime {
 
 impl RangeReader for BucketRangeReader {
     fn read_range(&self, info: &FileInfo, offset: u64, len: u64) -> celld_ltx::Result<Vec<u8>> {
-        let key = celld_ltx::ltx_file_path(&self.root, info.level as u32, info.min_txid, info.max_txid);
+        // celld-ltx's object store layout: `{path}/{level:04x}/{min}-{max}.ltx`.
+        let key = format!("{}/{:04x}/{}-{}.ltx", self.root, info.level, info.min_txid, info.max_txid);
         let store = self.store.clone();
         let fut = async move {
             let path = object_store::path::Path::from(key);
@@ -547,6 +552,9 @@ impl RangeReader for BucketRangeReader {
         std::thread::spawn(move || fault_runtime().block_on(fut))
             .join()
             .map_err(|_| celld_ltx::Error::Other("page fault thread panicked".to_string().into()))?
-            .map_err(|e| celld_ltx::Error::Other(format!("page fault read: {e}").into()))
+            .map_err(|e| {
+                tracing::warn!("page fault read failed: {e}");
+                celld_ltx::Error::Other(format!("page fault read: {e}").into())
+            })
     }
 }

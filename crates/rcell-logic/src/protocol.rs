@@ -334,6 +334,12 @@ impl Cell {
             match select(fleet, bucket).await {
                 Either::Left((Ok(Some((ens, reach))), _)) => Outcome::Fleet(ens, reach),
                 Either::Left((Ok(None) | Err(_), bucket)) => Outcome::Bucket(bucket.await),
+                // The bucket failed (an outage, a throttle): the fleet may
+                // still prove the write. A fence is final, though.
+                Either::Right((Err(e), fleet)) if !is_fenced(&e) => match fleet.await {
+                    Ok(Some((ens, reach))) => Outcome::Fleet(ens, reach),
+                    _ => Outcome::Bucket(Err(e)),
+                },
                 Either::Right((r, _)) => Outcome::Bucket(r),
             }
         };
