@@ -1,0 +1,414 @@
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use rcell::bucket::{Bucket, BucketOptions};
+use rcell::engine::Engine;
+use rcell::node::{Deployment, NodeConfig};
+use rcell::types::{now_ms, NodeLease, OwnRecord, Scope};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// rcell: self-hosted, distributed actors written in Rust.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args, Clone)]
+struct BucketArgs {
+    /// Fleet bucket: s3://NAME[/PREFIX]
+    #[arg(long, env = "RCELL_BUCKET")]
+    bucket: String,
+    /// S3-compatible endpoint (local-s3, R2, MinIO, ...). Omit for AWS.
+    #[arg(long, env = "RCELL_ENDPOINT")]
+    endpoint: Option<String>,
+    #[arg(long, env = "RCELL_REGION")]
+    region: Option<String>,
+}
+
+impl BucketArgs {
+    fn open(&self) -> Result<Bucket> {
+        Bucket::open(&BucketOptions {
+            url: self.bucket.clone(),
+            endpoint: self.endpoint.clone(),
+            region: self.region.clone(),
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run a fleet node.
+    Node {
+        #[command(flatten)]
+        bucket: BucketArgs,
+        /// Public listener (the worker entry point).
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: SocketAddr,
+        /// Internal listener for peers and operators. Keep it private.
+        #[arg(long, default_value = "127.0.0.1:8081")]
+        internal_listen: SocketAddr,
+        /// Address peers use to reach the internal listener.
+        #[arg(long)]
+        advertise: Option<String>,
+        #[arg(long, env = "RCELL_NODE")]
+        node_id: Option<String>,
+        #[arg(long, default_value = ".rcell/node")]
+        data_dir: PathBuf,
+        /// Node lease lifetime in milliseconds.
+        #[arg(long, env = "RCELL_TTL_MS", default_value_t = 10_000)]
+        ttl_ms: u64,
+        /// Evict a cell after this many idle seconds.
+        #[arg(long, env = "RCELL_IDLE_EVICT_S", default_value_t = 60)]
+        idle_evict_s: u64,
+        #[arg(long, env = "RCELL_TICK_MS", default_value_t = 1000)]
+        tick_ms: u64,
+    },
+    /// Run an application locally: an embedded S3 server, one node, and a
+    /// rebuild + redeploy on every source change. No cloud, no Docker.
+    Dev {
+        /// Directory containing rcell.json (or the file itself).
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, default_value_t = 9876)]
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: std::net::IpAddr,
+        /// Port for the embedded S3 server (0 = any free port).
+        #[arg(long, default_value_t = 0)]
+        s3_port: u16,
+        /// Delete .rcell/dev before starting.
+        #[arg(long)]
+        clean: bool,
+    },
+    /// Build and publish the application to the fleet bucket.
+    Deploy {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        bucket: BucketArgs,
+        /// Skip the config's build command.
+        #[arg(long)]
+        no_build: bool,
+    },
+    /// Check the bucket (conditional writes, ranged reads) and every node.
+    Diagnose {
+        #[command(flatten)]
+        bucket: BucketArgs,
+    },
+    /// List cells (actor instances and KV namespaces) in the bucket.
+    Cells {
+        #[command(flatten)]
+        bucket: BucketArgs,
+        /// Only this actor class.
+        class: Option<String>,
+    },
+    /// Read and write R2-binding objects directly in the bucket.
+    R2 {
+        #[command(subcommand)]
+        op: R2Op,
+    },
+    /// Run the bundled local S3-compatible server.
+    S3 {
+        #[arg(long, default_value = ".local-s3")]
+        data: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:9000")]
+        listen: SocketAddr,
+        #[arg(long = "create-bucket")]
+        buckets: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum R2Op {
+    Put {
+        bucket_name: String,
+        key: String,
+        #[arg(long)]
+        path: PathBuf,
+        #[command(flatten)]
+        bucket: BucketArgs,
+    },
+    Get {
+        bucket_name: String,
+        key: String,
+        #[command(flatten)]
+        bucket: BucketArgs,
+    },
+    Ls {
+        bucket_name: String,
+        #[arg(default_value = "")]
+        prefix: String,
+        #[command(flatten)]
+        bucket: BucketArgs,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "rcell=info,local_s3=warn".into()),
+        )
+        .init();
+    match Cli::parse().cmd {
+        Cmd::Node {
+            bucket,
+            listen,
+            internal_listen,
+            advertise,
+            node_id,
+            data_dir,
+            ttl_ms,
+            idle_evict_s,
+            tick_ms,
+        } => {
+            let node_id = node_id.unwrap_or_else(default_node_id);
+            let mut cfg = NodeConfig::new(node_id, data_dir);
+            cfg.advertise = advertise.unwrap_or_default();
+            cfg.ttl = Duration::from_millis(ttl_ms);
+            cfg.idle_evict = Duration::from_secs(idle_evict_s);
+            cfg.tick = Duration::from_millis(tick_ms);
+            let running = rcell::start_node(cfg, bucket.open()?, Engine::new()?, listen, internal_listen).await?;
+            eprintln!(
+                "rcell node {} serving http://{} (internal {})",
+                running.node.cfg.node_id, running.public_addr, running.internal_addr
+            );
+            tokio::signal::ctrl_c().await?;
+            running.node.shutdown().await;
+            Ok(())
+        }
+        Cmd::Dev { path, port, host, s3_port, clean } => dev(path, port, host, s3_port, clean).await,
+        Cmd::Deploy { path, bucket, no_build } => {
+            let (cfg, file) = rcell::deploy::find_config(&path)?;
+            if !no_build {
+                rcell::deploy::build(&cfg, &file)?;
+            }
+            let wasm = read_main(&cfg, &file)?;
+            let dep = rcell::deploy::publish(&bucket.open()?, &Engine::new()?, cfg, &wasm).await?;
+            println!("deployed {} version {} ({} bytes)", dep.name, dep.version, wasm.len());
+            Ok(())
+        }
+        Cmd::Diagnose { bucket } => diagnose(bucket.open()?).await,
+        Cmd::Cells { bucket, class } => {
+            let b = bucket.open()?;
+            for (key, _) in b.list("cells/").await? {
+                let Some(scope_key) = key.strip_prefix("cells/").and_then(|k| k.strip_suffix("/own.json")) else { continue };
+                let Some(scope) = Scope::from_key(scope_key) else { continue };
+                if let (Some(want), Scope::Actor { class: c, .. }) = (&class, &scope) {
+                    if c != want {
+                        continue;
+                    }
+                }
+                let rec = b.get_json::<OwnRecord>(&key).await?.map(|(r, _)| r);
+                let owner = match &rec {
+                    Some(r) if r.node.is_empty() => format!("released (epoch {})", r.epoch),
+                    Some(r) => format!("{} (epoch {})", r.node, r.epoch),
+                    None => "-".into(),
+                };
+                println!("{}\t{owner}", scope.display());
+            }
+            Ok(())
+        }
+        Cmd::R2 { op } => match op {
+            R2Op::Put { bucket_name, key, path, bucket } => {
+                let data = std::fs::read(&path)?;
+                bucket.open()?.put(&r2_key(&bucket_name, &key), data).await?;
+                Ok(())
+            }
+            R2Op::Get { bucket_name, key, bucket } => {
+                use std::io::Write;
+                match bucket.open()?.get(&r2_key(&bucket_name, &key)).await? {
+                    Some((b, _)) => std::io::stdout().write_all(&b)?,
+                    None => bail!("no such object"),
+                }
+                Ok(())
+            }
+            R2Op::Ls { bucket_name, prefix, bucket } => {
+                let base = r2_key(&bucket_name, "");
+                for (k, size) in bucket.open()?.list(&format!("{base}{prefix}")).await? {
+                    println!("{size}\t{}", &k[base.len()..]);
+                }
+                Ok(())
+            }
+        },
+        Cmd::S3 { data, listen, buckets } => {
+            let s3 = local_s3::LocalS3::new(&data)?;
+            for b in &buckets {
+                s3.create_bucket(b)?;
+            }
+            eprintln!("local-s3 serving {} on http://{listen}", data.display());
+            s3.serve(listen).await
+        }
+    }
+}
+
+fn r2_key(bucket: &str, key: &str) -> String {
+    format!("r2/{}/{key}", rcell::types::enc(bucket))
+}
+
+fn default_node_id() -> String {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
+        .unwrap_or_else(|| "node".into());
+    format!("{host}-{}", &uuid::Uuid::new_v4().simple().to_string()[..6])
+}
+
+fn read_main(cfg: &rcell::config::AppConfig, file: &Path) -> Result<Vec<u8>> {
+    let main = cfg.main_path(file);
+    std::fs::read(&main).with_context(|| format!("reading component {}", main.display()))
+}
+
+async fn diagnose(bucket: Bucket) -> Result<()> {
+    match bucket.self_test().await {
+        Ok(()) => println!("ok bucket conditional write (create, reject-create, update, reject-stale) and ranged read"),
+        Err(e) => bail!("bucket {} failed the storage test: {e:#}", bucket.name),
+    }
+    match bucket.get_json::<Deployment>("deploy/current.json").await? {
+        Some((d, _)) => println!("ok deployment {} version {}", d.name, d.version),
+        None => println!("-- no deployment"),
+    }
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+    let mut failures = 0;
+    for (key, _) in bucket.list("nodes/").await? {
+        let Some((lease, _)) = bucket.get_json::<NodeLease>(&key).await? else { continue };
+        if lease.expires_ms <= now_ms() {
+            println!("-- node {} lease expired {}ms ago", lease.node, now_ms() - lease.expires_ms);
+            continue;
+        }
+        match http.get(format!("http://{}/state", lease.advertise)).send().await {
+            Ok(r) if r.status().is_success() => {
+                let s: serde_json::Value = r.json().await.unwrap_or_default();
+                println!(
+                    "ok node {} at {} deployment {} resident {}",
+                    lease.node,
+                    lease.advertise,
+                    s["deployment"],
+                    s["resident"].as_array().map(|a| a.len()).unwrap_or(0)
+                );
+            }
+            Ok(r) => {
+                failures += 1;
+                println!("!! node {} at {} answered {}", lease.node, lease.advertise, r.status());
+            }
+            Err(e) => {
+                failures += 1;
+                println!("!! node {} at {} unreachable: {e}", lease.node, lease.advertise);
+            }
+        }
+    }
+    if failures > 0 {
+        bail!("{failures} live node(s) failed the probe");
+    }
+    Ok(())
+}
+
+/// The newest modification time under the watched paths.
+fn newest_mtime(root: &Path, paths: &[String]) -> std::time::SystemTime {
+    fn walk(p: &Path, best: &mut std::time::SystemTime) {
+        let Ok(meta) = std::fs::metadata(p) else { return };
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for e in rd.flatten() {
+                    walk(&e.path(), best);
+                }
+            }
+        } else if let Ok(m) = meta.modified() {
+            if m > *best {
+                *best = m;
+            }
+        }
+    }
+    let mut best = std::time::UNIX_EPOCH;
+    for p in paths {
+        walk(&root.join(p), &mut best);
+    }
+    best
+}
+
+async fn dev(path: PathBuf, port: u16, host: std::net::IpAddr, s3_port: u16, clean: bool) -> Result<()> {
+    let (cfg, file) = rcell::deploy::find_config(&path)?;
+    let root = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let state = root.join(".rcell/dev");
+    if clean {
+        let _ = std::fs::remove_dir_all(&state);
+    }
+    std::fs::create_dir_all(&state)?;
+
+    // 1. A local S3 server, embedded in this process.
+    let s3 = local_s3::LocalS3::new(state.join("s3"))?;
+    s3.create_bucket("rcell-dev")?;
+    let s3_addr = s3.spawn(SocketAddr::new([127, 0, 0, 1].into(), s3_port)).await?;
+    // The AWS builder reads these when no other credentials are set.
+    if std::env::var("AWS_ACCESS_KEY_ID").is_err() {
+        std::env::set_var("AWS_ACCESS_KEY_ID", "rcell");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "rcell-local-secret");
+    }
+    let bucket = Bucket::open(&BucketOptions {
+        url: "s3://rcell-dev".into(),
+        endpoint: Some(format!("http://{s3_addr}")),
+        region: Some("us-east-1".into()),
+    })?;
+    let engine = Engine::new()?;
+
+    // 2. Build and deploy.
+    rcell::deploy::build(&cfg, &file)?;
+    rcell::deploy::publish(&bucket, &engine, cfg.clone(), &read_main(&cfg, &file)?).await?;
+
+    // 3. One node.
+    let mut ncfg = NodeConfig::new("dev", state.join("node"));
+    ncfg.tick = Duration::from_millis(250);
+    let running = rcell::start_node(
+        ncfg,
+        bucket.clone(),
+        engine.clone(),
+        SocketAddr::new(host, port),
+        SocketAddr::new([127, 0, 0, 1].into(), 0),
+    )
+    .await?;
+    eprintln!("\n  rcell dev: {}  ->  http://{}\n", cfg.name, running.public_addr);
+    eprintln!("  local S3:  http://{s3_addr} (bucket rcell-dev, data in {})", state.join("s3").display());
+    eprintln!("  internal:  http://{}/state\n", running.internal_addr);
+
+    // 4. Rebuild and redeploy on change.
+    let watch = if cfg.watch.is_empty() {
+        vec!["src".to_string(), "Cargo.toml".to_string(), "rcell.json".to_string()]
+    } else {
+        cfg.watch.clone()
+    };
+    let mut seen = newest_mtime(&root, &watch);
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::time::sleep(Duration::from_millis(700)) => {}
+        }
+        let now = newest_mtime(&root, &watch);
+        if now <= seen {
+            continue;
+        }
+        seen = now;
+        eprintln!("  change detected, rebuilding...");
+        let result = async {
+            let (cfg, file) = rcell::deploy::find_config(&path)?;
+            rcell::deploy::build(&cfg, &file)?;
+            let wasm = read_main(&cfg, &file)?;
+            rcell::deploy::publish(&bucket, &engine, cfg, &wasm).await
+        }
+        .await;
+        match result {
+            Ok(d) => eprintln!("  deployed version {} (state kept)", d.version),
+            Err(e) => eprintln!("  build failed, still serving the previous version: {e:#}"),
+        }
+    }
+    running.node.shutdown().await;
+    Ok(())
+}

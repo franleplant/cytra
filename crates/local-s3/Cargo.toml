@@ -1,0 +1,36 @@
+[package]
+name = "local-s3"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "A small S3-compatible server over a local directory, with the conditional writes rcell needs."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "local-s3"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+md-5.workspace = true
+percent-encoding.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+httpdate = "1"
+
+[dev-dependencies]
+object_store = { workspace = true, features = ["aws"] }
+futures-util.workspace = true
+tempfile.workspace = true

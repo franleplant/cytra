@@ -1,0 +1,619 @@
+//! A cell task: the single writer of one cell on this node.
+//!
+//! Lifecycle: acquire the ownership record (conditional write, new epoch) →
+//! restore the newest self-contained epoch from the bucket → upload a full
+//! snapshot into the new epoch prefix → serve events one at a time → after an
+//! idle period, release the record and stop.
+//!
+//! Every event runs in one SQLite transaction. When it wrote, the output gate
+//! holds the reply until the LTX segment is in the bucket AND the ownership
+//! record still names this node at this epoch (celld's bucket proof). A cell
+//! that cannot prove durability fences itself.
+
+use crate::bucket::Cas;
+use crate::engine::{self, Instance, LoadedApp};
+use crate::node::{cell_channel, Node};
+use crate::types::{enc, now_ms, Event, HttpResp, KvOp, OwnRecord, Reply, Scope};
+use anyhow::{anyhow, bail, Context, Result};
+use celld_ltx::{Db, ObjectStoreClient, ObjectStoreConfig, Pos, Replica, TXID};
+use sha2::Digest;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Clone)]
+pub struct CellHandle {
+    pub tx: mpsc::Sender<CellMsg>,
+    pub gen: u64,
+}
+
+pub enum CellMsg {
+    Event {
+        event: Event,
+        chain: Vec<String>,
+        reply: oneshot::Sender<CellOutcome>,
+    },
+    Stop { release: bool },
+    StopAndAck { reply: oneshot::Sender<()> },
+}
+
+#[derive(Debug)]
+pub enum CellOutcome {
+    Done(Reply),
+    /// Another live node owns the cell.
+    Remote { addr: String },
+    /// This task stopped; dispatch again.
+    Retry,
+    Failed(String),
+}
+
+pub fn spawn(node: Arc<Node>, scope: Scope, gen: u64) -> CellHandle {
+    let (tx, rx) = cell_channel();
+    executors().spawn(gen, Box::new(move || Box::pin(run(node, scope, gen, rx))));
+    CellHandle { tx, gen }
+}
+
+// ---------------------------------------------------------------------------
+// Cell executors
+//
+// A cell's future is not `Send`: celld-ltx holds a `&Db` (a SQLite
+// connection) across awaits. Each cell therefore lives on one thread, in a
+// current-thread runtime with a LocalSet, and only its constructor crosses
+// threads.
+// ---------------------------------------------------------------------------
+
+type LocalJob = Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> + Send>;
+
+struct Executors {
+    senders: Vec<mpsc::UnboundedSender<LocalJob>>,
+}
+
+impl Executors {
+    fn spawn(&self, key: u64, job: LocalJob) {
+        let i = (key as usize) % self.senders.len();
+        let _ = self.senders[i].send(job);
+    }
+}
+
+fn executors() -> &'static Executors {
+    static EXEC: std::sync::OnceLock<Executors> = std::sync::OnceLock::new();
+    EXEC.get_or_init(|| {
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).max(2);
+        let senders = (0..n)
+            .map(|i| {
+                let (tx, mut rx) = mpsc::unbounded_channel::<LocalJob>();
+                std::thread::Builder::new()
+                    .name(format!("rcell-cells-{i}"))
+                    .spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("cell runtime");
+                        let local = tokio::task::LocalSet::new();
+                        local.block_on(&rt, async move {
+                            while let Some(job) = rx.recv().await {
+                                tokio::task::spawn_local(job());
+                            }
+                        });
+                    })
+                    .expect("cell thread");
+                tx
+            })
+            .collect();
+        Executors { senders }
+    })
+}
+
+/// Answer everything still queued, after removing this task from the node.
+async fn drain(node: &Node, scope: &Scope, gen: u64, mut rx: mpsc::Receiver<CellMsg>, outcome: impl Fn() -> CellOutcome) {
+    node.remove_cell(scope, gen);
+    rx.close();
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            CellMsg::Event { reply, .. } => {
+                let _ = reply.send(outcome());
+            }
+            CellMsg::StopAndAck { reply } => {
+                let _ = reply.send(());
+            }
+            CellMsg::Stop { .. } => {}
+        }
+    }
+}
+
+async fn run(node: Arc<Node>, scope: Scope, gen: u64, mut rx: mpsc::Receiver<CellMsg>) {
+    let mut cell = match activate(&node, &scope).await {
+        Ok(Activation::Local(cell)) => *cell,
+        Ok(Activation::Remote(addr)) => {
+            drain(&node, &scope, gen, rx, || CellOutcome::Remote { addr: addr.clone() }).await;
+            return;
+        }
+        Err(e) => {
+            let msg = format!("activating {}: {e:#}", scope.display());
+            tracing::warn!("{msg}");
+            drain(&node, &scope, gen, rx, || CellOutcome::Failed(msg.clone())).await;
+            return;
+        }
+    };
+    tracing::debug!(scope = %scope.display(), epoch = cell.epoch, "cell active");
+    loop {
+        let msg = match tokio::time::timeout(node.cfg.idle_evict, rx.recv()).await {
+            Ok(Some(m)) => m,
+            Ok(None) => break,
+            Err(_) => {
+                tracing::debug!(scope = %scope.display(), "evicting idle cell");
+                node.remove_cell(&scope, gen);
+                // Events that raced the removal still run here before release.
+                rx.close();
+                while let Some(m) = rx.recv().await {
+                    if let CellMsg::Event { event, chain, reply } = m {
+                        let out = cell.handle(&node, event, chain).await;
+                        let _ = reply.send(out);
+                    }
+                }
+                cell.stop(&node, true).await;
+                return;
+            }
+        };
+        match msg {
+            CellMsg::Event { event, chain, reply } => {
+                let out = cell.handle(&node, event, chain).await;
+                if cell.fenced {
+                    // Leave the node's map before answering, so nothing new
+                    // reaches a cell that can no longer acknowledge.
+                    node.remove_cell(&scope, gen);
+                }
+                let _ = reply.send(out);
+                if cell.fenced {
+                    tracing::error!(scope = %scope.display(), epoch = cell.epoch, "cell fenced: lost ownership or durability");
+                    cell.stop(&node, false).await;
+                    drain(&node, &scope, gen, rx, || CellOutcome::Retry).await;
+                    return;
+                }
+            }
+            CellMsg::Stop { release } => {
+                cell.stop(&node, release).await;
+                drain(&node, &scope, gen, rx, || CellOutcome::Retry).await;
+                return;
+            }
+            CellMsg::StopAndAck { reply } => {
+                cell.stop(&node, true).await;
+                let _ = reply.send(());
+                drain(&node, &scope, gen, rx, || CellOutcome::Retry).await;
+                return;
+            }
+        }
+    }
+    cell.stop(&node, true).await;
+}
+
+enum Activation {
+    Local(Box<ActiveCell>),
+    Remote(String),
+}
+
+#[allow(clippy::large_enum_variant)] // one per resident cell; boxing buys nothing
+enum Kind {
+    Actor {
+        class: String,
+        name: String,
+        /// The instance and the app version it was built from.
+        inst: Option<(Instance, u64)>,
+        /// The connection while no instance holds it.
+        conn: Option<rusqlite::Connection>,
+    },
+    Kv {
+        conn: rusqlite::Connection,
+    },
+}
+
+struct ActiveCell {
+    scope: Scope,
+    epoch: u64,
+    own_key: String,
+    own_etag: String,
+    dir: PathBuf,
+    replica: Option<Replica<ObjectStoreClient>>,
+    kind: Kind,
+    fenced: bool,
+}
+
+fn own_key(scope: &Scope) -> String {
+    format!("cells/{}/own.json", scope.key())
+}
+
+fn ltx_prefix(scope: &Scope) -> String {
+    format!("cells/{}/ltx/", scope.key())
+}
+
+fn ltx_client(node: &Node, scope: &Scope, epoch: u64) -> ObjectStoreClient {
+    ObjectStoreClient::with_store(
+        ObjectStoreConfig {
+            bucket: node.bucket.name.clone(),
+            path: node.bucket.full_key(&format!("{}e{epoch}", ltx_prefix(scope))),
+            ..Default::default()
+        },
+        node.bucket.store.clone(),
+    )
+}
+
+const KV_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;";
+
+async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
+    if let Scope::Actor { class, .. } = scope {
+        let app = node.app().ok_or_else(|| anyhow!("no deployment loaded"))?;
+        if !app.classes.iter().any(|c| c == class) {
+            bail!("the deployment has no actor class {class:?}");
+        }
+    }
+    let key = own_key(scope);
+    let mine = |epoch| OwnRecord {
+        node: node.cfg.node_id.clone(),
+        session: node.session.clone(),
+        epoch,
+    };
+    let mut acquired = None;
+    for _ in 0..10 {
+        let cas = match node.bucket.get_json::<OwnRecord>(&key).await? {
+            None => {
+                // LTX without a record means the record was lost (e.g. to a
+                // lifecycle rule). Starting at epoch 1 would serve an empty
+                // database, so refuse, as celld does.
+                if !node.bucket.list(&ltx_prefix(scope)).await?.is_empty() {
+                    bail!("ownership record lost: {key} is missing but LTX data exists");
+                }
+                (1, node.bucket.create_json(&key, &mine(1)).await?)
+            }
+            Some((rec, etag)) => {
+                let ours = rec.node == node.cfg.node_id && rec.session == node.session;
+                if !rec.node.is_empty() && !ours {
+                    let lease = node
+                        .bucket
+                        .get_json::<crate::types::NodeLease>(&crate::node::lease_key(&rec.node))
+                        .await?;
+                    if let Some((lease, _)) = lease {
+                        if lease.session == rec.session && lease.expires_ms > now_ms() {
+                            return Ok(Activation::Remote(lease.advertise));
+                        }
+                    }
+                    tracing::info!(scope = %scope.display(), from = %rec.node, epoch = rec.epoch + 1, "taking over cell from a dead owner");
+                }
+                // Every activation advances the epoch, so an epoch never has
+                // two writers.
+                (rec.epoch + 1, node.bucket.update_json(&key, &etag, &mine(rec.epoch + 1)).await?)
+            }
+        };
+        if let (epoch, Cas::Applied(etag)) = cas {
+            acquired = Some((epoch, etag));
+            break;
+        }
+    }
+    let (epoch, own_etag) = acquired.ok_or_else(|| anyhow!("ownership record contended"))?;
+
+    let hash = hex::encode(&sha2::Sha256::digest(scope.key().as_bytes())[..10]);
+    let cells_dir = node.cfg.data_dir.join("cells");
+    // Remove this cell's directories from earlier activations.
+    if let Ok(rd) = std::fs::read_dir(&cells_dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&format!("{hash}-")) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let dir = cells_dir.join(format!("{hash}-e{epoch}"));
+    std::fs::create_dir_all(&dir)?;
+    let db_path = dir.join("db.sqlite");
+    restore_latest(node, scope, epoch, &db_path).await?;
+
+    // celld-ltx's Db must open before any other writer.
+    let db = Db::open(&db_path).map_err(|e| anyhow!("opening replicated db: {e}"))?;
+    let conn = rusqlite::Connection::open(&db_path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    match scope {
+        Scope::Actor { .. } => conn.execute_batch(engine::SYSTEM_SCHEMA)?,
+        Scope::Kv { .. } => conn.execute_batch(KV_SCHEMA)?,
+    }
+    let mut replica = Replica::new(db, ltx_client(node, scope, epoch));
+    replica.seed_pos(Pos::ZERO);
+    let mut cell = ActiveCell {
+        scope: scope.clone(),
+        epoch,
+        own_key: key,
+        own_etag,
+        dir,
+        replica: Some(replica),
+        kind: match scope {
+            Scope::Actor { class, name } => Kind::Actor {
+                class: class.clone(),
+                name: name.clone(),
+                inst: None,
+                conn: Some(conn),
+            },
+            Scope::Kv { .. } => Kind::Kv { conn },
+        },
+        fenced: false,
+    };
+    // The first sync uploads the whole database: the epoch is self-contained.
+    cell.make_durable(node).await.context("initial snapshot")?;
+    Ok(Activation::Local(Box::new(cell)))
+}
+
+/// Restore the newest epoch below `epoch` that holds data. An epoch with
+/// objects must restore successfully: falling back past it could lose
+/// acknowledged writes.
+async fn restore_latest(node: &Node, scope: &Scope, epoch: u64, out: &Path) -> Result<()> {
+    let mut epochs: Vec<u64> = node
+        .bucket
+        .list_dirs(&ltx_prefix(scope))
+        .await?
+        .iter()
+        .filter_map(|d| d.trim_end_matches('/').rsplit('/').next()?.strip_prefix('e')?.parse().ok())
+        .filter(|e| *e < epoch)
+        .collect();
+    epochs.sort_unstable_by(|a, b| b.cmp(a));
+    for e in epochs {
+        let prefix = format!("{}e{e}/", ltx_prefix(scope));
+        if node.bucket.list(&prefix).await?.is_empty() {
+            continue;
+        }
+        let client = ltx_client(node, scope, e);
+        celld_ltx::restore(&client, out, TXID(0))
+            .await
+            .map_err(|err| anyhow!("restoring {} from epoch {e}: {err}", scope.display()))?;
+        tracing::debug!(scope = %scope.display(), from_epoch = e, epoch, "restored");
+        return Ok(());
+    }
+    Ok(())
+}
+
+impl ActiveCell {
+    fn conn(&mut self) -> &rusqlite::Connection {
+        match &mut self.kind {
+            Kind::Kv { conn } => conn,
+            Kind::Actor { inst: Some((i, _)), .. } => i.store.data().conn.as_ref().expect("actor conn"),
+            Kind::Actor { conn: Some(c), .. } => c,
+            Kind::Actor { .. } => unreachable!("actor connection lost"),
+        }
+    }
+
+    /// Capture, upload, then prove ownership (the output gate).
+    async fn make_durable(&mut self, node: &Node) -> Result<()> {
+        let replica = self.replica.as_mut().ok_or_else(|| anyhow!("cell closed"))?;
+        replica
+            .db_mut()
+            .expect("db")
+            .sync()
+            .map_err(|e| anyhow!("capture: {e}"))?;
+        replica.sync().await.map_err(|e| anyhow!("upload: {e}"))?;
+        let (rec, _) = node
+            .bucket
+            .get_json::<OwnRecord>(&self.own_key)
+            .await?
+            .ok_or_else(|| anyhow!("ownership record lost"))?;
+        if rec.node != node.cfg.node_id || rec.session != node.session || rec.epoch != self.epoch {
+            bail!(
+                "ownership moved to {} at epoch {} (this node held epoch {})",
+                rec.node,
+                rec.epoch,
+                self.epoch
+            );
+        }
+        Ok(())
+    }
+
+    async fn handle(&mut self, node: &Arc<Node>, event: Event, chain: Vec<String>) -> CellOutcome {
+        match self.handle_inner(node, event, chain).await {
+            Ok(reply) => CellOutcome::Done(reply),
+            Err(e) => CellOutcome::Failed(format!("{}: {e:#}", self.scope.display())),
+        }
+    }
+
+    async fn handle_inner(&mut self, node: &Arc<Node>, event: Event, chain: Vec<String>) -> Result<Reply> {
+        let before = engine::total_changes(self.conn());
+        let alarm_before = match self.kind {
+            Kind::Actor { .. } => engine::read_alarm(self.conn())?,
+            Kind::Kv { .. } => None,
+        };
+        let reply = match &self.kind {
+            Kind::Kv { .. } => {
+                let Event::Kv { op } = event else { bail!("non-kv event sent to a kv namespace") };
+                self.kv_event(op)?
+            }
+            Kind::Actor { .. } => self.actor_event(node, event, chain).await?,
+        };
+        let wrote = engine::total_changes(self.conn()) != before;
+        if wrote {
+            if let Err(e) = self.make_durable(node).await {
+                self.fenced = true;
+                // Never acknowledge: the write may not survive.
+                return Ok(Reply::Http {
+                    resp: HttpResp::text(503, format!("write not acknowledged: {e:#}")),
+                });
+            }
+        }
+        if let Kind::Actor { .. } = self.kind {
+            let alarm_after = engine::read_alarm(self.conn())?;
+            if alarm_after.map(|a| a.0) != alarm_before.map(|a| a.0) {
+                self.publish_wake(node, alarm_after.map(|a| a.0)).await?;
+            }
+        }
+        Ok(reply)
+    }
+
+    fn kv_event(&mut self, op: KvOp) -> Result<Reply> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn();
+        Ok(match op {
+            KvOp::Get { key } => Reply::KvValue {
+                value: conn
+                    .query_row("SELECT value FROM kv WHERE key = ?", [&key], |r| r.get(0))
+                    .optional()?,
+            },
+            KvOp::Put { key, value } => {
+                conn.execute(
+                    "INSERT INTO kv(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![key, value],
+                )?;
+                Reply::Unit
+            }
+            KvOp::Delete { key } => {
+                conn.execute("DELETE FROM kv WHERE key = ?", [&key])?;
+                Reply::Unit
+            }
+            KvOp::List { prefix, limit } => {
+                let mut stmt = conn.prepare(
+                    "SELECT key FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key LIMIT ?2",
+                )?;
+                let keys = stmt
+                    .query_map(rusqlite::params![prefix, limit.clamp(1, 1000)], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?;
+                Reply::KvKeys { keys }
+            }
+        })
+    }
+
+    async fn ensure_instance(&mut self, node: &Arc<Node>, app: &Arc<LoadedApp>) -> Result<()> {
+        let Kind::Actor { inst, conn, .. } = &mut self.kind else { unreachable!() };
+        if let Some((i, v)) = inst {
+            if *v == app.version {
+                return Ok(());
+            }
+            // A new deployment: rebuild the instance (in-memory state resets,
+            // storage carries over).
+            *conn = i.store.data_mut().conn.take();
+            *inst = None;
+        }
+        let c = conn.take().ok_or_else(|| anyhow!("actor connection lost"))?;
+        match app.instantiate(engine::HostState::actor(node, c)).await {
+            Ok(i) => {
+                *inst = Some((i, app.version));
+                Ok(())
+            }
+            Err(e) => Err(e.context("instantiating actor")),
+        }
+    }
+
+    async fn actor_event(&mut self, node: &Arc<Node>, event: Event, mut chain: Vec<String>) -> Result<Reply> {
+        let app = node.app().ok_or_else(|| anyhow!("no deployment loaded"))?;
+        self.ensure_instance(node, &app).await?;
+        let is_alarm = matches!(event, Event::Alarm);
+        if is_alarm {
+            match engine::read_alarm(self.conn())? {
+                Some((at, _)) if at <= now_ms() => {}
+                // Not due (or gone): a stale hint. Reconcile the hints only.
+                current => {
+                    self.publish_wake(node, current.map(|a| a.0)).await?;
+                    return Ok(Reply::Unit);
+                }
+            }
+        }
+        let scope_key = self.scope.key();
+        let Kind::Actor { class, name, inst, conn } = &mut self.kind else { unreachable!() };
+        let (instance, _) = inst.as_mut().expect("instance");
+        let c = instance.store.data().conn.as_ref().expect("conn");
+        c.execute_batch("BEGIN IMMEDIATE")?;
+        if is_alarm {
+            // As on Cloudflare, the alarm is cleared before the handler runs;
+            // the handler may set a new one.
+            c.execute("DELETE FROM _rcell_alarm WHERE id = 1", [])?;
+        }
+        chain.push(scope_key);
+        instance.store.data_mut().chain = chain;
+        let id = engine::rcell::app::types::ActorId {
+            class: class.clone(),
+            name: name.clone(),
+        };
+        let result = instance.actor_event(&id, &event, app.limits.event_timeout).await;
+        let ok = matches!(result, Ok(ref r) if !matches!(r, Reply::Error { .. }));
+        let trapped = result.is_err();
+        if trapped {
+            // A trapped instance cannot be re-entered: keep the connection,
+            // drop the instance. The next event builds a fresh one.
+            let (mut i, _) = inst.take().expect("instance");
+            *conn = i.store.data_mut().conn.take();
+        }
+        let c: &rusqlite::Connection = match (inst.as_ref(), conn.as_ref()) {
+            (Some((i, _)), _) => i.store.data().conn.as_ref().expect("conn"),
+            (None, Some(c)) => c,
+            _ => unreachable!(),
+        };
+        if ok {
+            c.execute_batch("COMMIT")?;
+        } else {
+            c.execute_batch("ROLLBACK")?;
+            if is_alarm {
+                retry_alarm(c)?;
+            }
+        }
+        Ok(match result {
+            Ok(r) => r,
+            Err(trap) => Reply::Error {
+                message: format!("actor trapped: {trap:#}"),
+            },
+        })
+    }
+
+    /// Make the bucket's wake hints for this cell match its SQLite alarm.
+    fn publish_wake(&self, node: &Node, alarm: Option<i64>) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        publish_wake(node.bucket.clone(), self.scope.clone(), self.epoch, alarm)
+    }
+
+    async fn stop(&mut self, node: &Node, release: bool) {
+        if let Kind::Actor { inst, .. } = &mut self.kind {
+            *inst = None;
+        }
+        if let Some(replica) = self.replica.take() {
+            if let Some(db) = replica.into_db() {
+                let _ = db.close();
+            }
+        }
+        if release && !self.fenced {
+            let rec = OwnRecord {
+                node: String::new(),
+                session: String::new(),
+                epoch: self.epoch,
+            };
+            match node.bucket.update_json(&self.own_key, &self.own_etag, &rec).await {
+                Ok(Cas::Applied(_)) => {}
+                Ok(Cas::Conflict) => tracing::debug!(scope = %self.scope.display(), "release skipped: record moved"),
+                Err(e) => tracing::warn!(scope = %self.scope.display(), "release failed: {e:#}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// After a failed alarm handler: retry with exponential backoff, at most six
+/// times, as Cloudflare does.
+fn retry_alarm(c: &rusqlite::Connection) -> Result<()> {
+    let Some((_, retries)) = engine::read_alarm(c)? else { return Ok(()) };
+    if retries >= 6 {
+        c.execute("DELETE FROM _rcell_alarm WHERE id = 1", [])?;
+    } else {
+        let at = now_ms() + 1000 * (1i64 << retries);
+        c.execute(
+            "UPDATE _rcell_alarm SET at_ms = ?, retries = retries + 1 WHERE id = 1",
+            [at],
+        )?;
+    }
+    Ok(())
+}
+
+/// Make the bucket's wake hints for a cell match its SQLite alarm.
+async fn publish_wake(bucket: crate::bucket::Bucket, scope: Scope, epoch: u64, alarm: Option<i64>) -> Result<()> {
+    let base = format!("wake/{}@", enc(&scope.key()));
+    let existing = bucket.list(&base).await?;
+    let want = alarm.map(|at| format!("{base}{at}"));
+    if let Some(w) = &want {
+        if !existing.iter().any(|(k, _)| k == w) {
+            bucket.put(w, epoch.to_string()).await?;
+        }
+    }
+    for (k, _) in existing {
+        if Some(&k) != want.as_ref() {
+            bucket.delete(&k).await?;
+        }
+    }
+    Ok(())
+}

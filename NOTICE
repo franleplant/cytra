@@ -1,0 +1,24 @@
+rcell
+Licensed under the Apache License 2.0.
+
+rcell is a separate project. Its architecture follows celld
+(https://github.com/denoland/celld, Copyright 2026 Deno Land Inc.,
+Apache-2.0): the bucket layout, ownership records with fencing epochs, node
+leases and self-fencing, the per-cell SQLite with LTX replication, the
+acknowledgement rule, wake hints for alarms, and cron claims. The code in
+crates/rcell, crates/rcell-sdk, and crates/local-s3 was written for rcell.
+
+Vendored code
+-------------
+
+crates/ltx is celld's `celld-ltx` crate, copied unchanged from
+denoland/celld (crates/ltx) on 2026-12-05. Its own provenance, kept in
+crates/ltx/README.md and crates/ltx/LICENSE*:
+
+  - celld (Copyright 2026 Deno Land Inc.), Apache-2.0
+  - rustyriver (Copyright 2026 The rustyriver authors), Apache-2.0
+  - Litestream (Copyright (c) Ben Johnson and the Litestream authors), Apache-2.0
+  - LTX format and reference implementation (Copyright (c) Superfly, Inc.), Apache-2.0
+  - pierrec/lz4 block compressor (Copyright (c) 2015 Pierre Curto), BSD-3-Clause
+
+All other dependencies are under permissive licenses; Cargo.lock lists them.

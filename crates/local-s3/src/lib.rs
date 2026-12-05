@@ -1,0 +1,703 @@
+//! A small S3-compatible object server backed by a local directory.
+//!
+//! It implements the subset of the S3 REST API that rcell (and the
+//! `object_store` crate) use, and it implements it *correctly* for the parts
+//! that fencing depends on:
+//!
+//! - conditional create: `PUT` with `If-None-Match: *` fails with 412 when the
+//!   object exists;
+//! - conditional overwrite: `PUT` with `If-Match: <etag>` fails with 412 when
+//!   the object changed, and with 404 when it is absent (as AWS does);
+//! - read-after-write and list-after-write consistency (one process, one lock);
+//! - ranged reads (`Range: bytes=a-b`, `a-`, `-n`).
+//!
+//! Also: HEAD, DELETE, ListObjectsV2 (prefix, delimiter, pagination),
+//! DeleteObjects, CopyObject, multipart uploads, and `x-amz-meta-*` metadata.
+//! Requests are path-style (`/bucket/key`). Signatures are not verified: this
+//! is a local development and test server, so bind it to loopback.
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use bytes::Bytes;
+use md5::{Digest, Md5};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+/// Characters kept verbatim in on-disk file names. Everything else, `/`
+/// included, is percent-encoded, so every key maps to one flat file name and
+/// keys like `a` and `a/b` never collide as file versus directory.
+const FILE_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.');
+
+#[derive(Clone)]
+pub struct LocalS3 {
+    root: Arc<PathBuf>,
+    // One lock serializes every mutation and makes conditional writes atomic.
+    // It guards an in-memory index of each bucket's committed objects (loaded
+    // from disk on first use), so listing and metadata never scan the disk.
+    // Reads take it too, which gives read-after-write trivially.
+    index: Arc<Mutex<HashMap<String, BTreeMap<String, Meta>>>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Meta {
+    etag: String,
+    size: u64,
+    last_modified: i64, // unix millis
+    content_type: Option<String>,
+    #[serde(default)]
+    user: BTreeMap<String, String>,
+}
+
+impl LocalS3 {
+    pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let root = root.into();
+        std::fs::create_dir_all(&root)?;
+        Ok(LocalS3 {
+            root: Arc::new(root),
+            index: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Create a bucket directory up front (also possible with `PUT /bucket`).
+    pub fn create_bucket(&self, bucket: &str) -> std::io::Result<()> {
+        std::fs::create_dir_all(self.objects_dir(bucket))?;
+        std::fs::create_dir_all(self.uploads_dir(bucket))
+    }
+
+    pub fn router(&self) -> Router {
+        Router::new()
+            .fallback(handle)
+            .layer(DefaultBodyLimit::disable())
+            .with_state(self.clone())
+    }
+
+    /// Serve on `addr` until the future is dropped. Returns the bound address
+    /// through `on_bound` (useful with port 0).
+    pub async fn serve(self, addr: SocketAddr) -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        axum::serve(listener, self.router()).await?;
+        Ok(())
+    }
+
+    /// Bind to `addr` (port 0 picks one) and serve in a background task.
+    pub async fn spawn(self, addr: SocketAddr) -> anyhow::Result<SocketAddr> {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let bound = listener.local_addr()?;
+        let router = self.router();
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, router).await {
+                tracing::error!("local-s3 stopped: {e}");
+            }
+        });
+        Ok(bound)
+    }
+
+    fn bucket_dir(&self, bucket: &str) -> PathBuf {
+        self.root.join(utf8_percent_encode(bucket, FILE_SAFE).to_string())
+    }
+    fn objects_dir(&self, bucket: &str) -> PathBuf {
+        self.bucket_dir(bucket).join("objects")
+    }
+    fn uploads_dir(&self, bucket: &str) -> PathBuf {
+        self.bucket_dir(bucket).join("uploads")
+    }
+    fn object_path(&self, bucket: &str, key: &str) -> PathBuf {
+        self.objects_dir(bucket)
+            .join(utf8_percent_encode(key, FILE_SAFE).to_string())
+    }
+}
+
+type Index = HashMap<String, BTreeMap<String, Meta>>;
+
+/// The bucket's index, loading it from disk on first use.
+fn bucket_index<'a>(s3: &LocalS3, idx: &'a mut Index, bucket: &str) -> &'a mut BTreeMap<String, Meta> {
+    idx.entry(bucket.to_string())
+        .or_insert_with(|| all_keys_from_disk(s3, bucket).into_iter().collect())
+}
+
+fn meta_path(data: &Path) -> PathBuf {
+    let mut s = data.as_os_str().to_owned();
+    s.push(".meta");
+    PathBuf::from(s)
+}
+
+fn read_meta(data: &Path) -> Option<Meta> {
+    let bytes = std::fs::read(meta_path(data)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Write data and metadata via temp files and renames. The metadata rename is
+/// the commit point: an object without a `.meta` file does not exist.
+fn write_object(data_path: &Path, body: &[u8], meta: &Meta) -> std::io::Result<()> {
+    let tmp_data = data_path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let tmp_meta = data_path.with_extension(format!("tmpm-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp_data, body)?;
+    std::fs::write(&tmp_meta, serde_json::to_vec(meta).unwrap())?;
+    // Remove the old commit marker first so a crash between the renames
+    // leaves "absent", never new metadata over old data.
+    let _ = std::fs::remove_file(meta_path(data_path));
+    std::fs::rename(&tmp_data, data_path)?;
+    std::fs::rename(&tmp_meta, meta_path(data_path))?;
+    Ok(())
+}
+
+fn etag_of(body: &[u8]) -> String {
+    format!("\"{}\"", hex::encode(Md5::digest(body)))
+}
+
+fn now_millis() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn iso8601(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+fn http_date(ms: i64) -> String {
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms.max(0) as u64);
+    httpdate::fmt_http_date(t)
+}
+
+fn xml_escape(s: &str) -> String {
+    quick_xml::escape::escape(s).to_string()
+}
+
+fn error(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{}</Message></Error>",
+        xml_escape(message)
+    );
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/xml")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn xml(status: StatusCode, body: String) -> Response {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/xml")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn empty(status: StatusCode) -> Response {
+    Response::builder().status(status).body(Body::empty()).unwrap()
+}
+
+fn query_map(uri: &axum::http::Uri) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    if let Some(q) = uri.query() {
+        for pair in q.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let dec = |s: &str| percent_decode_str(&s.replace('+', " ")).decode_utf8_lossy().to_string();
+            m.insert(dec(k), dec(v));
+        }
+    }
+    m
+}
+
+fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn etag_matches(cond: &str, etag: &str) -> bool {
+    cond.split(',').any(|c| {
+        let c = c.trim();
+        c == "*" || c.trim_matches('"') == etag.trim_matches('"')
+    })
+}
+
+async fn handle(State(s3): State<LocalS3>, req: Request<Body>) -> Response {
+    let (parts, body) = req.into_parts();
+    let raw_path = parts.uri.path().to_string();
+    let path = percent_decode_str(raw_path.trim_start_matches('/'))
+        .decode_utf8_lossy()
+        .to_string();
+    let (bucket, key) = match path.split_once('/') {
+        Some((b, k)) => (b.to_string(), k.to_string()),
+        None => (path.clone(), String::new()),
+    };
+    let q = query_map(&parts.uri);
+    let body = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "IncompleteBody", &e.to_string()),
+    };
+    tracing::debug!(method = %parts.method, bucket, key, "local-s3 request");
+    if bucket.is_empty() {
+        return list_buckets(&s3).await;
+    }
+    let bucket_exists = s3.objects_dir(&bucket).is_dir();
+    let m = &parts.method;
+    if key.is_empty() {
+        return match *m {
+            Method::PUT => match s3.create_bucket(&bucket) {
+                Ok(()) => empty(StatusCode::OK),
+                Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
+            },
+            Method::HEAD if bucket_exists => empty(StatusCode::OK),
+            _ if !bucket_exists => error(StatusCode::NOT_FOUND, "NoSuchBucket", &bucket),
+            Method::GET => list_objects(&s3, &bucket, &q).await,
+            Method::POST if q.contains_key("delete") => delete_objects(&s3, &bucket, &body).await,
+            Method::DELETE => empty(StatusCode::NO_CONTENT),
+            _ => error(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "bucket op"),
+        };
+    }
+    if !bucket_exists {
+        return error(StatusCode::NOT_FOUND, "NoSuchBucket", &bucket);
+    }
+    match *m {
+        Method::PUT if q.contains_key("uploadId") => upload_part(&s3, &bucket, &q, body).await,
+        Method::PUT => {
+            if let Some(src) = header(&parts.headers, "x-amz-copy-source") {
+                copy_object(&s3, &bucket, &key, src, &parts.headers).await
+            } else {
+                put_object(&s3, &bucket, &key, &parts.headers, body).await
+            }
+        }
+        Method::GET | Method::HEAD => get_object(&s3, &bucket, &key, &parts.headers, *m == Method::HEAD).await,
+        Method::DELETE if q.contains_key("uploadId") => {
+            let _ = std::fs::remove_dir_all(s3.uploads_dir(&bucket).join(&q["uploadId"]));
+            empty(StatusCode::NO_CONTENT)
+        }
+        Method::DELETE => {
+            let mut g = s3.index.lock().await;
+            bucket_index(&s3, &mut g, &bucket).remove(&key);
+            let p = s3.object_path(&bucket, &key);
+            let _ = std::fs::remove_file(meta_path(&p));
+            let _ = std::fs::remove_file(&p);
+            empty(StatusCode::NO_CONTENT)
+        }
+        Method::POST if q.contains_key("uploads") => create_multipart(&s3, &bucket, &key, &parts.headers).await,
+        Method::POST if q.contains_key("uploadId") => {
+            complete_multipart(&s3, &bucket, &key, &q["uploadId"], &parts.headers, &body).await
+        }
+        _ => error(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", m.as_str()),
+    }
+}
+
+fn user_meta(h: &HeaderMap) -> BTreeMap<String, String> {
+    h.iter()
+        .filter_map(|(k, v)| {
+            let k = k.as_str();
+            k.strip_prefix("x-amz-meta-")
+                .map(|name| (name.to_string(), v.to_str().unwrap_or("").to_string()))
+        })
+        .collect()
+}
+
+/// Evaluate `If-None-Match` / `If-Match` for a write. Caller holds the lock.
+fn write_precondition(h: &HeaderMap, existing: Option<&Meta>) -> Option<Response> {
+    if let Some(inm) = header(h, "if-none-match") {
+        if let Some(meta) = existing {
+            if etag_matches(inm, &meta.etag) {
+                return Some(error(
+                    StatusCode::PRECONDITION_FAILED,
+                    "PreconditionFailed",
+                    "At least one of the pre-conditions you specified did not hold",
+                ));
+            }
+        }
+    }
+    if let Some(im) = header(h, "if-match") {
+        match existing {
+            None => {
+                return Some(error(StatusCode::NOT_FOUND, "NoSuchKey", "The specified key does not exist."))
+            }
+            Some(meta) if !etag_matches(im, &meta.etag) => {
+                return Some(error(
+                    StatusCode::PRECONDITION_FAILED,
+                    "PreconditionFailed",
+                    "At least one of the pre-conditions you specified did not hold",
+                ))
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn put_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, body: Bytes) -> Response {
+    let mut g = s3.index.lock().await;
+    let idx = bucket_index(s3, &mut g, bucket);
+    let path = s3.object_path(bucket, key);
+    if let Some(resp) = write_precondition(h, idx.get(key)) {
+        return resp;
+    }
+    let meta = Meta {
+        etag: etag_of(&body),
+        size: body.len() as u64,
+        last_modified: now_millis(),
+        content_type: header(h, "content-type").map(String::from),
+        user: user_meta(h),
+    };
+    if let Err(e) = write_object(&path, &body, &meta) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
+    }
+    idx.insert(key.to_string(), meta.clone());
+    let mut r = empty(StatusCode::OK);
+    r.headers_mut().insert("etag", HeaderValue::from_str(&meta.etag).unwrap());
+    r
+}
+
+async fn copy_object(s3: &LocalS3, bucket: &str, key: &str, src: &str, h: &HeaderMap) -> Response {
+    let src = percent_decode_str(src.trim_start_matches('/')).decode_utf8_lossy().to_string();
+    let Some((src_bucket, src_key)) = src.split_once('/') else {
+        return error(StatusCode::BAD_REQUEST, "InvalidArgument", "copy source");
+    };
+    let mut g = s3.index.lock().await;
+    let src_path = s3.object_path(src_bucket, src_key);
+    let Some(src_meta) = bucket_index(s3, &mut g, src_bucket).get(src_key).cloned() else {
+        return error(StatusCode::NOT_FOUND, "NoSuchKey", src_key);
+    };
+    let idx = bucket_index(s3, &mut g, bucket);
+    let dst = s3.object_path(bucket, key);
+    if let Some(resp) = write_precondition(h, idx.get(key)) {
+        return resp;
+    }
+    let data = match std::fs::read(&src_path) {
+        Ok(d) => d,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
+    };
+    let meta = Meta {
+        last_modified: now_millis(),
+        ..src_meta
+    };
+    if let Err(e) = write_object(&dst, &data, &meta) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
+    }
+    idx.insert(key.to_string(), meta.clone());
+    xml(
+        StatusCode::OK,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CopyObjectResult><LastModified>{}</LastModified><ETag>{}</ETag></CopyObjectResult>",
+            iso8601(meta.last_modified),
+            xml_escape(&meta.etag)
+        ),
+    )
+}
+
+fn parse_range(spec: &str, size: u64) -> Option<(u64, u64)> {
+    let spec = spec.strip_prefix("bytes=")?;
+    let (a, b) = spec.split_once('-')?;
+    let (start, end) = if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        (size.saturating_sub(n), size.checked_sub(1)?)
+    } else {
+        let start: u64 = a.parse().ok()?;
+        let end = if b.is_empty() { size.checked_sub(1)? } else { b.parse::<u64>().ok()?.min(size.checked_sub(1)?) };
+        (start, end)
+    };
+    (start <= end && start < size).then_some((start, end))
+}
+
+async fn get_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, head: bool) -> Response {
+    let mut g = s3.index.lock().await;
+    let path = s3.object_path(bucket, key);
+    let Some(meta) = bucket_index(s3, &mut g, bucket).get(key).cloned() else {
+        return if head { empty(StatusCode::NOT_FOUND) } else { error(StatusCode::NOT_FOUND, "NoSuchKey", key) };
+    };
+    if let Some(im) = header(h, "if-match") {
+        if !etag_matches(im, &meta.etag) {
+            return error(StatusCode::PRECONDITION_FAILED, "PreconditionFailed", "If-Match");
+        }
+    }
+    if let Some(inm) = header(h, "if-none-match") {
+        if etag_matches(inm, &meta.etag) {
+            return empty(StatusCode::NOT_MODIFIED);
+        }
+    }
+    let data = if head {
+        Vec::new()
+    } else {
+        match std::fs::read(&path) {
+            Ok(d) => d,
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
+        }
+    };
+    let mut builder = Response::builder()
+        .header("etag", &meta.etag)
+        .header("last-modified", http_date(meta.last_modified))
+        .header("accept-ranges", "bytes")
+        .header(
+            "content-type",
+            meta.content_type.clone().unwrap_or_else(|| "application/octet-stream".into()),
+        );
+    for (k, v) in &meta.user {
+        builder = builder.header(format!("x-amz-meta-{k}"), v);
+    }
+    if let Some(range) = header(h, "range") {
+        let Some((start, end)) = parse_range(range, meta.size) else {
+            return error(StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange", range);
+        };
+        let len = end - start + 1;
+        let body = if head { Vec::new() } else { data[start as usize..=end as usize].to_vec() };
+        return builder
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header("content-range", format!("bytes {start}-{end}/{}", meta.size))
+            .header("content-length", len)
+            .body(Body::from(body))
+            .unwrap();
+    }
+    builder
+        .status(StatusCode::OK)
+        .header("content-length", meta.size)
+        .body(Body::from(data))
+        .unwrap()
+}
+
+/// All committed keys in a bucket, read from disk.
+fn all_keys_from_disk(s3: &LocalS3, bucket: &str) -> Vec<(String, Meta)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(s3.objects_dir(bucket)) else { return out };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(stem) = name.strip_suffix(".meta") else { continue };
+        let key = percent_decode_str(stem).decode_utf8_lossy().to_string();
+        if let Some(meta) = read_meta(&entry.path().with_file_name(stem)) {
+            out.push((key, meta));
+        }
+    }
+    out
+}
+
+async fn list_objects(s3: &LocalS3, bucket: &str, q: &BTreeMap<String, String>) -> Response {
+    let mut g = s3.index.lock().await;
+    let idx = bucket_index(s3, &mut g, bucket);
+    let prefix = q.get("prefix").cloned().unwrap_or_default();
+    let delimiter = q.get("delimiter").cloned().filter(|d| !d.is_empty());
+    let max_keys: usize = q.get("max-keys").and_then(|v| v.parse().ok()).unwrap_or(1000).min(1000);
+    // The continuation token is simply the last key/prefix returned.
+    let after = q
+        .get("continuation-token")
+        .or_else(|| q.get("start-after"))
+        .cloned()
+        .unwrap_or_default();
+
+    let mut contents = Vec::new();
+    let mut prefixes: Vec<String> = Vec::new();
+    let mut truncated = false;
+    let mut last = String::new();
+    let start = if after.as_str() > prefix.as_str() { after.clone() } else { prefix.clone() };
+    for (key, meta) in idx.range(start..) {
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        if !after.is_empty() && key.as_str() <= after.as_str() {
+            continue;
+        }
+        let (key, meta) = (key.clone(), meta.clone());
+        let entry = match &delimiter {
+            Some(d) => match key[prefix.len()..].find(d.as_str()) {
+                Some(i) => {
+                    let cp = key[..prefix.len() + i + d.len()].to_string();
+                    if prefixes.last() == Some(&cp) || (!after.is_empty() && cp.as_str() <= after.as_str()) {
+                        continue;
+                    }
+                    Err(cp)
+                }
+                None => Ok((key, meta)),
+            },
+            None => Ok((key, meta)),
+        };
+        if contents.len() + prefixes.len() >= max_keys {
+            truncated = true;
+            break;
+        }
+        match entry {
+            Ok((k, m)) => {
+                last = k.clone();
+                contents.push((k, m));
+            }
+            Err(cp) => {
+                // Resume after every key under this common prefix.
+                last = format!("{cp}\u{10FFFF}");
+                prefixes.push(cp);
+            }
+        }
+    }
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
+    out += &format!("<Name>{}</Name><Prefix>{}</Prefix>", xml_escape(bucket), xml_escape(&prefix));
+    out += &format!("<KeyCount>{}</KeyCount><MaxKeys>{max_keys}</MaxKeys>", contents.len() + prefixes.len());
+    if let Some(d) = &delimiter {
+        out += &format!("<Delimiter>{}</Delimiter>", xml_escape(d));
+    }
+    out += &format!("<IsTruncated>{truncated}</IsTruncated>");
+    if truncated {
+        out += &format!("<NextContinuationToken>{}</NextContinuationToken>", xml_escape(&last));
+    }
+    for (k, m) in &contents {
+        out += &format!(
+            "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+            xml_escape(k),
+            iso8601(m.last_modified),
+            xml_escape(&m.etag),
+            m.size
+        );
+    }
+    for p in &prefixes {
+        out += &format!("<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", xml_escape(p));
+    }
+    out += "</ListBucketResult>";
+    xml(StatusCode::OK, out)
+}
+
+async fn list_buckets(s3: &LocalS3) -> Response {
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListAllMyBucketsResult><Buckets>");
+    if let Ok(rd) = std::fs::read_dir(&*s3.root) {
+        for e in rd.flatten().filter(|e| e.path().is_dir()) {
+            let name = percent_decode_str(&e.file_name().to_string_lossy()).decode_utf8_lossy().to_string();
+            out += &format!("<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(&name), iso8601(0));
+        }
+    }
+    out += "</Buckets></ListAllMyBucketsResult>";
+    xml(StatusCode::OK, out)
+}
+
+/// Pull the text of every `<tag>` element out of a small XML body.
+fn xml_texts(body: &[u8], tag: &str) -> Vec<String> {
+    let mut reader = quick_xml::Reader::from_reader(body);
+    let mut out = Vec::new();
+    let mut inside = false;
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => inside = e.local_name().as_ref() == tag.as_bytes(),
+            Ok(quick_xml::events::Event::Text(t)) if inside => {
+                out.push(t.unescape().map(|c| c.to_string()).unwrap_or_default());
+                inside = false;
+            }
+            Ok(quick_xml::events::Event::End(_)) => inside = false,
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+async fn delete_objects(s3: &LocalS3, bucket: &str, body: &[u8]) -> Response {
+    let mut g = s3.index.lock().await;
+    let idx = bucket_index(s3, &mut g, bucket);
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<DeleteResult>");
+    for key in xml_texts(body, "Key") {
+        idx.remove(&key);
+        let p = s3.object_path(bucket, &key);
+        let _ = std::fs::remove_file(meta_path(&p));
+        let _ = std::fs::remove_file(&p);
+        out += &format!("<Deleted><Key>{}</Key></Deleted>", xml_escape(&key));
+    }
+    out += "</DeleteResult>";
+    xml(StatusCode::OK, out)
+}
+
+#[derive(Serialize, Deserialize)]
+struct UploadInfo {
+    key: String,
+    content_type: Option<String>,
+    user: BTreeMap<String, String>,
+}
+
+async fn create_multipart(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap) -> Response {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let dir = s3.uploads_dir(bucket).join(&id);
+    let info = UploadInfo {
+        key: key.to_string(),
+        content_type: header(h, "content-type").map(String::from),
+        user: user_meta(h),
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(dir.join("info.json"), serde_json::to_vec(&info).unwrap()))
+    {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
+    }
+    xml(
+        StatusCode::OK,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<InitiateMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key><UploadId>{id}</UploadId></InitiateMultipartUploadResult>",
+            xml_escape(bucket),
+            xml_escape(key)
+        ),
+    )
+}
+
+async fn upload_part(s3: &LocalS3, bucket: &str, q: &BTreeMap<String, String>, body: Bytes) -> Response {
+    let dir = s3.uploads_dir(bucket).join(&q["uploadId"]);
+    let Some(n) = q.get("partNumber").and_then(|v| v.parse::<u32>().ok()) else {
+        return error(StatusCode::BAD_REQUEST, "InvalidArgument", "partNumber");
+    };
+    if !dir.is_dir() {
+        return error(StatusCode::NOT_FOUND, "NoSuchUpload", &q["uploadId"]);
+    }
+    if let Err(e) = std::fs::write(dir.join(format!("part-{n:05}")), &body) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
+    }
+    let mut r = empty(StatusCode::OK);
+    r.headers_mut().insert("etag", HeaderValue::from_str(&etag_of(&body)).unwrap());
+    r
+}
+
+async fn complete_multipart(
+    s3: &LocalS3,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    h: &HeaderMap,
+    body: &[u8],
+) -> Response {
+    let dir = s3.uploads_dir(bucket).join(upload_id);
+    let Ok(info) = std::fs::read(dir.join("info.json"))
+        .map_err(|_| ())
+        .and_then(|b| serde_json::from_slice::<UploadInfo>(&b).map_err(|_| ()))
+    else {
+        return error(StatusCode::NOT_FOUND, "NoSuchUpload", upload_id);
+    };
+    let mut data = Vec::new();
+    let numbers: Vec<u32> = xml_texts(body, "PartNumber").iter().filter_map(|n| n.parse().ok()).collect();
+    for n in &numbers {
+        match std::fs::read(dir.join(format!("part-{n:05}"))) {
+            Ok(p) => data.extend_from_slice(&p),
+            Err(_) => return error(StatusCode::BAD_REQUEST, "InvalidPart", &n.to_string()),
+        }
+    }
+    let mut g = s3.index.lock().await;
+    let idx = bucket_index(s3, &mut g, bucket);
+    let path = s3.object_path(bucket, key);
+    if let Some(resp) = write_precondition(h, idx.get(key)) {
+        return resp;
+    }
+    let meta = Meta {
+        etag: format!("\"{}-{}\"", hex::encode(Md5::digest(&data)), numbers.len()),
+        size: data.len() as u64,
+        last_modified: now_millis(),
+        content_type: info.content_type,
+        user: info.user,
+    };
+    if let Err(e) = write_object(&path, &data, &meta) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
+    }
+    idx.insert(key.to_string(), meta.clone());
+    let _ = std::fs::remove_dir_all(&dir);
+    debug_assert_eq!(info.key, key);
+    xml(
+        StatusCode::OK,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>",
+            xml_escape(bucket),
+            xml_escape(key),
+            xml_escape(&meta.etag)
+        ),
+    )
+}

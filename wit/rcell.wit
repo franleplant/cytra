@@ -1,0 +1,121 @@
+// The contract between an rcell node (host) and an application component
+// (guest). An application is ONE wasm component that contains a stateless
+// worker entry point and any number of actor classes, the same shape as a
+// Wrangler bundle with Durable Object classes.
+package rcell:app@0.1.0;
+
+interface types {
+  record http-request {
+    method: string,
+    // Path plus query, e.g. "/counter/a?x=1". The host strips scheme/authority.
+    url: string,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  record http-response {
+    status: u16,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  variant sql-value {
+    null,
+    integer(s64),
+    real(f64),
+    text(string),
+    blob(list<u8>),
+  }
+
+  record sql-result {
+    columns: list<string>,
+    rows: list<list<sql-value>>,
+    rows-written: u64,
+  }
+
+  // Identifies an actor instance: class name plus a stable instance name.
+  record actor-id {
+    class: string,
+    name: string,
+  }
+}
+
+// Storage of the actor that is currently handling an event. Every event runs
+// inside one SQLite transaction: its writes commit together when the handler
+// returns, and roll back when it fails or traps. The response is released only
+// after the commit is durable in the bucket (the output gate).
+//
+// Calling these from the worker entry point (no actor) returns an error.
+interface storage {
+  use types.{sql-value, sql-result};
+
+  sql-exec: func(query: string, params: list<sql-value>) -> result<sql-result, string>;
+
+  // A small key/value table in the same database (Durable Object storage API).
+  get: func(key: string) -> result<option<list<u8>>, string>;
+  put: func(key: string, value: list<u8>) -> result<_, string>;
+  delete: func(key: string) -> result<bool, string>;
+  %list: func(prefix: string, limit: u32) -> result<list<tuple<string, list<u8>>>, string>;
+
+  // One alarm per actor, as on Cloudflare. Unix epoch milliseconds.
+  set-alarm: func(at-ms: s64) -> result<_, string>;
+  get-alarm: func() -> result<option<s64>, string>;
+  delete-alarm: func() -> result<_, string>;
+}
+
+// Bindings from the deployment config plus platform services.
+interface env {
+  use types.{http-request, http-response, actor-id};
+
+  // A plain-text variable from the deployment config (`vars`).
+  var: func(name: string) -> option<string>;
+
+  // Call another actor (or this one's siblings). Routed through the fleet to
+  // the node that owns it; the target is activated on demand.
+  actor-fetch: func(id: actor-id, req: http-request) -> result<http-response, string>;
+  actor-call: func(id: actor-id, method: string, payload: list<u8>) -> result<list<u8>, string>;
+
+  // KV namespace binding. Each namespace is itself a replicated cell.
+  kv-get: func(namespace: string, key: string) -> result<option<list<u8>>, string>;
+  kv-put: func(namespace: string, key: string, value: list<u8>) -> result<_, string>;
+  kv-delete: func(namespace: string, key: string) -> result<_, string>;
+  kv-list: func(namespace: string, prefix: string, limit: u32) -> result<list<string>, string>;
+
+  // R2-style bucket binding, stored directly in the fleet bucket.
+  r2-get: func(bucket: string, key: string) -> result<option<list<u8>>, string>;
+  r2-put: func(bucket: string, key: string, value: list<u8>) -> result<_, string>;
+  r2-delete: func(bucket: string, key: string) -> result<_, string>;
+  r2-list: func(bucket: string, prefix: string, limit: u32) -> result<list<string>, string>;
+
+  // Outbound HTTP(S) to the internet.
+  http-fetch: func(req: http-request) -> result<http-response, string>;
+
+  now-ms: func() -> s64;
+  log: func(level: u8, message: string);
+}
+
+interface handlers {
+  use types.{http-request, http-response, actor-id};
+
+  // Names of the actor classes this component implements.
+  actor-classes: func() -> list<string>;
+
+  // The stateless entry point: every request to the node's public listener.
+  worker-fetch: func(req: http-request) -> http-response;
+
+  // Actor events. The host guarantees that at most one event runs at a time
+  // for a given actor id, fleet-wide.
+  // An error rolls back the event's writes; the caller sees a 500.
+  actor-fetch: func(id: actor-id, req: http-request) -> result<http-response, string>;
+  actor-call: func(id: actor-id, method: string, payload: list<u8>) -> result<list<u8>, string>;
+  actor-alarm: func(id: actor-id) -> result<_, string>;
+
+  // Cron trigger, once per occurrence across the fleet.
+  scheduled: func(cron: string, scheduled-ms: s64) -> result<_, string>;
+}
+
+world app {
+  import storage;
+  import env;
+  export handlers;
+}

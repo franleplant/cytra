@@ -1,0 +1,8 @@
+{
+  "name": "counter",
+  "main": "target/wasm32-wasip2/release/counter.wasm",
+  "build": "cargo build --release --target wasm32-wasip2",
+  "vars": { "GREETING_TARGET": "rust actors" },
+  "kv_namespaces": [{ "binding": "CACHE", "id": "cache" }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }]
+}

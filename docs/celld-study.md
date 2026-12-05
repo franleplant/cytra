@@ -1,0 +1,152 @@
+# Studying celld, and how rcell relates to it
+
+This page records what was learned from celld (studied at
+`denoland/celld` main, cloned 2026-12-05, v0.6.3), what rcell reuses, what it
+rebuilds, and what it does not yet do.
+
+## What celld is
+
+celld is an open-source daemon from Deno Land that runs a Cloudflare Workers
+application (Workers, Durable Objects, KV, Queues, D1, R2, Workflows, Cron,
+static assets) on your own machines, deployed from an existing
+`wrangler.json`. About 116k lines of Rust plus 35k lines of JavaScript
+polyfills, in three crates:
+
+| crate | role |
+| --- | --- |
+| `crates/logic` | a pure decision core: no async, I/O, clocks, or dependencies. `on_event` is called by one serial actor |
+| `crates/celld` | the effect executor and adapter host: V8 isolates, Web/Node APIs in JS, HTTP, bucket, replication, CLI |
+| `crates/ltx` | in-process SQLite→object-store replication in the LTX format (a port of Litestream v0.5) |
+
+The protocol (from `docs/guarantees.md`):
+
+- **Bucket requirements.** Conditional create, conditional overwrite,
+  read-after-write, ranged reads. Every node runs a four-write self-test
+  (create, reject-create, update, reject-stale) before serving.
+- **Ownership record.** `cells/<cell>/own.json` names the owner node session
+  and a fencing epoch. Acquire = conditional create or compare-and-swap.
+  Every activation advances the epoch.
+- **Epoch prefix.** Each cell's LTX goes to `cells/<cell>/ltx/e<epoch>/` with
+  unconditional PUTs. A stale owner can only write into a superseded prefix.
+- **Acknowledgement rule (RPO=0).** A gate holds every response that could
+  reveal a write until a durability proof covers it. Bucket proof: upload,
+  then re-read the ownership record. Fleet proof: one or two follower nodes
+  fsync the write (the "ensemble"), with a node-log recovery protocol on
+  takeover.
+- **Self-fencing.** A node lease `nodes/<node>.json` with a TTL (10 s),
+  renewed every third. On expiry or mismatch the node stops all cells and
+  exits with code 3.
+- **Alarms.** SQLite holds the truth; `wake/` objects are hints that make a
+  node read SQLite.
+- **Routing.** Signed peer HTTP between nodes; no membership or consensus.
+
+## Licensing
+
+celld is Apache-2.0 (with MIT-licensed code adapted from Tokio, and MPL-2.0
+Servo crates pulled in by `lol_html`). Apache-2.0 allows copying, modifying,
+and redistributing, including in a separate project, provided the license and
+NOTICE attribution are kept and changes are marked. The "no pull requests /
+patches by email with a CLA" policy applies only to contributing back
+upstream. **Permissions were not a reason to write from scratch.** rcell
+vendors `crates/ltx` unchanged and records the attribution chain in
+[NOTICE](../NOTICE). It uses none of the MPL crates.
+
+## Why rcell is a new host and not a fork
+
+The goal was actors written in Rust, with the rest of the platform kept.
+celld already runs Rust through workers-rs (Rust → wasm, loaded by a JS shim
+inside V8; see its `docs/wasm.md`), but that keeps V8 and JavaScript in the
+loop. A native path replaces the engine, and in celld the engine is not a
+separable layer:
+
+- `js.rs` (12.7k lines), `runtime.rs` (3.6k), `pool.rs`, `actor.rs` (4.4k),
+  and `crates/celld/js/*` (~35k lines of JS) are built around V8 isolates.
+  The RPC payload type is `RpcData::V8` (structured clone). Even
+  `engine_api.rs`, the "engine-neutral" module, is shaped by the JS surface.
+- The internal test suites are not in the public repo: `lib.rs` pulls them
+  in with `include!(env!("CELLD_INTERNAL_..."))`. A fork could not be
+  changed safely against its own tests.
+- celld's surface is the Workers API (Request/Response streams, Node compat,
+  WebSockets, HTMLRewriter...). A Rust actor API is a different, much smaller
+  contract.
+
+So rcell is a new, smaller host built around wasmtime components, following
+celld's protocol and bucket layout. It reuses the part that is
+engine-independent and hard to get right: LTX replication.
+
+## Concept mapping
+
+| celld | rcell |
+| --- | --- |
+| Wrangler bundle (JS), `wrangler.json` | one wasm component (`wit/rcell.wit`), `rcell.json` |
+| V8 isolate per cell, 128 MB heap | wasmtime instance per resident actor, 128 MB memory limit, epoch deadline |
+| Durable Object class | `impl Actor` + `app!` (`crates/rcell-sdk`) |
+| `ctx.storage.sql`, KV API, alarms | `storage::sql`, `storage::get/put/...`, `storage::set_alarm` |
+| Input/output gates | one SQLite transaction per event; reply gated on a bucket proof (`cell.rs`) |
+| `cells/<cell>/own.json`, epochs | same key, same CAS/epoch rules (`cell.rs::activate`) |
+| `cells/<cell>/ltx/e<epoch>/` | same, via vendored `celld-ltx` (`Replica`, `restore`) |
+| node lease + `SELF-FENCE`, exit 3 | same (`node.rs::lease_loop`, `Node::fence`) |
+| storage self-test | same four writes + ranged read (`bucket.rs::self_test`), on start and in `rcell diagnose` |
+| `fleet/peer-auth.json` HMAC | same file, HMAC-SHA256 over ts + path + body (`node.rs::sign`) |
+| `deploy/current.json`, `deploy-blobs/` | same keys, component validated before publish (`deploy.rs`) |
+| `wake/` alarm hints, SQLite is truth | same (`cell.rs::publish_wake`, `node.rs::scan_alarms`) |
+| Cron: one run per occurrence | conditional create of `cron/<hash>/<occurrence>` (`node.rs::run_crons`) |
+| KV namespace = a cell | same: a host-implemented cell with its own SQLite (`cell.rs::kv_event`) |
+| R2 binding in the fleet bucket | `r2/<bucket>/<key>` in the fleet bucket |
+| `celld dev` with a local store | `rcell dev` with an embedded S3 server (`crates/local-s3`) |
+| `celld diagnose`, `cell list` | `rcell diagnose`, `rcell cells` |
+
+One implementation detail carried over by necessity: `celld-ltx` holds a
+SQLite connection across awaits, so cell futures are not `Send`. rcell runs
+each cell on a fixed thread (current-thread runtime + `LocalSet`), as celld
+runs cells on its own serial executor.
+
+## The local S3 decision
+
+The goal asked for a local S3 backend or an AWS emulator. Findings:
+
+- MinIO has been removed from nixpkgs ("abandoned upstream"), and celld's own
+  docs record a MinIO release that answered a conditional create with
+  `NoSuchKey`.
+- Garage and SeaweedFS are in nixpkgs, but their `If-Match` / `If-None-Match`
+  support on PUT, which fencing depends on, was not verified. LocalStack and
+  moto need Docker or Python and add a lot for a small need.
+- celld's `celld dev` uses a SQLite-backed object store, not the S3 protocol,
+  so local runs do not exercise the production client.
+
+rcell therefore ships `local-s3`: about 700 lines over a directory, speaking
+the S3 REST subset that `object_store` uses, with correct conditional writes.
+It is checked by a conformance test through the real S3 client, and by the
+same storage self-test every node runs. `rcell dev` embeds it, `rcell s3` runs
+it standalone for multi-process fleets, and production points `--endpoint` at
+R2, AWS S3, or any store that passes the self-test.
+
+## What rcell does not do yet
+
+These are honest gaps relative to celld, roughly in order of importance:
+
+1. **Fleet durability mode.** rcell implements the bucket proof only. Every
+   write costs an LTX upload plus an ownership read before it is
+   acknowledged. celld's follower ensemble (fsync on 1-2 peers, node log,
+   takeover recovery gate) is not implemented.
+2. **Restore cost.** Each activation restores the newest epoch in full and
+   uploads a full snapshot into its new epoch. celld chains epochs and pages
+   large databases in on demand. rcell is fine for small or medium actors; a
+   multi-GB actor makes activation slow.
+3. **Epoch GC.** Old `e<epoch>/` prefixes are never deleted.
+4. **Input/output gate interleaving.** An event keeps its transaction open
+   across outbound calls (`actor_fetch`, KV, `http_fetch`), and re-entrant
+   call cycles are refused. Cloudflare and celld allow re-entrancy. The R2
+   mutation gate is also absent: an R2 write inside an event lands before the
+   event's SQLite commit is durable.
+5. **Placement.** No rebalancing, memory-pressure shedding, or resident-cell
+   limit. Ownership goes to whichever node first receives traffic for a cell.
+6. **Platform surface.** No WebSockets (hibernatable or otherwise), streaming
+   bodies (requests and responses are buffered, 100 MB cap), Queues, D1 as a
+   separate binding, Workflows, static assets, containers, or dynamic workers.
+7. **Operations.** No OTLP telemetry, no waker lease (every node scans
+   `wake/`), no GC of `cron/` claims, no GCS or Azure backends, and no replay
+   protection on peer requests beyond the 60 s clock window.
+
+The WIT contract and the cell model were designed so these can be added
+without changing how actors are written.

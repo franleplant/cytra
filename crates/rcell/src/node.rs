@@ -1,0 +1,547 @@
+//! A node: one rcell process. It holds a lease in the bucket, owns cells,
+//! routes events to the owner of each cell, and runs the deployment, alarm
+//! and cron loops. Nodes share nothing but the bucket.
+
+use crate::bucket::{Bucket, Cas};
+use crate::cell::{self, CellHandle, CellMsg, CellOutcome};
+use crate::engine::{Engine, Limits, LoadedApp};
+use crate::types::{enc, now_ms, Event, NodeLease, PeerDispatch, PeerOutcome, Reply, Scope};
+use anyhow::{anyhow, bail, Context, Result};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
+
+#[derive(Clone, Debug)]
+pub struct NodeConfig {
+    pub node_id: String,
+    pub data_dir: PathBuf,
+    /// Address peers use to reach this node's internal listener.
+    pub advertise: String,
+    /// Node lease lifetime; renewed every third of it.
+    pub ttl: Duration,
+    /// A cell with no events for this long is evicted and released.
+    pub idle_evict: Duration,
+    /// Period of the deployment poll, alarm scan and cron check.
+    pub tick: Duration,
+    /// Exit the process with code 3 when the lease is lost (production);
+    /// in-process test fleets set this false.
+    pub exit_on_fence: bool,
+    pub limits: Limits,
+}
+
+impl NodeConfig {
+    pub fn new(node_id: impl Into<String>, data_dir: impl Into<PathBuf>) -> Self {
+        NodeConfig {
+            node_id: node_id.into(),
+            data_dir: data_dir.into(),
+            advertise: String::new(),
+            ttl: Duration::from_secs(10),
+            idle_evict: Duration::from_secs(60),
+            tick: Duration::from_secs(1),
+            exit_on_fence: true,
+            limits: Limits::default(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Deployment {
+    pub version: u64,
+    pub name: String,
+    pub wasm_key: String,
+    pub wasm_sha256: String,
+    pub config: crate::config::AppConfig,
+    pub created_ms: i64,
+}
+
+pub struct Node {
+    pub cfg: NodeConfig,
+    pub session: String,
+    pub bucket: Bucket,
+    pub http: reqwest::Client,
+    pub engine: Arc<Engine>,
+    app: RwLock<Option<Arc<LoadedApp>>>,
+    cells: Mutex<HashMap<Scope, CellHandle>>,
+    next_gen: AtomicU64,
+    fenced: AtomicBool,
+    lease_expires: AtomicI64,
+    lease_etag: tokio::sync::Mutex<String>,
+    peer_secret: Vec<u8>,
+    shutdown_tx: watch::Sender<bool>,
+    pub started_ms: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PeerAuth {
+    secret: String,
+}
+
+type HmacSha256 = Hmac<Sha256>;
+
+impl Node {
+    /// Run the storage self-test, join the fleet (peer secret + lease), and
+    /// start the background loops. `cfg.advertise` must already be set.
+    pub async fn start(cfg: NodeConfig, bucket: Bucket, engine: Arc<Engine>) -> Result<Arc<Node>> {
+        if cfg.advertise.is_empty() {
+            bail!("advertise address is not set");
+        }
+        std::fs::create_dir_all(cfg.data_dir.join("cells"))?;
+        bucket
+            .self_test()
+            .await
+            .context("bucket storage test failed (conditional writes and ranged reads are required)")?;
+
+        // The first node creates the fleet's peer secret.
+        let secret_hex = hex::encode(rand::random::<[u8; 32]>());
+        let _ = bucket
+            .create_json("fleet/peer-auth.json", &PeerAuth { secret: secret_hex })
+            .await?;
+        let (auth, _) = bucket
+            .get_json::<PeerAuth>("fleet/peer-auth.json")
+            .await?
+            .ok_or_else(|| anyhow!("fleet/peer-auth.json vanished"))?;
+
+        let session = uuid::Uuid::new_v4().simple().to_string();
+        let started_ms = now_ms();
+        let lease = NodeLease {
+            node: cfg.node_id.clone(),
+            session: session.clone(),
+            advertise: cfg.advertise.clone(),
+            expires_ms: started_ms + cfg.ttl.as_millis() as i64,
+            started_ms,
+            resident_cells: 0,
+        };
+        // A new session overwrites this node id's previous lease. Cells the
+        // previous session owned are then taken over (their records name the
+        // old session).
+        let etag = bucket.put_json(&lease_key(&cfg.node_id), &lease).await?;
+        let (shutdown_tx, _) = watch::channel(false);
+        let node = Arc::new(Node {
+            session,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()?,
+            engine,
+            app: RwLock::new(None),
+            cells: Mutex::new(HashMap::new()),
+            next_gen: AtomicU64::new(1),
+            fenced: AtomicBool::new(false),
+            lease_expires: AtomicI64::new(lease.expires_ms),
+            lease_etag: tokio::sync::Mutex::new(etag),
+            peer_secret: hex::decode(auth.secret)?,
+            shutdown_tx,
+            started_ms,
+            bucket,
+            cfg,
+        });
+        // Renew the lease before anything slow (compiling the deployment).
+        tokio::spawn(node.clone().lease_loop());
+        if let Err(e) = node.poll_deployment().await {
+            tracing::warn!("no deployment loaded yet: {e:#}");
+        }
+        tokio::spawn(node.clone().tick_loop());
+        tracing::info!(node = %node.cfg.node_id, session = %node.session, advertise = %node.cfg.advertise, "node started");
+        Ok(node)
+    }
+
+    pub fn app(&self) -> Option<Arc<LoadedApp>> {
+        self.app.read().unwrap().clone()
+    }
+
+    pub fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::SeqCst)
+    }
+
+    fn shutdown_rx(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// A routed request is safe only while the published lease is unexpired.
+    fn check_live(&self) -> Result<()> {
+        if self.is_fenced() {
+            bail!("node is fenced");
+        }
+        if now_ms() >= self.lease_expires.load(Ordering::SeqCst) {
+            self.fence("node_lease_watchdog_fence");
+            bail!("node lease expired");
+        }
+        Ok(())
+    }
+
+    /// Stop every cell without releasing it and refuse all work. Peers see
+    /// the lease as dead or replaced and take the cells over.
+    pub fn fence(&self, cause: &str) {
+        if self.fenced.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        eprintln!("SELF-FENCE: {cause} (node {})", self.cfg.node_id);
+        let handles: Vec<_> = self.cells.lock().unwrap().drain().map(|(_, h)| h).collect();
+        for h in handles {
+            let _ = h.tx.try_send(CellMsg::Stop { release: false });
+        }
+        let _ = self.shutdown_tx.send(true);
+        if self.cfg.exit_on_fence {
+            std::process::exit(3);
+        }
+    }
+
+    /// Graceful shutdown: release every cell and delete the lease so peers
+    /// can take over immediately.
+    pub async fn shutdown(&self) {
+        if self.fenced.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.shutdown_tx.send(true);
+        let handles: Vec<_> = self.cells.lock().unwrap().drain().map(|(_, h)| h).collect();
+        for h in handles {
+            let (tx, rx) = oneshot::channel();
+            if h.tx.send(CellMsg::StopAndAck { reply: tx }).await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+            }
+        }
+        let _ = self.bucket.delete(&lease_key(&self.cfg.node_id)).await;
+        tracing::info!(node = %self.cfg.node_id, "node stopped");
+    }
+
+    pub fn resident(&self) -> Vec<Scope> {
+        self.cells.lock().unwrap().keys().cloned().collect()
+    }
+
+    pub(crate) fn remove_cell(&self, scope: &Scope, gen: u64) {
+        let mut cells = self.cells.lock().unwrap();
+        if cells.get(scope).map(|h| h.gen) == Some(gen) {
+            cells.remove(scope);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Routing
+    // -----------------------------------------------------------------------
+
+    /// Deliver `event` to the cell `scope`, wherever it lives in the fleet.
+    pub async fn dispatch(self: &Arc<Self>, scope: Scope, event: Event, chain: Vec<String>) -> Result<Reply> {
+        let key = scope.key();
+        if chain.contains(&key) {
+            bail!(
+                "re-entrant call: {} is already handling an event in this call chain",
+                scope.display()
+            );
+        }
+        if chain.len() >= 16 {
+            bail!("call chain too deep");
+        }
+        // Long enough to outlive a dead owner's lease, after which we take over.
+        let deadline = tokio::time::Instant::now() + self.cfg.ttl + Duration::from_secs(5);
+        let mut attempt = 0u32;
+        loop {
+            self.check_live()?;
+            if attempt > 0 {
+                if tokio::time::Instant::now() > deadline {
+                    bail!("could not reach the owner of {}", scope.display());
+                }
+                tokio::time::sleep(Duration::from_millis((25 * attempt as u64).min(500))).await;
+            }
+            attempt += 1;
+            match self.local(&scope, event.clone(), chain.clone()).await {
+                CellOutcome::Done(r) => return Ok(r),
+                CellOutcome::Failed(m) => bail!("{m}"),
+                CellOutcome::Retry => continue,
+                CellOutcome::Remote { addr } => match self.forward(&addr, &scope, &event, &chain).await {
+                    Ok(PeerOutcome::Done { reply }) => return Ok(reply),
+                    Ok(PeerOutcome::Failed { message }) => bail!("{message}"),
+                    Ok(PeerOutcome::NotOwner) => continue,
+                    Err(ForwardError::BeforeSend(e)) => {
+                        tracing::debug!("owner {addr} unreachable: {e:#}");
+                        continue;
+                    }
+                    // The owner may have run the handler; never replay it.
+                    Err(ForwardError::AfterSend(e)) => {
+                        bail!("lost the connection to the owner of {}: {e:#}", scope.display())
+                    }
+                },
+            }
+        }
+    }
+
+    /// Deliver to the local cell task for `scope`, starting it if needed.
+    async fn local(self: &Arc<Self>, scope: &Scope, event: Event, chain: Vec<String>) -> CellOutcome {
+        let handle = {
+            let mut cells = self.cells.lock().unwrap();
+            if self.is_fenced() {
+                return CellOutcome::Failed("node is fenced".into());
+            }
+            cells
+                .entry(scope.clone())
+                .or_insert_with(|| {
+                    let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+                    cell::spawn(self.clone(), scope.clone(), gen)
+                })
+                .clone()
+        };
+        let (tx, rx) = oneshot::channel();
+        if handle
+            .tx
+            .send(CellMsg::Event { event, chain, reply: tx })
+            .await
+            .is_err()
+        {
+            return CellOutcome::Retry;
+        }
+        rx.await.unwrap_or(CellOutcome::Retry)
+    }
+
+    /// Serve a dispatch from a peer: only this node's own cells, no forwarding.
+    pub async fn handle_peer(self: &Arc<Self>, d: PeerDispatch) -> PeerOutcome {
+        if let Err(e) = self.check_live() {
+            return PeerOutcome::Failed { message: e.to_string() };
+        }
+        for _ in 0..5 {
+            match self.local(&d.scope, d.event.clone(), d.chain.clone()).await {
+                CellOutcome::Done(reply) => return PeerOutcome::Done { reply },
+                CellOutcome::Failed(message) => return PeerOutcome::Failed { message },
+                CellOutcome::Remote { .. } => return PeerOutcome::NotOwner,
+                CellOutcome::Retry => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        PeerOutcome::NotOwner
+    }
+
+    async fn forward(&self, addr: &str, scope: &Scope, event: &Event, chain: &[String]) -> Result<PeerOutcome, ForwardError> {
+        let body = serde_json::to_vec(&PeerDispatch {
+            scope: scope.clone(),
+            event: event.clone(),
+            chain: chain.to_vec(),
+        })
+        .map_err(|e| ForwardError::BeforeSend(e.into()))?;
+        let ts = now_ms().to_string();
+        let sig = self.sign(&ts, "/peer/dispatch", &body);
+        let resp = self
+            .http
+            .post(format!("http://{addr}/peer/dispatch"))
+            .header("x-rcell-ts", &ts)
+            .header("x-rcell-sig", sig)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_connect() {
+                    ForwardError::BeforeSend(e.into())
+                } else {
+                    ForwardError::AfterSend(e.into())
+                }
+            })?;
+        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            // The peer refused before running anything (fenced/starting).
+            return Ok(PeerOutcome::NotOwner);
+        }
+        resp.json::<PeerOutcome>()
+            .await
+            .map_err(|e| ForwardError::AfterSend(e.into()))
+    }
+
+    pub fn sign(&self, ts: &str, path: &str, body: &[u8]) -> String {
+        let mut mac = HmacSha256::new_from_slice(&self.peer_secret).expect("hmac key");
+        mac.update(ts.as_bytes());
+        mac.update(b"\n");
+        mac.update(path.as_bytes());
+        mac.update(b"\n");
+        mac.update(body);
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// Verify a peer request's HMAC and clock window.
+    pub fn verify(&self, ts: &str, sig: &str, path: &str, body: &[u8]) -> bool {
+        let Ok(t) = ts.parse::<i64>() else { return false };
+        if (now_ms() - t).abs() > 60_000 {
+            return false;
+        }
+        let Ok(sig) = hex::decode(sig) else { return false };
+        let mut mac = HmacSha256::new_from_slice(&self.peer_secret).expect("hmac key");
+        mac.update(ts.as_bytes());
+        mac.update(b"\n");
+        mac.update(path.as_bytes());
+        mac.update(b"\n");
+        mac.update(body);
+        mac.verify_slice(&sig).is_ok()
+    }
+
+    // -----------------------------------------------------------------------
+    // Background loops
+    // -----------------------------------------------------------------------
+
+    async fn lease_loop(self: Arc<Self>) {
+        let mut shutdown = self.shutdown_rx();
+        let period = self.cfg.ttl / 3;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(period) => {}
+                _ = shutdown.changed() => return,
+            }
+            if self.is_fenced() {
+                return;
+            }
+            let expires = now_ms() + self.cfg.ttl.as_millis() as i64;
+            let lease = NodeLease {
+                node: self.cfg.node_id.clone(),
+                session: self.session.clone(),
+                advertise: self.cfg.advertise.clone(),
+                expires_ms: expires,
+                started_ms: self.started_ms,
+                resident_cells: self.cells.lock().unwrap().len(),
+            };
+            let mut etag = self.lease_etag.lock().await;
+            let t0 = std::time::Instant::now();
+            let res = self.bucket.update_json(&lease_key(&self.cfg.node_id), &etag, &lease).await;
+            tracing::debug!(node = %self.cfg.node_id, ms = t0.elapsed().as_millis() as u64, ok = res.is_ok(), "node_lease_write");
+            match res {
+                Ok(Cas::Applied(new)) => {
+                    *etag = new;
+                    self.lease_expires.store(expires, Ordering::SeqCst);
+                }
+                Ok(Cas::Conflict) => {
+                    drop(etag);
+                    self.fence("node_lease_record_mismatch_fence");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!("lease renewal failed: {e:#}");
+                    if now_ms() >= self.lease_expires.load(Ordering::SeqCst) {
+                        drop(etag);
+                        self.fence("node_lease_watchdog_fence");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn tick_loop(self: Arc<Self>) {
+        let mut shutdown = self.shutdown_rx();
+        let mut cron_from = now_ms();
+        let mut alarms_in_flight: Arc<Mutex<HashSet<String>>> = Default::default();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(self.cfg.tick) => {}
+                _ = shutdown.changed() => return,
+            }
+            if self.is_fenced() {
+                return;
+            }
+            if let Err(e) = self.poll_deployment().await {
+                tracing::warn!("deployment poll: {e:#}");
+            }
+            if let Err(e) = self.scan_alarms(&mut alarms_in_flight).await {
+                tracing::warn!("alarm scan: {e:#}");
+            }
+            let now = now_ms();
+            if let Err(e) = self.run_crons(cron_from, now).await {
+                tracing::warn!("cron: {e:#}");
+            }
+            cron_from = now;
+        }
+    }
+
+    /// Load `deploy/current.json` when it names a newer version.
+    pub async fn poll_deployment(&self) -> Result<()> {
+        let Some((dep, _)) = self.bucket.get_json::<Deployment>("deploy/current.json").await? else {
+            bail!("no deployment in the bucket (run `rcell deploy`)");
+        };
+        if self.app().map(|a| a.version) >= Some(dep.version) {
+            return Ok(());
+        }
+        let (wasm, _) = self
+            .bucket
+            .get(&dep.wasm_key)
+            .await?
+            .ok_or_else(|| anyhow!("deployment blob {} missing", dep.wasm_key))?;
+        let mut app = self.engine.load(dep.version, &wasm, dep.config.clone()).await?;
+        if let Some(a) = Arc::get_mut(&mut app) {
+            a.limits = self.cfg.limits.clone();
+        }
+        tracing::info!(version = dep.version, name = %dep.name, classes = ?app.classes, "deployment loaded");
+        *self.app.write().unwrap() = Some(app);
+        Ok(())
+    }
+
+    /// Dispatch an alarm event for every due wake hint. SQLite holds the
+    /// truth: the cell re-checks the deadline before running the handler, so
+    /// duplicate or stale hints are harmless.
+    async fn scan_alarms(self: &Arc<Self>, in_flight: &mut Arc<Mutex<HashSet<String>>>) -> Result<()> {
+        let now = now_ms();
+        for (key, _) in self.bucket.list("wake/").await? {
+            let Some((scope_enc, at)) = key.trim_start_matches("wake/").rsplit_once('@') else { continue };
+            let Ok(at) = at.parse::<i64>() else { continue };
+            if at > now {
+                continue;
+            }
+            let Some(scope) = Scope::from_key(&crate::types::dec(scope_enc)) else { continue };
+            if !in_flight.lock().unwrap().insert(scope.key()) {
+                continue;
+            }
+            let node = self.clone();
+            let set = in_flight.clone();
+            tokio::spawn(async move {
+                let k = scope.key();
+                match node.dispatch(scope.clone(), Event::Alarm, vec![]).await {
+                    Ok(Reply::Error { message }) => tracing::warn!(scope = %scope.display(), "alarm handler failed: {message}"),
+                    Err(e) => tracing::warn!(scope = %scope.display(), "alarm dispatch failed: {e:#}"),
+                    Ok(_) => {}
+                }
+                set.lock().unwrap().remove(&k);
+            });
+        }
+        Ok(())
+    }
+
+    /// Run each cron occurrence in `(from, to]` exactly once across the fleet:
+    /// the node whose conditional create of the claim object wins runs it.
+    async fn run_crons(self: &Arc<Self>, from: i64, to: i64) -> Result<()> {
+        let Some(app) = self.app() else { return Ok(()) };
+        for expr in &app.config.triggers.crons {
+            let cron = croner::Cron::new(expr).with_seconds_optional().parse()?;
+            let mut t = chrono::DateTime::from_timestamp_millis(from).unwrap_or_default();
+            loop {
+                let next = cron.find_next_occurrence(&t, false)?;
+                let at = next.timestamp_millis();
+                if at > to {
+                    break;
+                }
+                let hash = hex::encode(&<Sha256 as sha2::Digest>::digest(expr.as_bytes())[..8]);
+                let claim = format!("cron/{hash}/{at}");
+                if let Cas::Applied(_) = self.bucket.create(&claim, self.cfg.node_id.clone()).await? {
+                    let (app, node, expr) = (app.clone(), self.clone(), expr.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = app.scheduled(&node, &expr, at).await {
+                            tracing::warn!(cron = %expr, "scheduled handler failed: {e:#}");
+                        }
+                    });
+                }
+                t = next;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum ForwardError {
+    BeforeSend(anyhow::Error),
+    AfterSend(anyhow::Error),
+}
+
+pub fn lease_key(node_id: &str) -> String {
+    format!("nodes/{}.json", enc(node_id))
+}
+
+/// A cell's channel capacity; senders wait when it is full (backpressure).
+pub(crate) const CELL_QUEUE: usize = 1024;
+
+pub(crate) fn cell_channel() -> (mpsc::Sender<CellMsg>, mpsc::Receiver<CellMsg>) {
+    mpsc::channel(CELL_QUEUE)
+}
