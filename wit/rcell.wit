@@ -235,6 +235,52 @@ interface websockets {
   %list: func(tag: option<string>) -> result<list<websocket-info>, string>;
 }
 
+// Outbound WebSockets: dialing a WebSocket server, as Cloudflare's `fetch()`
+// with `Upgrade: websocket` followed by `accept()` on the returned socket.
+interface websocket-client {
+  use types.{ws-message};
+
+  // Actors: dial a WebSocket server (`ws://`, `wss://`, `http://` or
+  // `https://` URL) and accept the connection as one of this actor's
+  // WebSockets. Returns the connection id, used with `websockets.send`,
+  // `close`, `set-attachment`, `get` and `list` like an accepted
+  // connection. Messages and closes from the server arrive as
+  // `actor-websocket-*` events, serialized with the actor's other events,
+  // one transaction each; sends leave only after the event's writes are
+  // durable.
+  //
+  // Dialing is an output point: the writes made so far are made durable
+  // before the handshake leaves. The connection is recorded in this
+  // event's transaction; if the event fails, the connection is closed.
+  //
+  // The node that owns the actor holds the connection, and the actor stays
+  // resident while it is open. The connection does not move: when the
+  // owner changes (failover), it closes, and the new owner gives the actor
+  // a close event (code 1006) when it activates.
+  connect: func(url: string, headers: list<tuple<string, string>>, tags: list<string>, attachment: option<list<u8>>) -> result<string, string>;
+
+  // What a request-scoped client socket received.
+  variant client-event {
+    message(ws-message),
+    // The server closed the connection: code and reason (1006 when the
+    // connection was lost without a close frame).
+    close(tuple<u16, string>),
+  }
+
+  // A connection scoped to the current request (workers only). It closes
+  // when the handle is dropped or the request ends.
+  resource client-socket {
+    send: func(msg: ws-message) -> result<_, string>;
+    // The next message or close, waiting at most `timeout-ms`; none when
+    // nothing arrived in time.
+    receive: func(timeout-ms: u32) -> result<option<client-event>, string>;
+    close: func(code: u16, reason: string) -> result<_, string>;
+  }
+
+  // Workers: dial a WebSocket server for use within this request.
+  dial: func(url: string, headers: list<tuple<string, string>>) -> result<client-socket, string>;
+}
+
 interface handlers {
   use types.{http-request, http-response, actor-id, ws-message};
 
@@ -415,6 +461,26 @@ interface workflows {
   control: func(binding: string, id: string, action: instance-action) -> result<_, string>;
 }
 
+// Workflow events (Cloudflare's `step.waitForEvent` and
+// `instance.sendEvent`).
+interface workflow-events {
+  // Deliver an event to an instance. Resolves once the event is durable in
+  // the instance's cell (bucket or fleet proof). An event that arrives
+  // before the instance waits for its type is kept, and the first matching
+  // wait consumes it; each wait consumes exactly one event, oldest first.
+  // `event-type` is 1-100 characters of [A-Za-z0-9_-]; `payload` is JSON,
+  // at most 1 MiB.
+  send-event: func(binding: string, id: string, event-type: string, payload: list<u8>) -> result<_, string>;
+
+  // Called by `run` during a replay just before it returns
+  // `sleep((step, deadline))`: that suspension is a wait for an event of
+  // `event-type`, and the deadline is its timeout. When a matching event is
+  // consumed, the step completes with `{"event": {"type", "payload",
+  // "timestamp"}}`; when the deadline passes first, with
+  // `{"timeout": "<message>"}`.
+  wait-for-event: func(step: string, event-type: string);
+}
+
 interface workflow-runner {
   use workflow-types.{workflow-event, run-outcome};
 
@@ -439,4 +505,7 @@ world app {
   import workflows;
   export queue-consumer;
   export workflow-runner;
+
+  import workflow-events;
+  import websocket-client;
 }

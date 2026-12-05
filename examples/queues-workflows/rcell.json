@@ -24,5 +24,8 @@
       { "queue": "pair", "max_batch_size": 1, "max_batch_timeout": 0, "max_concurrency": 2 }
     ]
   },
-  "workflows": [{ "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" }]
+  "workflows": [
+    { "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" },
+    { "binding": "APPROVAL", "name": "approval", "class_name": "ApprovalFlow" }
+  ]
 }

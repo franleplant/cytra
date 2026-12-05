@@ -29,6 +29,7 @@ wasmtime::component::bindgen!({
     with: {
         "rcell:app/streams.incoming-body": IncomingBody,
         "rcell:app/streams.body-writer": BodyWriter,
+        "rcell:app/websocket-client.client-socket": crate::ws_client::ClientSocket,
     },
 });
 
@@ -338,8 +339,9 @@ impl LoadedApp {
         Ok((settlements, out.error))
     }
 
-    /// Replay a workflow class once in a fresh instance. `Err` means the
-    /// instance trapped.
+    /// Replay a workflow class once in a fresh instance. Returns the
+    /// outcome and the event wait the replay declared, if any. `Err` means
+    /// the instance trapped.
     pub async fn workflow_run(
         &self,
         node: &Arc<Node>,
@@ -347,18 +349,20 @@ impl LoadedApp {
         class: &str,
         event: &WorkflowEvent,
         completed: &[(String, Vec<u8>)],
-    ) -> Result<RunOutcome> {
+    ) -> Result<(RunOutcome, Option<WaitDecl>)> {
         if !self.workflow_classes.iter().any(|c| c == class) {
-            return Ok(RunOutcome::Failed(format!("the deployment has no workflow class {class:?}")));
+            return Ok((RunOutcome::Failed(format!("the deployment has no workflow class {class:?}")), None));
         }
         let mut state = HostState::worker(node);
         state.chain = chain;
         let mut inst = self.instantiate(state).await?;
-        Ok(inst
+        let outcome = inst
             .bindings
             .rcell_app_workflow_runner()
             .call_run(&mut inst.store, class, event, completed)
-            .await?)
+            .await?;
+        let wait = inst.store.data_mut().ev.wf_wait.take();
+        Ok((outcome, wait))
     }
 }
 
@@ -509,6 +513,19 @@ pub struct EventCtx {
     pub ws_accepted: Option<String>,
     /// Actors: WebSocket output, released after the event is durable.
     pub ws_outbox: Vec<OutFrame>,
+    /// Workflow replays: the step the replay suspends on is a wait for an
+    /// event of this type (`workflow-events.wait-for-event`).
+    pub wf_wait: Option<WaitDecl>,
+    /// Actors: outbound connections dialed in this event, closed if the
+    /// event fails.
+    pub ws_dialed: Vec<String>,
+}
+
+/// A workflow step declared as an event wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitDecl {
+    pub step: String,
+    pub event_type: String,
 }
 
 impl HostState {
@@ -721,6 +738,8 @@ pub const SYSTEM_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS _rcell_kv(key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _rcell_alarm(id INTEGER PRIMARY KEY CHECK (id = 1), at_ms INTEGER NOT NULL, retries INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS _rcell_ws(conn TEXT PRIMARY KEY, edge_node TEXT NOT NULL, edge_session TEXT NOT NULL, edge_addr TEXT NOT NULL, tags TEXT NOT NULL, attachment BLOB, created_ms INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _rcell_ws_client(conn TEXT PRIMARY KEY, url TEXT NOT NULL) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS _rcell_ws_client_gone AFTER DELETE ON _rcell_ws BEGIN DELETE FROM _rcell_ws_client WHERE conn = old.conn; END;
 ";
 
 const READ_ONLY: &str = "storage is read-only after a streamed response started (the event committed at that point)";
@@ -1283,6 +1302,23 @@ impl rcell::app::workflows::Host for HostState {
     }
 }
 
+impl rcell::app::workflow_events::Host for HostState {
+    async fn send_event(&mut self, binding: String, id: String, event_type: String, payload: Vec<u8>) -> Result<(), String> {
+        self.output_point().await?;
+        crate::workflow::check_event(&event_type, &payload)?;
+        let scope = self.existing_instance(&binding, &id).await?;
+        let op = types::WorkflowOp::SendEvent { event_type, payload };
+        match self.service(scope, Event::Workflow { op }).await? {
+            Reply::Unit => Ok(()),
+            other => Err(format!("workflow event not acknowledged: {other:?}")),
+        }
+    }
+
+    async fn wait_for_event(&mut self, step: String, event_type: String) {
+        self.ev.wf_wait = Some(WaitDecl { step, event_type });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Streams
 // ---------------------------------------------------------------------------
@@ -1454,14 +1490,133 @@ fn resp_of(h: ResponseHead) -> HttpResp {
 // WebSockets
 // ---------------------------------------------------------------------------
 
+/// Tags and attachment of a connection an actor accepts or dials.
+fn check_ws_meta(tags: &[String], attachment: Option<&[u8]>) -> Result<(), String> {
+    if tags.len() > 10 || tags.iter().any(|t| t.is_empty() || t.len() > 256) {
+        return Err("at most 10 tags of 1 to 256 bytes each".into());
+    }
+    if attachment.is_some_and(|a| a.len() > MAX_WS_ATTACHMENT) {
+        return Err(format!("attachments are limited to {MAX_WS_ATTACHMENT} bytes"));
+    }
+    Ok(())
+}
+
+fn ws_len(m: &WsMessage) -> usize {
+    match m {
+        WsMessage::Text(t) => t.len(),
+        WsMessage::Binary(b) => b.len(),
+    }
+}
+
+fn from_wit_msg(m: WsMessage) -> WsMsg {
+    match m {
+        WsMessage::Text(t) => WsMsg::Text(t),
+        WsMessage::Binary(b) => WsMsg::Binary(b),
+    }
+}
+
+impl rcell::app::websocket_client::Host for HostState {
+    async fn connect(
+        &mut self,
+        url: String,
+        headers: Vec<(String, String)>,
+        tags: Vec<String>,
+        attachment: Option<Vec<u8>>,
+    ) -> Result<String, String> {
+        check_ws_meta(&tags, attachment.as_deref())?;
+        if self.conn.is_none() {
+            return Err("connect is only available inside an actor; a worker uses dial".into());
+        }
+        self.writable()?;
+        let scope = self
+            .chain
+            .last()
+            .and_then(|k| Scope::from_key(k))
+            .ok_or("no actor is handling this event")?;
+        // The handshake is output: what the event wrote so far is made
+        // durable before it leaves.
+        self.output_point().await?;
+        let node = self.node()?;
+        let (conn_id, edge) = node.ws_connect(scope, &url, &headers).await?;
+        let tags_json = serde_json::to_string(&tags).map_err(|e| e.to_string())?;
+        let res = self.writable().and_then(|c| {
+            c.execute(
+                "INSERT INTO _rcell_ws(conn, edge_node, edge_session, edge_addr, tags, attachment, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rusqlite::params![conn_id, edge.node, edge.session, edge.addr, tags_json, attachment, now_ms()],
+            )
+            .and_then(|_| c.execute("INSERT INTO _rcell_ws_client(conn, url) VALUES (?, ?)", rusqlite::params![conn_id, url]))
+            .map_err(sqlerr)
+        });
+        if let Err(e) = res {
+            node.ws.close_quiet(&conn_id, 1011, "the actor could not record the connection");
+            return Err(e);
+        }
+        self.ev.ws_dialed.push(conn_id.clone());
+        Ok(conn_id)
+    }
+
+    async fn dial(
+        &mut self,
+        url: String,
+        headers: Vec<(String, String)>,
+    ) -> Result<Resource<crate::ws_client::ClientSocket>, String> {
+        if self.conn.is_some() {
+            return Err("an actor dials with connect: its connection is held by the owner node and messages arrive as events".into());
+        }
+        let node = self.node()?;
+        let socket = crate::ws_client::dial(&node, &url, &headers).await?;
+        self.progress = Instant::now();
+        let s = crate::ws_client::ClientSocket::new(socket, node.rt.clone());
+        self.table.push(s).map_err(table_err)
+    }
+}
+
+impl rcell::app::websocket_client::HostClientSocket for HostState {
+    async fn send(&mut self, self_: Resource<crate::ws_client::ClientSocket>, msg: WsMessage) -> Result<(), String> {
+        if ws_len(&msg) > MAX_WS_MESSAGE {
+            return Err(format!("websocket messages are limited to {MAX_WS_MESSAGE} bytes"));
+        }
+        let s = self.table.get_mut(&self_).map_err(table_err)?;
+        s.send(from_wit_msg(msg)).await?;
+        self.progress = Instant::now();
+        Ok(())
+    }
+
+    async fn receive(
+        &mut self,
+        self_: Resource<crate::ws_client::ClientSocket>,
+        timeout_ms: u32,
+    ) -> Result<Option<rcell::app::websocket_client::ClientEvent>, String> {
+        use rcell::app::websocket_client::ClientEvent;
+        let s = self.table.get_mut(&self_).map_err(table_err)?;
+        let got = s.receive(Duration::from_millis(timeout_ms as u64)).await?;
+        self.progress = Instant::now();
+        Ok(got.map(|r| match r {
+            crate::ws_client::Received::Message(m) => ClientEvent::Message(to_wit_msg(m)),
+            crate::ws_client::Received::Close(code, reason) => ClientEvent::Close((code, reason)),
+        }))
+    }
+
+    async fn close(&mut self, self_: Resource<crate::ws_client::ClientSocket>, code: u16, reason: String) -> Result<(), String> {
+        if !(code == 1000 || (3000..=4999).contains(&code)) {
+            return Err("close code must be 1000 or 3000-4999".into());
+        }
+        if reason.len() > 123 {
+            return Err("close reason is limited to 123 bytes".into());
+        }
+        let s = self.table.get_mut(&self_).map_err(table_err)?;
+        s.close(code, reason).await
+    }
+
+    async fn drop(&mut self, rep: Resource<crate::ws_client::ClientSocket>) -> wasmtime::Result<()> {
+        self.table.delete(rep)?;
+        Ok(())
+    }
+}
+
 impl rcell::app::websockets::Host for HostState {
     async fn accept(&mut self, tags: Vec<String>, attachment: Option<Vec<u8>>) -> Result<String, String> {
-        if tags.len() > 10 || tags.iter().any(|t| t.is_empty() || t.len() > 256) {
-            return Err("at most 10 tags of 1 to 256 bytes each".into());
-        }
-        if attachment.as_ref().is_some_and(|a| a.len() > MAX_WS_ATTACHMENT) {
-            return Err(format!("attachments are limited to {MAX_WS_ATTACHMENT} bytes"));
-        }
+        check_ws_meta(&tags, attachment.as_deref())?;
         self.writable()?;
         let offer = self
             .ev
@@ -1482,17 +1637,10 @@ impl rcell::app::websockets::Host for HostState {
     }
 
     async fn send(&mut self, id: String, msg: WsMessage) -> Result<(), String> {
-        let msg = match msg {
-            WsMessage::Text(t) => WsMsg::Text(t),
-            WsMessage::Binary(b) => WsMsg::Binary(b),
-        };
-        let len = match &msg {
-            WsMsg::Text(t) => t.len(),
-            WsMsg::Binary(b) => b.len(),
-        };
-        if len > MAX_WS_MESSAGE {
+        if ws_len(&msg) > MAX_WS_MESSAGE {
             return Err(format!("websocket messages are limited to {MAX_WS_MESSAGE} bytes"));
         }
+        let msg = from_wit_msg(msg);
         let edge = self.ws_edge_of(&id)?.ok_or(UNKNOWN_WS)?;
         self.ev.ws_outbox.push(OutFrame {
             edge,

@@ -181,7 +181,9 @@ impl Fleet {
 
     pub async fn node(&self, id: &str, tweak: impl FnOnce(&mut NodeConfig)) -> Running {
         let mut cfg = NodeConfig::new(id, self.dir.path().join(id));
-        cfg.ttl = Duration::from_millis(4000);
+        // Long enough that a renewal delayed by a loaded test machine does not
+        // fence a healthy node; failover tests wait out this lease.
+        cfg.ttl = Duration::from_millis(6000);
         cfg.tick = Duration::from_millis(100);
         cfg.exit_on_fence = false;
         tweak(&mut cfg);

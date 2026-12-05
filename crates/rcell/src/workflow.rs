@@ -16,6 +16,18 @@
 //!
 //! Each replay is its own cell event, so `status`, `pause` and `terminate`
 //! interleave with a running instance between steps.
+//!
+//! Events (`waitForEvent` / `sendEvent`): `wf_events` holds every event
+//! sent to the instance, and `wf_waits` the type each wait step expects. A
+//! wait is a step of kind `event` whose `wake_ms` is its timeout. An event
+//! and a wait meet in one transaction, whichever comes second: a send that
+//! finds a pending wait completes it (and kicks the instance), and a wait
+//! that finds a pending event consumes the oldest one. Either way the
+//! event's `step` column and the step's result change together, so an
+//! acknowledged event is never lost and a consumed one is never given to
+//! a second wait, across replays and failovers. A wait whose deadline
+//! passes first completes with a timeout result, which the SDK returns to
+//! `run` as an error.
 
 use crate::engine;
 use crate::node::Node;
@@ -47,10 +59,66 @@ CREATE TABLE IF NOT EXISTS wf_steps(
   error TEXT,
   wake_ms INTEGER
 );
+CREATE TABLE IF NOT EXISTS wf_events(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL,
+  payload BLOB NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  step TEXT
+);
+CREATE INDEX IF NOT EXISTS wf_events_pending ON wf_events(type, seq) WHERE step IS NULL;
+CREATE TABLE IF NOT EXISTS wf_waits(step TEXT PRIMARY KEY, type TEXT NOT NULL) WITHOUT ROWID;
 ";
 
 /// A step result, the params and the output are each limited to 1 MiB.
 pub const MAX_PAYLOAD: usize = 1 << 20;
+
+/// Events an instance keeps before a wait consumes them.
+pub const MAX_PENDING_EVENTS: i64 = 10_000;
+
+/// Validate an event before it is sent: the type is 1-100 characters of
+/// `[A-Za-z0-9_-]` and the payload is JSON of at most 1 MiB.
+pub fn check_event(event_type: &str, payload: &[u8]) -> Result<(), String> {
+    if !valid_id(event_type) {
+        return Err("an event type is 1-100 characters of [A-Za-z0-9_-]".into());
+    }
+    if payload.len() > MAX_PAYLOAD {
+        return Err("an event payload is at most 1 MiB".into());
+    }
+    serde_json::from_slice::<serde_json::Value>(payload).map_err(|e| format!("an event payload must be JSON: {e}"))?;
+    Ok(())
+}
+
+/// The stored result of an event wait whose deadline passed first. It
+/// depends only on the step, so every replay sees the same value.
+fn timeout_result(step: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({ "timeout": format!("waitForEvent step {step} timed out") }))
+        .unwrap_or_default()
+}
+
+/// Give the oldest pending event of `event_type` to the wait `step`: the
+/// event is marked consumed and the step completes with it, in the caller's
+/// transaction. False when no such event is pending.
+fn consume(c: &Connection, step: &str, event_type: &str) -> Result<bool> {
+    let ev: Option<(i64, Vec<u8>, i64)> = c
+        .query_row(
+            "SELECT seq, payload, timestamp_ms FROM wf_events WHERE step IS NULL AND type = ? ORDER BY seq LIMIT 1",
+            [event_type],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((seq, payload, timestamp)) = ev else { return Ok(false) };
+    let payload: serde_json::Value = serde_json::from_slice(&payload).unwrap_or(serde_json::Value::Null);
+    let result = serde_json::to_vec(&serde_json::json!({
+        "event": { "type": event_type, "payload": payload, "timestamp": timestamp }
+    }))?;
+    c.execute("UPDATE wf_events SET step = ? WHERE seq = ?", params![step, seq])?;
+    c.execute(
+        "UPDATE wf_steps SET done = 1, result = ?, wake_ms = NULL WHERE name = ?",
+        params![result, step],
+    )?;
+    Ok(true)
+}
 
 /// What `status` reports, as carried between nodes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +299,46 @@ pub async fn event(
             }
             Reply::Unit
         }
+        WorkflowOp::SendEvent { event_type, payload } => {
+            let Some(inst) = current else { return Ok(error("workflow instance not found")) };
+            if let Err(e) = check_event(&event_type, &payload) {
+                return Ok(error(e));
+            }
+            let status = inst.status.as_str();
+            if !ACTIVE.contains(&status) && status != "paused" {
+                return Ok(error(format!("cannot send an event to a {status} instance")));
+            }
+            let pending: i64 = conn.query_row("SELECT count(*) FROM wf_events WHERE step IS NULL", [], |r| r.get(0))?;
+            if pending >= MAX_PENDING_EVENTS {
+                return Ok(error(format!("the instance already holds {pending} undelivered events")));
+            }
+            in_txn(conn, |c| {
+                c.execute(
+                    "INSERT INTO wf_events(type, payload, timestamp_ms) VALUES (?, ?, ?)",
+                    params![event_type, payload, now],
+                )?;
+                // A wait already pending on this type consumes the event in
+                // this transaction; otherwise the event waits for one.
+                let waiting: Option<String> = c
+                    .query_row(
+                        "SELECT s.name FROM wf_steps s JOIN wf_waits w ON w.step = s.name
+                         WHERE s.kind = 'event' AND s.done = 0 AND w.type = ? ORDER BY s.seq LIMIT 1",
+                        [&event_type],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(step) = waiting {
+                    if consume(c, &step, &event_type)? && inst.status != "paused" {
+                        // Resume now: the cell kicks the alarm once this
+                        // transaction is durable.
+                        set_status(c, "running")?;
+                        set_alarm(c, Some(now))?;
+                    }
+                }
+                Ok(())
+            })?;
+            Reply::Unit
+        }
     })
 }
 
@@ -263,13 +371,28 @@ async fn run(conn: &Connection, node: &Arc<Node>, scope: &Scope, name: &str, cha
             return Ok(Reply::Unit);
         }
     };
-    // Finished steps, plus sleeps whose deadline has passed.
+    // Finished steps, plus sleeps and event waits whose deadline has passed
+    // (a timed-out wait completes with its timeout result).
+    let mut timed_out = Vec::new();
     let completed: Vec<(String, Vec<u8>)> = {
         let mut stmt = conn.prepare(
-            "SELECT name, coalesce(result, x'') FROM wf_steps WHERE done = 1 OR (kind = 'sleep' AND wake_ms <= ?)",
+            "SELECT name, kind, done, coalesce(result, x'') FROM wf_steps
+             WHERE done = 1 OR (kind IN ('sleep', 'event') AND wake_ms <= ?)",
         )?;
-        let rows = stmt.query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.collect::<Result<Vec<_>, _>>()?
+        let rows = stmt.query_map([now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, Vec<u8>>(3)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (name, kind, done, result) = row?;
+            if !done && kind == "event" {
+                out.push((name.clone(), timeout_result(&name)));
+                timed_out.push(name);
+            } else {
+                out.push((name, result));
+            }
+        }
+        out
     };
 
     let mut chain = chain.to_vec();
@@ -280,9 +403,14 @@ async fn run(conn: &Connection, node: &Arc<Node>, scope: &Scope, name: &str, cha
         timestamp_ms: inst.created_ms,
     };
     let outcome = app.workflow_run(node, chain, &class, &event, &completed).await;
-    let outcome = match outcome {
+    let (outcome, wait) = match outcome {
         Ok(o) => o,
-        Err(e) => engine::RunOutcome::Failed(format!("workflow trapped: {e:#}")),
+        Err(e) => (engine::RunOutcome::Failed(format!("workflow trapped: {e:#}")), None),
+    };
+    // A sleep the replay declared as an event wait.
+    let wait = match (&outcome, wait) {
+        (engine::RunOutcome::Sleep((step, until)), Some(w)) if *step == w.step => Some((w, *until)),
+        _ => None,
     };
 
     let now = now_ms();
@@ -291,6 +419,43 @@ async fn run(conn: &Connection, node: &Arc<Node>, scope: &Scope, name: &str, cha
             "UPDATE wf_steps SET done = 1, result = x'' WHERE kind = 'sleep' AND done = 0 AND wake_ms <= ?",
             [now],
         )?;
+        // The waits this replay saw time out keep that result.
+        for step in &timed_out {
+            c.execute(
+                "UPDATE wf_steps SET done = 1, result = ? WHERE name = ? AND done = 0",
+                params![timeout_result(step), step],
+            )?;
+        }
+        if let Some((w, until)) = wait {
+            // The first deadline and type stored for a wait are its own:
+            // replays and failovers never change them.
+            c.execute(
+                "INSERT INTO wf_steps(name, kind, done, wake_ms) VALUES (?, 'event', 0, ?) ON CONFLICT(name) DO NOTHING",
+                params![w.step, until],
+            )?;
+            c.execute(
+                "INSERT INTO wf_waits(step, type) VALUES (?, ?) ON CONFLICT(step) DO NOTHING",
+                params![w.step, w.event_type],
+            )?;
+            let (done, at): (bool, Option<i64>) =
+                c.query_row("SELECT done, wake_ms FROM wf_steps WHERE name = ?", [&w.step], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let event_type: String = c.query_row("SELECT type FROM wf_waits WHERE step = ?", [&w.step], |r| r.get(0))?;
+            // An event sent before the instance reached the wait is consumed now.
+            let done = done || consume(c, &w.step, &event_type)?;
+            let at = at.unwrap_or(now);
+            if !done && at <= now {
+                c.execute(
+                    "UPDATE wf_steps SET done = 1, result = ? WHERE name = ?",
+                    params![timeout_result(&w.step), w.step],
+                )?;
+            }
+            if done || at <= now {
+                set_status(c, "running")?;
+                return set_alarm(c, Some(now));
+            }
+            set_status(c, "waiting")?;
+            return set_alarm(c, Some(at));
+        }
         match outcome {
             engine::RunOutcome::Complete(out) => {
                 if out.len() > MAX_PAYLOAD {

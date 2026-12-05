@@ -369,6 +369,12 @@ pub enum WorkflowOp {
     Pause,
     Resume,
     Terminate,
+    /// Deliver an event (`instance.sendEvent`); replies once it is durable.
+    SendEvent {
+        event_type: String,
+        #[serde(with = "b64")]
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

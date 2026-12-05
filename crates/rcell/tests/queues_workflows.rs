@@ -284,18 +284,19 @@ async fn queue_never_delivers_twice_across_two_nodes() {
     for i in 0..30 {
         let addr = if i % 2 == 0 { a.public_addr } else { b.public_addr };
         tasks.push(tokio::spawn(async move {
-            reqwest::Client::new()
+            let r = reqwest::Client::new()
                 .post(format!("http://{addr}/send/JOBS"))
                 .body(format!("job-{i}"))
                 .send()
                 .await
-                .unwrap()
-                .status()
-                .as_u16()
+                .unwrap();
+            let status = r.status().as_u16();
+            (status, r.text().await.unwrap_or_default())
         }));
     }
     for t in tasks {
-        assert_eq!(t.await.unwrap(), 202);
+        let (status, body) = t.await.unwrap();
+        assert_eq!(status, 202, "{body}");
     }
     eventually("30 deliveries", Duration::from_secs(20), async || {
         deliveries(&a, "jobs").await.len() >= 30
@@ -460,4 +461,189 @@ async fn workflow_pause_resume_and_terminate() {
     // A completed instance cannot be terminated.
     assert_eq!(post(&n, "/wf/SIGNUP/p1/terminate").await.0, 409);
     n.node.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Workflow events (waitForEvent / sendEvent) with `ApprovalFlow`:
+// start -> optional sleep -> wait "first" -> between -> wait "second" ->
+// finish, both waits on `vote` events.
+// ---------------------------------------------------------------------------
+
+async fn approval_status(n: &Running, id: &str) -> Value {
+    let (s, body) = get(n, &format!("/wf/APPROVAL/{id}")).await;
+    assert_eq!(s, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn approval_create(n: &Running, id: &str, params: Value) {
+    let (s, body) = req("POST", n, &format!("/wf/APPROVAL?id={id}"), &params.to_string()).await;
+    assert_eq!((s, body.as_str()), (200, id));
+}
+
+async fn vote(n: &Running, id: &str, payload: Value) -> (u16, String) {
+    req("POST", n, &format!("/wf/APPROVAL/{id}/event/vote"), &payload.to_string()).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_waits_for_events_then_resumes() {
+    let fleet = qw_fleet().await;
+    let n = fleet.node("a", |_| {}).await;
+    approval_create(&n, "e1", serde_json::json!({})).await;
+    let scope = Scope::Workflow { name: "approval".into(), id: "e1".into() };
+
+    // The instance suspends on the first wait: `waiting`, with its
+    // timeout armed as a wake hint.
+    eventually("waiting for the first vote", Duration::from_secs(10), async || {
+        approval_status(&n, "e1").await["status"] == "waiting"
+    })
+    .await;
+    assert!(has_wake_hint(&fleet.wake_hints().await, &scope));
+    assert_eq!(counter(&n, "e1:start").await, 1);
+    assert_eq!(counter(&n, "e1:between").await, 0);
+
+    // An event of another type does not satisfy the wait.
+    let (s, body) = req("POST", &n, "/wf/APPROVAL/e1/event/other", "1").await;
+    assert_eq!((s, body.as_str()), (200, "sent"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(approval_status(&n, "e1").await["status"], "waiting");
+    assert_eq!(counter(&n, "e1:between").await, 0);
+
+    // A vote resumes it at once (no wake scan needed), and it waits again.
+    let sent = Instant::now();
+    assert_eq!(vote(&n, "e1", serde_json::json!({ "v": 1 })).await, (200, "sent".into()));
+    eventually("between ran", Duration::from_secs(10), async || counter(&n, "e1:between").await == 1).await;
+    assert!(sent.elapsed() < Duration::from_secs(5), "resumed after {:?}", sent.elapsed());
+    eventually("waiting for the second vote", Duration::from_secs(10), async || {
+        approval_status(&n, "e1").await["status"] == "waiting"
+    })
+    .await;
+
+    assert_eq!(vote(&n, "e1", serde_json::json!({ "v": 2 })).await.0, 200);
+    eventually("complete", Duration::from_secs(10), async || {
+        approval_status(&n, "e1").await["status"] == "complete"
+    })
+    .await;
+    let s = approval_status(&n, "e1").await;
+    assert_eq!(
+        s["output"],
+        serde_json::json!({ "first": { "v": 1 }, "second": { "v": 2 }, "type": "vote", "ordered": true })
+    );
+    // Replays returned the stored events: every step ran once.
+    for step in ["start", "between", "finish"] {
+        assert_eq!(counter(&n, &format!("e1:{step}")).await, 1, "{step}");
+    }
+
+    // A finished instance takes no events; bad types are refused; unknown
+    // instances are not found.
+    let (s, body) = vote(&n, "e1", serde_json::json!(3)).await;
+    assert_eq!(s, 409, "{body}");
+    assert!(body.contains("complete"), "{body}");
+    approval_create(&n, "e2", serde_json::json!({})).await;
+    let (s, body) = req("POST", &n, "/wf/APPROVAL/e2/event/no.dots", "1").await;
+    assert_eq!(s, 409, "{body}");
+    assert_eq!(get(&n, "/wf/APPROVAL/nope").await.0, 404);
+    assert_eq!(vote(&n, "nope", serde_json::json!(1)).await.0, 404);
+    n.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_keeps_events_sent_before_the_wait() {
+    let fleet = qw_fleet().await;
+    let n = fleet.node("a", |_| {}).await;
+    // Sleeps 6 s before its first wait; both votes arrive meanwhile.
+    approval_create(&n, "b1", serde_json::json!({ "sleep_ms": 6000 })).await;
+    eventually("sleeping", Duration::from_secs(10), async || {
+        approval_status(&n, "b1").await["status"] == "waiting"
+    })
+    .await;
+    assert_eq!(vote(&n, "b1", serde_json::json!("x")).await.0, 200);
+    assert_eq!(vote(&n, "b1", serde_json::json!("y")).await.0, 200);
+    assert_eq!(counter(&n, "b1:between").await, 0);
+
+    // Each wait consumes exactly one event, oldest first.
+    eventually("complete", Duration::from_secs(25), async || {
+        approval_status(&n, "b1").await["status"] == "complete"
+    })
+    .await;
+    let s = approval_status(&n, "b1").await;
+    assert_eq!(s["output"]["first"], "x");
+    assert_eq!(s["output"]["second"], "y");
+    assert_eq!(counter(&n, "b1:between").await, 1);
+    assert_eq!(counter(&n, "b1:finish").await, 1);
+    n.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_event_wait_times_out() {
+    let fleet = qw_fleet().await;
+    let n = fleet.node("a", |_| {}).await;
+    let started = Instant::now();
+    approval_create(&n, "t1", serde_json::json!({ "timeout_ms": 1500 })).await;
+    eventually("waiting", Duration::from_secs(10), async || {
+        approval_status(&n, "t1").await["status"] == "waiting"
+    })
+    .await;
+
+    // Nothing is sent: the wait fails when its timeout passes, and `run`
+    // propagates the error.
+    eventually("errored", Duration::from_secs(15), async || {
+        approval_status(&n, "t1").await["status"] == "errored"
+    })
+    .await;
+    assert!(started.elapsed() >= Duration::from_millis(1500));
+    let s = approval_status(&n, "t1").await;
+    let error = s["error"].as_str().unwrap();
+    assert!(error.contains("first") && error.contains("timed out"), "{error}");
+    assert_eq!(counter(&n, "t1:between").await, 0);
+    let scope = Scope::Workflow { name: "approval".into(), id: "t1".into() };
+    eventually("no wake hint left", Duration::from_secs(5), async || {
+        !has_wake_hint(&fleet.wake_hints().await, &scope)
+    })
+    .await;
+    // A late event is refused.
+    assert_eq!(vote(&n, "t1", serde_json::json!(1)).await.0, 409);
+    n.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_events_survive_owner_failover() {
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+    approval_create(&a, "f1", serde_json::json!({ "timeout_ms": 120000 })).await;
+    eventually("waiting", Duration::from_secs(10), async || {
+        approval_status(&a, "f1").await["status"] == "waiting"
+    })
+    .await;
+    let scope = Scope::Workflow { name: "approval".into(), id: "f1".into() };
+    let owner = fleet.owner(&scope).await.unwrap().node;
+    let (dead, alive) = if owner == "a" { (&a, &b) } else { (&b, &a) };
+
+    // Paused, the instance cannot resume, so the owner fails after the
+    // first vote is delivered (consumed by the pending wait) and before the
+    // instance resumes. The second vote has no wait yet and stays pending.
+    assert_eq!(post(alive, "/wf/APPROVAL/f1/pause").await, (200, "ok".into()));
+    assert_eq!(vote(alive, "f1", serde_json::json!("one")).await.0, 200);
+    assert_eq!(vote(alive, "f1", serde_json::json!("two")).await.0, 200);
+    assert_eq!(approval_status(alive, "f1").await["status"], "paused");
+    assert_eq!(counter(alive, "f1:between").await, 0);
+    dead.node.fence("test crash");
+
+    // The other node takes the instance over and resumes it: the consumed
+    // vote is the first wait's result (not delivered again), the pending
+    // one satisfies the second wait.
+    let (s, body) = post(alive, "/wf/APPROVAL/f1/resume").await;
+    assert_eq!(s, 200, "{body}");
+    eventually("complete on the other node", Duration::from_secs(40), async || {
+        approval_status(alive, "f1").await["status"] == "complete"
+    })
+    .await;
+    assert_eq!(fleet.owner(&scope).await.unwrap().node, alive.node.cfg.node_id);
+    let s = approval_status(alive, "f1").await;
+    assert_eq!(s["output"]["first"], "one");
+    assert_eq!(s["output"]["second"], "two");
+    for step in ["start", "between", "finish"] {
+        assert_eq!(counter(alive, &format!("f1:{step}")).await, 1, "{step}");
+    }
+    alive.node.shutdown().await;
 }

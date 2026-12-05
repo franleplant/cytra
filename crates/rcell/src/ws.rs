@@ -13,6 +13,10 @@
 //! for other edge nodes go through one ordered sender per edge, over signed
 //! peer HTTP. A frame the edge cannot deliver (connection gone, edge node
 //! dead or restarted) turns into a close event for the actor (code 1006).
+//!
+//! Outbound connections an actor dials (`ws_client.rs`) live in the same
+//! registry, marked `client`, on the node that owns the actor, and are
+//! served by the same [`serve`] loop.
 
 use crate::node::Node;
 use crate::types::{Event, PeerWsResult, PeerWsSend, Reply, Scope, WsEdge, WsMsg, WsOffer, WsOut};
@@ -48,6 +52,9 @@ struct EdgeConn {
     /// Set when the close did not come from the client (the actor closed
     /// it, or the node is stopping): no close event is dispatched then.
     closed_here: Arc<AtomicBool>,
+    /// An outbound connection the actor dialed (`websocket-client`). This
+    /// node owns that actor, and the actor stays resident while it is open.
+    client: bool,
 }
 
 /// A registered connection whose upgrade has not completed yet. Frames the
@@ -72,6 +79,15 @@ pub struct WsHub {
 impl WsHub {
     /// Register a connection for an upgrade request this node received.
     pub fn offer(&self, edge: WsEdge) -> Pending {
+        self.register(edge, None)
+    }
+
+    /// Register an outbound connection dialed by the actor `scope`.
+    pub fn offer_client(&self, edge: WsEdge, scope: Scope) -> Pending {
+        self.register(edge, Some(scope))
+    }
+
+    fn register(&self, edge: WsEdge, client_of: Option<Scope>) -> Pending {
         let conn = uuid::Uuid::new_v4().simple().to_string();
         let (tx, rx) = mpsc::unbounded_channel();
         let closed_here = Arc::new(AtomicBool::new(false));
@@ -79,7 +95,8 @@ impl WsHub {
             conn.clone(),
             EdgeConn {
                 tx,
-                scope: None,
+                client: client_of.is_some(),
+                scope: client_of,
                 closed_here: closed_here.clone(),
             },
         );
@@ -88,6 +105,44 @@ impl WsHub {
             rx,
             closed_here,
         }
+    }
+
+    /// Whether the actor `scope` has outbound connections open on this node.
+    pub fn has_clients(&self, scope: &Scope) -> bool {
+        self.conns
+            .lock()
+            .unwrap()
+            .values()
+            .any(|c| c.client && c.scope.as_ref() == Some(scope))
+    }
+
+    /// Outbound connections this node holds.
+    pub fn clients(&self) -> usize {
+        self.conns.lock().unwrap().values().filter(|c| c.client).count()
+    }
+
+    /// Close the actor's outbound connections without close events (the
+    /// actor stops on this node; its next owner reports them closed).
+    pub fn close_clients(&self, scope: &Scope, code: u16, reason: &str) {
+        let conns = self.conns.lock().unwrap();
+        for c in conns.values().filter(|c| c.client && c.scope.as_ref() == Some(scope)) {
+            c.closed_here.store(true, Ordering::SeqCst);
+            let _ = c.tx.send(WsOut::Close {
+                code,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    /// Close one connection without a close event.
+    pub fn close_quiet(&self, conn: &str, code: u16, reason: &str) {
+        self.deliver_local(
+            conn,
+            WsOut::Close {
+                code,
+                reason: reason.to_string(),
+            },
+        );
     }
 
     pub fn bind(&self, conn: &str, scope: Scope) {
@@ -142,7 +197,7 @@ impl WsHub {
 }
 
 impl Node {
-    fn edge(&self) -> WsEdge {
+    pub(crate) fn edge(&self) -> WsEdge {
         WsEdge {
             node: self.cfg.node_id.clone(),
             session: self.session.clone(),
@@ -321,11 +376,54 @@ impl Node {
     }
 }
 
+/// A frame read from a socket, whichever WebSocket library carried it.
+pub(crate) enum Inbound {
+    Msg(WsMsg),
+    /// A close frame: its code and reason, if it had a status code.
+    Close(Option<(u16, String)>),
+    /// Ping, pong, or a raw frame: nothing for the actor.
+    Control,
+}
+
 /// Serve one upgraded client connection until it closes.
 pub async fn run_socket(node: Arc<Node>, scope: Scope, socket: WebSocket, pending: Pending) {
+    let (sink, stream) = socket.split();
+    let stream = stream.map(|m| match m {
+        Ok(Message::Text(t)) => Ok(Inbound::Msg(WsMsg::Text(t))),
+        Ok(Message::Binary(b)) => Ok(Inbound::Msg(WsMsg::Binary(b))),
+        Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => Ok(Inbound::Control),
+        Ok(Message::Close(f)) => Ok(Inbound::Close(f.map(|f| (f.code, f.reason.to_string())))),
+        Err(e) => Err(e.to_string()),
+    });
+    let encode = |out: WsOut| match out {
+        WsOut::Message { msg: WsMsg::Text(t) } => Message::Text(t),
+        WsOut::Message { msg: WsMsg::Binary(b) } => Message::Binary(b),
+        WsOut::Close { code, reason } => Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })),
+    };
+    serve(node, scope, pending, stream, sink, encode).await
+}
+
+/// Serve a connection held by this node, server side (an accepted upgrade)
+/// or client side (a connection an actor dialed): its messages, errors and
+/// close become the actor's events, one at a time, and the actor's output
+/// queued for it in the registry is written to `sink`.
+pub(crate) async fn serve<S, K, M>(
+    node: Arc<Node>,
+    scope: Scope,
+    pending: Pending,
+    mut stream: S,
+    mut sink: K,
+    encode: fn(WsOut) -> M,
+) where
+    S: futures_util::Stream<Item = Result<Inbound, String>> + Send + Unpin + 'static,
+    K: futures_util::Sink<M> + Send + Unpin + 'static,
+    M: Send + 'static,
+{
     let conn = pending.offer.conn.clone();
     let closed_here = pending.closed_here.clone();
-    let (mut sink, mut stream) = socket.split();
 
     let reader = {
         let (node, scope, conn, closed_here) = (node.clone(), scope.clone(), conn.clone(), closed_here.clone());
@@ -333,22 +431,18 @@ pub async fn run_socket(node: Arc<Node>, scope: Scope, socket: WebSocket, pendin
             let mut close: Option<(u16, String, bool)> = None;
             while let Some(m) = stream.next().await {
                 let msg = match m {
-                    Ok(Message::Text(t)) => WsMsg::Text(t),
-                    Ok(Message::Binary(b)) => WsMsg::Binary(b),
-                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
-                    Ok(Message::Close(f)) => {
+                    Ok(Inbound::Msg(msg)) => msg,
+                    Ok(Inbound::Control) => continue,
+                    Ok(Inbound::Close(f)) => {
                         close = Some(match f {
-                            Some(f) => (f.code, f.reason.to_string(), true),
+                            Some((code, reason)) => (code, reason, true),
                             None => (1005, String::new(), true),
                         });
                         break;
                     }
-                    Err(e) => {
+                    Err(error) => {
                         if !closed_here.load(Ordering::SeqCst) {
-                            let ev = Event::WsError {
-                                conn: conn.clone(),
-                                error: e.to_string(),
-                            };
+                            let ev = Event::WsError { conn: conn.clone(), error };
                             let _ = node.dispatch(scope.clone(), ev, vec![]).await;
                         }
                         break;
@@ -382,32 +476,20 @@ pub async fn run_socket(node: Arc<Node>, scope: Scope, socket: WebSocket, pendin
         let mut rx = pending.rx;
         tokio::spawn(async move {
             while let Some(out) = rx.recv().await {
-                match out {
-                    WsOut::Message { msg } => {
-                        let m = match msg {
-                            WsMsg::Text(t) => Message::Text(t),
-                            WsMsg::Binary(b) => Message::Binary(b),
-                        };
-                        if sink.send(m).await.is_err() {
-                            break;
-                        }
-                    }
-                    WsOut::Close { code, reason } => {
-                        let _ = sink
-                            .send(Message::Close(Some(CloseFrame {
-                                code,
-                                reason: reason.into(),
-                            })))
-                            .await;
-                        // Give the client time to answer, then drop it.
-                        tokio::time::sleep(CLOSE_GRACE).await;
-                        reader_abort.abort();
-                        return;
-                    }
+                let is_close = matches!(out, WsOut::Close { .. });
+                let sent = sink.send(encode(out)).await.is_ok();
+                if is_close {
+                    // Give the peer time to answer, then drop it.
+                    tokio::time::sleep(CLOSE_GRACE).await;
+                    reader_abort.abort();
+                    return;
+                }
+                if !sent {
+                    break;
                 }
             }
             // The registry dropped the connection: flush (e.g. the reply to
-            // the client's close frame) and end.
+            // the peer's close frame) and end.
             let _ = sink.close().await;
         })
     };
@@ -432,3 +514,4 @@ pub async fn run_socket(node: Arc<Node>, scope: Scope, socket: WebSocket, pendin
         tracing::warn!(scope = %scope.display(), "websocket close event not delivered: {e:#}");
     }
 }
+

@@ -200,6 +200,9 @@ async fn run(
         }
     };
     tracing::debug!(scope = %scope.display(), epoch = cell.epoch, "cell active");
+    if matches!(scope, Scope::Actor { .. }) {
+        report_stale_clients(&node, &scope, cell.conn());
+    }
     loop {
         // Work that waits for no one: upload what the fleet acknowledged,
         // notice a finished hydration, compact, collect old epochs.
@@ -223,6 +226,9 @@ async fn run(
         let msg = match tokio::time::timeout(node.cfg.idle_evict, next).await {
             Ok(Some(m)) => m,
             Ok(None) => break,
+            // An actor with outbound connections open stays resident: the
+            // connections live on this node and cannot hibernate.
+            Err(_) if node.ws.has_clients(&scope) => continue,
             Err(_) => {
                 tracing::debug!(scope = %scope.display(), "evicting idle cell");
                 node.remove_cell(&scope, gen);
@@ -273,6 +279,37 @@ async fn run(
         }
     }
     cell.stop(&node, true).await;
+}
+
+/// Outbound connections recorded in a freshly activated actor were held by
+/// an earlier residence of the actor (on this node or another), and closed
+/// with it: give the actor a close event for each. The events queue behind
+/// whatever reaches the cell first.
+fn report_stale_clients(node: &Arc<Node>, scope: &Scope, conn: &rusqlite::Connection) {
+    let stale: Vec<String> = match conn
+        .prepare("SELECT conn FROM _rcell_ws_client ORDER BY conn")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(scope = %scope.display(), "reading outbound websockets: {e}");
+            return;
+        }
+    };
+    for conn in stale {
+        let (node2, scope) = (node.clone(), scope.clone());
+        node.rt.spawn(async move {
+            let ev = Event::WsClose {
+                conn,
+                code: 1006,
+                reason: "the actor moved; outbound connections do not move with it".into(),
+                was_clean: false,
+            };
+            if let Err(e) = node2.dispatch(scope.clone(), ev, vec![]).await {
+                tracing::debug!(scope = %scope.display(), "outbound websocket close event: {e:#}");
+            }
+        });
+    }
 }
 
 enum Activation {
@@ -899,8 +936,14 @@ impl ActiveCell {
                 c.execute("DELETE FROM _rcell_ws WHERE conn = ?", [id])?;
             }
         }
-        // Output of a failed event is dropped, like its writes.
+        // Output of a failed event is dropped, like its writes, and the
+        // connections it dialed close (their rows rolled back).
         let outbox = if ok { ev.ws_outbox } else { Vec::new() };
+        if !ok {
+            for c in &ev.ws_dialed {
+                node.ws.close_quiet(c, 1011, "the event that opened the connection failed");
+            }
+        }
         let reply = match result {
             Ok(r) => r,
             Err(trap) => Reply::Error {
@@ -918,6 +961,10 @@ impl ActiveCell {
     async fn stop(&mut self, node: &Node, release: bool) {
         if let Kind::Actor { inst, .. } = &mut self.kind {
             *inst = None;
+            // Outbound connections cannot outlive the actor's residence on
+            // this node. They close without close events; the actor's next
+            // activation reports them (`stale_clients`).
+            node.ws.close_clients(&self.scope, 1001, "actor stopped");
         }
         if release && !self.fenced {
             // Idle eviction: every frame into the bucket, then the release.
@@ -1019,6 +1066,11 @@ fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pi
                 let c = inst.store.data().conn.as_ref().expect("conn");
                 if !c.is_autocommit() {
                     c.execute_batch(if ok { "COMMIT" } else { "ROLLBACK" })?;
+                }
+            }
+            if !ok {
+                for c in &inst.store.data().ev.ws_dialed {
+                    ctx.node.ws.close_quiet(c, 1011, "the event that opened the connection failed");
                 }
             }
             make_durable(ctx.env, ctx.proto, ctx.frames, ctx.untiered).await.inspect_err(|_| *ctx.fenced = true)?;
