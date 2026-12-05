@@ -22,6 +22,7 @@ pub mod node;
 pub mod queue;
 pub mod replica;
 pub mod spectrace;
+pub mod sqlguard;
 pub mod server;
 pub mod types;
 pub mod ws;

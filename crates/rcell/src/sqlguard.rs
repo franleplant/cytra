@@ -1,0 +1,182 @@
+//! What application SQL may do, for actors (`storage::sql`) and D1.
+//!
+//! Enforced by SQLite itself, not by inspecting the text: an authorizer
+//! installed while application SQL runs, a progress handler that interrupts
+//! a statement past its time limit, and connection limits on string and
+//! blob sizes. The host's own statements (alarms, the KV API, WebSocket
+//! bookkeeping) run on the same connection without the authorizer.
+
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
+use rusqlite::Connection;
+use std::time::{Duration, Instant};
+
+/// Longest a single application statement may run.
+pub const STATEMENT_TIME_LIMIT: Duration = Duration::from_secs(10);
+/// Most rows one statement may return.
+pub const MAX_ROWS: usize = 100_000;
+/// Most bytes of values one statement may return.
+pub const MAX_RESULT_BYTES: usize = 64 << 20;
+/// Largest string or blob a value may hold.
+pub const MAX_VALUE_BYTES: i32 = 16 << 20;
+/// Longest SQL text.
+pub const MAX_SQL_BYTES: i32 = 100_000;
+
+/// Pragmas application SQL may use (as Cloudflare D1, an allowlist).
+const PRAGMAS: &[&str] = &[
+    "table_info",
+    "table_xinfo",
+    "table_list",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "foreign_key_check",
+    "foreign_keys",
+    "defer_foreign_keys",
+    "case_sensitive_like",
+    "ignore_check_constraints",
+    "recursive_triggers",
+    "reverse_unordered_selects",
+    "legacy_alter_table",
+    "integrity_check",
+    "quick_check",
+    "optimize",
+    "data_version",
+    "page_count",
+    "page_size",
+    "freelist_count",
+];
+
+/// Tables only the host may touch.
+pub fn reserved(table: &str) -> bool {
+    let t = table.to_ascii_lowercase();
+    t.starts_with("_litestream_") || t.starts_with("_rcell_")
+}
+
+/// The authorizer for application SQL.
+pub fn authorize(ctx: AuthContext<'_>) -> Authorization {
+    use AuthAction::*;
+    let denied = match ctx.action {
+        Transaction { .. } | Savepoint { .. } | Attach { .. } | Detach { .. } => true,
+        CreateTempIndex { .. } | CreateTempTable { .. } | CreateTempTrigger { .. } | CreateTempView { .. } => true,
+        CreateVtable { .. } | DropVtable { .. } => true,
+        Function { function_name } => function_name.eq_ignore_ascii_case("load_extension"),
+        Pragma { pragma_name, .. } => !PRAGMAS.contains(&pragma_name.to_ascii_lowercase().as_str()),
+        Read { table_name, .. }
+        | Insert { table_name }
+        | Update { table_name, .. }
+        | Delete { table_name }
+        | CreateTable { table_name, .. }
+        | DropTable { table_name, .. }
+        | AlterTable { table_name, .. } => reserved(table_name),
+        CreateIndex { table_name, .. } | DropIndex { table_name, .. } => reserved(table_name),
+        CreateTrigger { table_name, .. } | DropTrigger { table_name, .. } => reserved(table_name),
+        _ => false,
+    };
+    if denied {
+        Authorization::Deny
+    } else {
+        Authorization::Allow
+    }
+}
+
+/// Connection limits for every cell database connection.
+pub fn configure(conn: &Connection) {
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES);
+    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES);
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+}
+
+/// Run application SQL under the authorizer and the time limit; both are
+/// removed afterwards, whatever `f` returns.
+pub fn guarded<T>(conn: &Connection, f: impl FnOnce() -> T) -> T {
+    conn.authorizer(Some(authorize));
+    let deadline = Instant::now() + STATEMENT_TIME_LIMIT;
+    conn.progress_handler(10_000, Some(move || Instant::now() > deadline));
+    let out = f();
+    conn.progress_handler(0, None::<fn() -> bool>);
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    out
+}
+
+/// A readable error for a refused or interrupted statement.
+pub fn explain(e: rusqlite::Error) -> String {
+    let m = e.to_string();
+    if m.contains("not authorized") {
+        format!(
+            "{m}: application SQL cannot use BEGIN, COMMIT, ROLLBACK, SAVEPOINT, ATTACH, DETACH, \
+             temporary or virtual tables, load_extension(), pragmas outside the allowlist, or the \
+             host's _rcell_ and _litestream_ tables"
+        )
+    } else if m.contains("interrupted") {
+        format!("statement stopped after {STATEMENT_TIME_LIMIT:?}")
+    } else {
+        m
+    }
+}
+
+/// Exactly one statement: a tail after the first `;` is refused (SQLite
+/// would otherwise ignore it silently).
+pub fn single_statement<'c>(conn: &'c Connection, sql: &str) -> Result<rusqlite::Statement<'c>, String> {
+    let mut batch = rusqlite::Batch::new(conn, sql);
+    let first = batch.next().map_err(explain)?.ok_or("empty statement")?;
+    if batch.next().map_err(explain)?.is_some() {
+        return Err("one statement per call: the SQL has more than one".into());
+    }
+    Ok(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        configure(&c);
+        c.execute_batch("CREATE TABLE _rcell_kv(k); CREATE TABLE t(x);").unwrap();
+        c
+    }
+
+    fn run(c: &Connection, sql: &str) -> Result<(), String> {
+        guarded(c, || {
+            let mut s = single_statement(c, sql)?;
+            let mut rows = s.raw_query();
+            while rows.next().map_err(explain)?.is_some() {}
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn comments_do_not_hide_refused_statements() {
+        let c = conn();
+        c.execute_batch("BEGIN").unwrap();
+        for sql in [
+            "/**/COMMIT",
+            "/**/ROLLBACK",
+            "/* x */ ATTACH DATABASE '/tmp/x.db' AS x",
+            "-- c\nPRAGMA journal_mode=DELETE",
+            "PRAGMA query_only=1",
+            "SELECT * FROM _rcell_kv",
+            "DROP TABLE _rcell_kv",
+            "CREATE TEMP TABLE z(a)",
+        ] {
+            assert!(run(&c, sql).is_err(), "{sql} was allowed");
+        }
+        assert!(run(&c, "SELECT * FROM t").is_ok());
+        assert!(run(&c, "PRAGMA table_info(t)").is_ok());
+        // The host's own statements are not guarded.
+        assert!(c.execute("INSERT INTO _rcell_kv VALUES (1)", []).is_ok());
+    }
+
+    #[test]
+    fn multiple_statements_runaway_queries_and_huge_values_are_refused() {
+        let c = conn();
+        assert!(run(&c, "CREATE TABLE a(x); CREATE TABLE b(x)").unwrap_err().contains("one statement"));
+        assert!(run(&c, "SELECT zeroblob(1000000000)").is_err());
+        let started = Instant::now();
+        let e = run(&c, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c").unwrap_err();
+        assert!(e.contains("stopped after"), "{e}");
+        assert!(started.elapsed() < STATEMENT_TIME_LIMIT + Duration::from_secs(5));
+    }
+}

@@ -746,28 +746,25 @@ const READ_ONLY: &str = "storage is read-only after a streamed response started 
 
 /// Statements an actor may not run: the host owns the transaction and the
 /// journal, and an actor database cannot reach other files.
-fn forbidden(query: &str) -> Option<&'static str> {
-    let q = query.trim_start().to_ascii_uppercase();
-    let first = q.split_whitespace().next().unwrap_or("");
-    match first {
-        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" => Some("the host owns the transaction: each event is one transaction"),
-        "ATTACH" | "DETACH" => Some("ATTACH is not allowed"),
-        "VACUUM" => Some("VACUUM is not allowed inside an event"),
-        "PRAGMA" if q.contains("JOURNAL_MODE") || q.contains("WAL_") || q.contains("LOCKING_MODE") || q.contains("SYNCHRONOUS") => {
-            Some("this PRAGMA would break replication")
-        }
-        _ if q.contains("_LITESTREAM_") => Some("_litestream_ tables are reserved"),
-        _ => None,
-    }
+/// One application statement (`storage::sql`), under the SQL guard
+/// (`sqlguard`): no transaction control, ATTACH, reserved tables, or
+/// pragmas outside the allowlist; a time limit; bounded results.
+pub fn sql_exec(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], read_only: bool) -> Result<SqlResult, String> {
+    crate::sqlguard::guarded(conn, || sql_exec_guarded(conn, query, params, read_only))
 }
 
-pub fn sql_exec(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], read_only: bool) -> Result<SqlResult, String> {
-    if let Some(why) = forbidden(query) {
-        return Err(why.to_string());
-    }
-    let mut stmt = conn.prepare(query).map_err(|e| e.to_string())?;
+fn sql_exec_guarded(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], read_only: bool) -> Result<SqlResult, String> {
+    use crate::sqlguard::{explain, MAX_RESULT_BYTES, MAX_ROWS};
+    let mut stmt = crate::sqlguard::single_statement(conn, query)?;
     if read_only && !stmt.readonly() {
         return Err(READ_ONLY.into());
+    }
+    if stmt.parameter_count() != params.len() {
+        return Err(format!(
+            "the statement takes {} parameters, {} were given",
+            stmt.parameter_count(),
+            params.len()
+        ));
     }
     for (i, p) in params.iter().enumerate() {
         let v = match p {
@@ -777,17 +774,29 @@ pub fn sql_exec(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], r
             SqlValue::Text(s) => SqlV::Text(s.clone()),
             SqlValue::Blob(b) => SqlV::Blob(b.clone()),
         };
-        stmt.raw_bind_parameter(i + 1, v).map_err(|e| e.to_string())?;
+        stmt.raw_bind_parameter(i + 1, v).map_err(explain)?;
     }
     let columns: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
     let before = total_changes(conn);
     let mut rows_out = Vec::new();
+    let mut bytes = 0usize;
     {
         let mut rows = stmt.raw_query();
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        while let Some(row) = rows.next().map_err(explain)? {
+            if rows_out.len() >= MAX_ROWS {
+                return Err(format!("the result has more than {MAX_ROWS} rows"));
+            }
             let mut out = Vec::with_capacity(columns.len());
             for i in 0..columns.len() {
-                out.push(match row.get_ref(i).map_err(|e| e.to_string())? {
+                let v = row.get_ref(i).map_err(explain)?;
+                bytes += match v {
+                    ValueRef::Text(t) | ValueRef::Blob(t) => t.len(),
+                    _ => 8,
+                };
+                if bytes > MAX_RESULT_BYTES {
+                    return Err(format!("the result is larger than {MAX_RESULT_BYTES} bytes"));
+                }
+                out.push(match v {
                     ValueRef::Null => SqlValue::Null,
                     ValueRef::Integer(i) => SqlValue::Integer(i),
                     ValueRef::Real(f) => SqlValue::Real(f),
@@ -933,12 +942,18 @@ impl rcell::app::env::Host for HostState {
 
     async fn kv_put(&mut self, namespace: String, key: String, value: Vec<u8>) -> Result<(), String> {
         self.output_point().await?;
-        self.kv(&namespace, KvOp::Put { key, value }).await.map(|_| ())
+        match self.kv(&namespace, KvOp::Put { key, value }).await? {
+            Reply::Unit => Ok(()),
+            other => Err(format!("unexpected reply {other:?}")),
+        }
     }
 
     async fn kv_delete(&mut self, namespace: String, key: String) -> Result<(), String> {
         self.output_point().await?;
-        self.kv(&namespace, KvOp::Delete { key }).await.map(|_| ())
+        match self.kv(&namespace, KvOp::Delete { key }).await? {
+            Reply::Unit => Ok(()),
+            other => Err(format!("unexpected reply {other:?}")),
+        }
     }
 
     async fn kv_list(&mut self, namespace: String, prefix: String, limit: u32) -> Result<Vec<String>, String> {

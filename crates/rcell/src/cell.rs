@@ -646,6 +646,17 @@ impl ActiveCell {
         let is_actor = matches!(self.kind, Kind::Actor { .. });
         let is_alarm = matches!(event, Event::Alarm);
         let alarm_before = if has_alarm { engine::read_alarm(self.conn())? } else { None };
+        // A write that cannot be proven durable is never acknowledged: an
+        // HTTP request gets a 503, any other event (KV, D1, queue, workflow,
+        // RPC) an error its caller cannot mistake for success.
+        let is_fetch = matches!(event, Event::Fetch { .. });
+        let not_acked = |why: String| {
+            if is_fetch {
+                Reply::Http { resp: HttpResp::text(503, why) }
+            } else {
+                Reply::Error { message: why }
+            }
+        };
         let mut effects = Vec::new();
         let mut d1_wrote = false;
         let (reply, outbox) = match &mut self.kind {
@@ -675,9 +686,7 @@ impl ActiveCell {
         let _ = (d1_wrote, before);
         if self.fenced {
             // A commit point inside the event could not prove durability.
-            return Ok(Reply::Http {
-                resp: HttpResp::text(503, "write not acknowledged: durability was not proven"),
-            });
+            return Ok(not_acked("write not acknowledged: durability was not proven".into()));
         }
         // Whatever the event committed (including schema changes) shows up
         // as captured frames.
@@ -686,9 +695,7 @@ impl ActiveCell {
                 self.fenced = true;
                 // Never acknowledge (and start nothing): the write may not
                 // survive.
-                return Ok(Reply::Http {
-                    resp: HttpResp::text(503, format!("write not acknowledged: {e:#}")),
-                });
+                return Ok(not_acked(format!("write not acknowledged: {e:#}")));
             }
         }
         if has_alarm {
@@ -805,6 +812,9 @@ impl ActiveCell {
         let c = instance.store.data().conn.as_ref().expect("conn");
         c.execute_batch("BEGIN IMMEDIATE")?;
         let txn_changes = engine::total_changes(c);
+        // The alarm being fired, kept so a failed handler can re-arm it even
+        // after an output point committed the clear below.
+        let fired = if is_alarm { engine::read_alarm(c)? } else { None };
         if is_alarm {
             // As on Cloudflare, the alarm is cleared before the handler runs;
             // the handler may set a new one.
@@ -930,7 +940,7 @@ impl ActiveCell {
                 c.execute_batch("ROLLBACK")?;
             }
             if is_alarm {
-                retry_alarm(c)?;
+                retry_alarm(c, fired)?;
             }
             if let Event::WsClose { conn: id, .. } = &event {
                 c.execute("DELETE FROM _rcell_ws WHERE conn = ?", [id])?;
@@ -1091,15 +1101,24 @@ fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pi
 
 /// After a failed alarm handler: retry with exponential backoff, at most six
 /// times, as Cloudflare does.
-fn retry_alarm(c: &rusqlite::Connection) -> Result<()> {
-    let Some((_, retries)) = engine::read_alarm(c)? else { return Ok(()) };
+fn retry_alarm(c: &rusqlite::Connection, fired: Option<(i64, i64)>) -> Result<()> {
+    let Some((fired_at, fired_retries)) = fired else { return Ok(()) };
+    let retries = match engine::read_alarm(c)? {
+        // The rollback restored the fired alarm.
+        Some((at, retries)) if at == fired_at => retries,
+        // A committed segment of the handler set a new alarm: keep it.
+        Some(_) => return Ok(()),
+        // An output point committed the clear before the handler failed.
+        None => fired_retries,
+    };
     if retries >= 6 {
         c.execute("DELETE FROM _rcell_alarm WHERE id = 1", [])?;
     } else {
         let at = now_ms() + 1000 * (1i64 << retries);
         c.execute(
-            "UPDATE _rcell_alarm SET at_ms = ?, retries = retries + 1 WHERE id = 1",
-            [at],
+            "INSERT INTO _rcell_alarm(id, at_ms, retries) VALUES (1, ?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, retries = excluded.retries",
+            rusqlite::params![at, retries + 1],
         )?;
     }
     Ok(())

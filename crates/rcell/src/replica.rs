@@ -113,6 +113,7 @@ impl HostEnv {
             None => rusqlite::Connection::open_with_flags(&l.db_path, flags)?,
         };
         conn.busy_timeout(Duration::from_secs(5))?;
+        crate::sqlguard::configure(&conn);
         Ok(conn)
     }
 
@@ -333,6 +334,7 @@ impl Env for HostEnv {
             None => rusqlite::Connection::open_with_flags(&l.db_path, flags)?,
         };
         conn.busy_timeout(Duration::from_secs(5))?;
+        crate::sqlguard::configure(&conn);
         conn.execute_batch(&self.schema).context("schema")?;
         match how {
             Opening::Fresh => {
