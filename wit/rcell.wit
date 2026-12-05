@@ -38,6 +38,18 @@ interface types {
     class: string,
     name: string,
   }
+
+  // A WebSocket message.
+  variant ws-message {
+    text(string),
+    binary(list<u8>),
+  }
+
+  // Status line and headers of a streamed response.
+  record response-head {
+    status: u16,
+    headers: list<tuple<string, string>>,
+  }
 }
 
 // Storage of the actor that is currently handling an event. Every event runs
@@ -148,8 +160,83 @@ interface d1 {
   d1-exec: func(binding: string, sql: string) -> result<d1-exec-result, string>;
 }
 
+// Streaming bodies. A request handled by `worker-fetch` or `actor-fetch` may
+// arrive with its body as a stream: then `http-request.body` is empty and
+// `request-body` returns the stream. Requests from the public listener are
+// always streamed; `env.actor-fetch` with a buffered body delivers it
+// buffered. The SDK hides this from handlers that want a buffered body.
+interface streams {
+  use types.{http-request, response-head, actor-id};
+
+  // A body read incrementally: the current request's, or the response of a
+  // streaming fetch.
+  resource incoming-body {
+    // Up to `max` bytes (at least one), or none at the end of the body.
+    read: func(max: u32) -> result<option<list<u8>>, string>;
+  }
+
+  // The body of a streamed response, sent to the client as it is written.
+  resource body-writer {
+    write: func(chunk: list<u8>) -> result<_, string>;
+    // Ends the body. A writer dropped without `finish` aborts the response.
+    finish: func() -> result<_, string>;
+  }
+
+  // The body of the request this event is handling, when it was delivered
+  // as a stream. Returns it once; later calls return none.
+  request-body: func() -> option<incoming-body>;
+
+  // Start a streamed response to the request this event is handling. The
+  // value the handler returns afterwards is ignored.
+  //
+  // In an actor this is the event's commit point (the output gate): the
+  // writes made so far commit, and the head is released only after they are
+  // durable in the bucket. The rest of the event is read-only.
+  respond-streaming: func(head: response-head) -> result<body-writer, string>;
+
+  // Respond with `body` as the response body, without copying it through
+  // the guest (proxying). Same commit rule as `respond-streaming`.
+  respond-with: func(head: response-head, body: incoming-body) -> result<_, string>;
+
+  // `env.actor-fetch` with streamed bodies in both directions. `req.body` is
+  // ignored when `body` is given.
+  actor-fetch-streaming: func(id: actor-id, req: http-request, body: option<incoming-body>) -> result<tuple<response-head, incoming-body>, string>;
+
+  // `env.http-fetch` with streamed bodies in both directions.
+  http-fetch-streaming: func(req: http-request, body: option<incoming-body>) -> result<tuple<response-head, incoming-body>, string>;
+}
+
+// WebSockets accepted by actors (hibernatable). The connection is held by
+// the node that received the upgrade request; its metadata (tags,
+// attachment) is stored in the actor's database, so the actor need not stay
+// resident while connections are open. Messages and closes arrive as actor
+// events (`actor-websocket-*` in `handlers`).
+//
+// Sends and closes are output: they leave only after the event's writes are
+// durable, and are dropped when the event fails. Only available in actors.
+interface websockets {
+  use types.{ws-message};
+
+  record websocket-info {
+    id: string,
+    tags: list<string>,
+    attachment: option<list<u8>>,
+  }
+
+  // Accept the WebSocket upgrade this fetch event is handling. Respond with
+  // status 101 to complete it. Returns the connection id.
+  accept: func(tags: list<string>, attachment: option<list<u8>>) -> result<string, string>;
+  send: func(id: string, msg: ws-message) -> result<_, string>;
+  close: func(id: string, code: u16, reason: string) -> result<_, string>;
+  // A small value kept with the connection; survives eviction and failover.
+  set-attachment: func(id: string, attachment: option<list<u8>>) -> result<_, string>;
+  get: func(id: string) -> result<option<websocket-info>, string>;
+  // Open connections of this actor, optionally only those with `tag`.
+  %list: func(tag: option<string>) -> result<list<websocket-info>, string>;
+}
+
 interface handlers {
-  use types.{http-request, http-response, actor-id};
+  use types.{http-request, http-response, actor-id, ws-message};
 
   // Names of the actor classes this component implements.
   actor-classes: func() -> list<string>;
@@ -166,6 +253,15 @@ interface handlers {
 
   // Cron trigger, once per occurrence across the fleet.
   scheduled: func(cron: string, scheduled-ms: s64) -> result<_, string>;
+
+  // WebSocket events for connections the actor accepted. Each is one event
+  // (one transaction), serialized with the actor's other events. A close
+  // comes from the client or reports a lost connection (code 1006); the
+  // connection stays readable in `websockets` until the close handler
+  // returns. A close the actor made produces no close event.
+  actor-websocket-message: func(id: actor-id, conn: string, msg: ws-message) -> result<_, string>;
+  actor-websocket-close: func(id: actor-id, conn: string, code: u16, reason: string, was-clean: bool) -> result<_, string>;
+  actor-websocket-error: func(id: actor-id, conn: string, error: string) -> result<_, string>;
 }
 
 world app {
@@ -173,5 +269,7 @@ world app {
   import env;
   import assets;
   import d1;
+  import streams;
+  import websockets;
   export handlers;
 }

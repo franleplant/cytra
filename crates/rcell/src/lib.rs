@@ -10,6 +10,7 @@
 //! durable in the bucket and the ownership record still names the writer.
 
 pub mod assets;
+pub mod body;
 pub mod bucket;
 pub mod cell;
 pub mod config;
@@ -19,6 +20,7 @@ pub mod engine;
 pub mod node;
 pub mod server;
 pub mod types;
+pub mod ws;
 
 use anyhow::{Context, Result};
 use std::net::SocketAddr;

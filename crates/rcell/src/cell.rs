@@ -10,10 +10,12 @@
 //! record still names this node at this epoch (celld's bucket proof). A cell
 //! that cannot prove durability fences itself.
 
+use crate::body::{BodyStream, SharedBody};
 use crate::bucket::Cas;
-use crate::engine::{self, Instance, LoadedApp};
+use crate::engine::{self, EventCtx, Instance, LoadedApp};
 use crate::node::{cell_channel, Node};
 use crate::types::{enc, now_ms, Event, HttpResp, KvOp, OwnRecord, Reply, Scope};
+use crate::ws::{OutFrame, UNKNOWN_WS};
 use anyhow::{anyhow, bail, Context, Result};
 use celld_ltx::{Db, ObjectStoreClient, ObjectStoreConfig, Pos, Replica, TXID};
 use sha2::Digest;
@@ -28,10 +30,13 @@ pub struct CellHandle {
     pub gen: u64,
 }
 
+#[allow(clippy::large_enum_variant)] // almost every message is an event
 pub enum CellMsg {
     Event {
         event: Event,
         chain: Vec<String>,
+        /// A streamed request body, taken when the event starts.
+        body: Option<SharedBody>,
         reply: oneshot::Sender<CellOutcome>,
     },
     Stop { release: bool },
@@ -40,12 +45,30 @@ pub enum CellMsg {
 
 #[derive(Debug)]
 pub enum CellOutcome {
-    Done(Reply),
+    /// The reply, with its HTTP body when that is streamed.
+    Done(Reply, Option<BodyStream>),
     /// Another live node owns the cell.
     Remote { addr: String },
     /// This task stopped; dispatch again.
     Retry,
     Failed(String),
+}
+
+/// The reply channel of an event. A streamed response answers early, from
+/// inside the event; otherwise the cell answers when the event ends.
+#[derive(Clone)]
+struct SharedReply(Arc<std::sync::Mutex<Option<oneshot::Sender<CellOutcome>>>>);
+
+impl SharedReply {
+    fn new(tx: oneshot::Sender<CellOutcome>) -> Self {
+        SharedReply(Arc::new(std::sync::Mutex::new(Some(tx))))
+    }
+
+    fn send(&self, out: CellOutcome) {
+        if let Some(tx) = self.0.lock().unwrap().take() {
+            let _ = tx.send(out);
+        }
+    }
 }
 
 pub fn spawn(node: Arc<Node>, scope: Scope, gen: u64) -> CellHandle {
@@ -147,9 +170,10 @@ async fn run(node: Arc<Node>, scope: Scope, gen: u64, mut rx: mpsc::Receiver<Cel
                 // Events that raced the removal still run here before release.
                 rx.close();
                 while let Some(m) = rx.recv().await {
-                    if let CellMsg::Event { event, chain, reply } = m {
-                        let out = cell.handle(&node, event, chain).await;
-                        let _ = reply.send(out);
+                    if let CellMsg::Event { event, chain, body, reply } = m {
+                        let reply = SharedReply::new(reply);
+                        let out = cell.handle(&node, event, chain, body, &reply).await;
+                        reply.send(out);
                     }
                 }
                 cell.stop(&node, true).await;
@@ -157,14 +181,15 @@ async fn run(node: Arc<Node>, scope: Scope, gen: u64, mut rx: mpsc::Receiver<Cel
             }
         };
         match msg {
-            CellMsg::Event { event, chain, reply } => {
-                let out = cell.handle(&node, event, chain).await;
+            CellMsg::Event { event, chain, body, reply } => {
+                let reply = SharedReply::new(reply);
+                let out = cell.handle(&node, event, chain, body, &reply).await;
                 if cell.fenced {
                     // Leave the node's map before answering, so nothing new
                     // reaches a cell that can no longer acknowledge.
                     node.remove_cell(&scope, gen);
                 }
-                let _ = reply.send(out);
+                reply.send(out);
                 if cell.fenced {
                     tracing::error!(scope = %scope.display(), epoch = cell.epoch, "cell fenced: lost ownership or durability");
                     cell.stop(&node, false).await;
@@ -385,47 +410,41 @@ impl ActiveCell {
 
     /// Capture, upload, then prove ownership (the output gate).
     async fn make_durable(&mut self, node: &Node) -> Result<()> {
-        let replica = self.replica.as_mut().ok_or_else(|| anyhow!("cell closed"))?;
-        replica
-            .db_mut()
-            .expect("db")
-            .sync()
-            .map_err(|e| anyhow!("capture: {e}"))?;
-        replica.sync().await.map_err(|e| anyhow!("upload: {e}"))?;
-        let (rec, _) = node
-            .bucket
-            .get_json::<OwnRecord>(&self.own_key)
-            .await?
-            .ok_or_else(|| anyhow!("ownership record lost"))?;
-        if rec.node != node.cfg.node_id || rec.session != node.session || rec.epoch != self.epoch {
-            bail!(
-                "ownership moved to {} at epoch {} (this node held epoch {})",
-                rec.node,
-                rec.epoch,
-                self.epoch
-            );
-        }
-        Ok(())
+        make_durable(&mut self.replica, &self.own_key, self.epoch, node).await
     }
 
-    async fn handle(&mut self, node: &Arc<Node>, event: Event, chain: Vec<String>) -> CellOutcome {
-        match self.handle_inner(node, event, chain).await {
-            Ok(reply) => CellOutcome::Done(reply),
+    async fn handle(
+        &mut self,
+        node: &Arc<Node>,
+        event: Event,
+        chain: Vec<String>,
+        body: Option<SharedBody>,
+        reply: &SharedReply,
+    ) -> CellOutcome {
+        match self.handle_inner(node, event, chain, body, reply).await {
+            Ok(reply) => CellOutcome::Done(reply, None),
             Err(e) => CellOutcome::Failed(format!("{}: {e:#}", self.scope.display())),
         }
     }
 
-    async fn handle_inner(&mut self, node: &Arc<Node>, event: Event, chain: Vec<String>) -> Result<Reply> {
+    async fn handle_inner(
+        &mut self,
+        node: &Arc<Node>,
+        event: Event,
+        chain: Vec<String>,
+        body: Option<SharedBody>,
+        reply: &SharedReply,
+    ) -> Result<Reply> {
         let before = engine::total_changes(self.conn());
         let alarm_before = match self.kind {
             Kind::Actor { .. } => engine::read_alarm(self.conn())?,
             Kind::Kv { .. } | Kind::D1 { .. } => None,
         };
         let mut d1_wrote = false;
-        let reply = match &self.kind {
+        let (reply, outbox) = match &self.kind {
             Kind::Kv { .. } => {
                 let Event::Kv { op } = event else { bail!("non-kv event sent to a kv namespace") };
-                self.kv_event(op)?
+                (self.kv_event(op)?, Vec::new())
             }
             Kind::D1 { .. } => {
                 let Event::D1 { op } = event else { bail!("non-d1 event sent to a d1 database") };
@@ -433,11 +452,17 @@ impl ActiveCell {
                 // reports them.
                 let (reply, wrote) = crate::d1::run(self.conn(), op);
                 d1_wrote = wrote;
-                reply
+                (reply, Vec::new())
             }
-            Kind::Actor { .. } => self.actor_event(node, event, chain).await?,
+            Kind::Actor { .. } => self.actor_event(node, event, chain, body, reply).await?,
         };
         let wrote = d1_wrote || engine::total_changes(self.conn()) != before;
+        if self.fenced {
+            // A commit point inside the event could not prove durability.
+            return Ok(Reply::Http {
+                resp: HttpResp::text(503, "write not acknowledged: durability was not proven"),
+            });
+        }
         if wrote {
             if let Err(e) = self.make_durable(node).await {
                 self.fenced = true;
@@ -453,6 +478,8 @@ impl ActiveCell {
                 self.publish_wake(node, alarm_after.map(|a| a.0)).await?;
             }
         }
+        // The output gate is open: the event's writes are durable.
+        node.ws_flush(&self.scope, outbox);
         Ok(reply)
     }
 
@@ -509,7 +536,14 @@ impl ActiveCell {
         }
     }
 
-    async fn actor_event(&mut self, node: &Arc<Node>, event: Event, mut chain: Vec<String>) -> Result<Reply> {
+    async fn actor_event(
+        &mut self,
+        node: &Arc<Node>,
+        event: Event,
+        mut chain: Vec<String>,
+        body: Option<SharedBody>,
+        reply: &SharedReply,
+    ) -> Result<(Reply, Vec<OutFrame>)> {
         let app = node.app().ok_or_else(|| anyhow!("no deployment loaded"))?;
         self.ensure_instance(node, &app).await?;
         let is_alarm = matches!(event, Event::Alarm);
@@ -519,27 +553,94 @@ impl ActiveCell {
                 // Not due (or gone): a stale hint. Reconcile the hints only.
                 current => {
                     self.publish_wake(node, current.map(|a| a.0)).await?;
-                    return Ok(Reply::Unit);
+                    return Ok((Reply::Unit, Vec::new()));
                 }
             }
         }
         let scope_key = self.scope.key();
-        let Kind::Actor { class, name, inst, conn } = &mut self.kind else { unreachable!() };
+        let ActiveCell {
+            kind,
+            replica,
+            own_key,
+            epoch,
+            fenced,
+            ..
+        } = self;
+        let Kind::Actor { class, name, inst, conn } = kind else { unreachable!() };
         let (instance, _) = inst.as_mut().expect("instance");
         let c = instance.store.data().conn.as_ref().expect("conn");
         c.execute_batch("BEGIN IMMEDIATE")?;
+        let txn_changes = engine::total_changes(c);
         if is_alarm {
             // As on Cloudflare, the alarm is cleared before the handler runs;
             // the handler may set a new one.
             c.execute("DELETE FROM _rcell_alarm WHERE id = 1", [])?;
         }
+        // WebSocket events for connections the actor no longer has.
+        match &event {
+            Event::WsMessage { conn: id, .. } | Event::WsError { conn: id, .. } | Event::WsClose { conn: id, .. } => {
+                let known: bool =
+                    c.query_row("SELECT EXISTS(SELECT 1 FROM _rcell_ws WHERE conn = ?)", [id], |r| r.get(0))?;
+                if !known {
+                    c.execute_batch("ROLLBACK")?;
+                    // A close for a connection already gone is a no-op.
+                    let reply = match event {
+                        Event::WsClose { .. } => Reply::Unit,
+                        _ => Reply::Error { message: UNKNOWN_WS.into() },
+                    };
+                    return Ok((reply, Vec::new()));
+                }
+            }
+            _ => {}
+        }
         chain.push(scope_key);
-        instance.store.data_mut().chain = chain;
+        let (dtx, mut drx) = mpsc::unbounded_channel();
+        {
+            let responder: Option<engine::Responder> = match &event {
+                Event::Fetch { .. } => {
+                    let r = reply.clone();
+                    Some(Box::new(move |head, stream| {
+                        r.send(CellOutcome::Done(Reply::Http { resp: head }, Some(stream)));
+                    }))
+                }
+                _ => None,
+            };
+            let st = instance.store.data_mut();
+            st.chain = chain;
+            st.ev = EventCtx {
+                request_body: body,
+                responder,
+                durability: Some(dtx),
+                txn_changes,
+                ws_offer: match &event {
+                    Event::Fetch { ws, .. } => ws.clone(),
+                    _ => None,
+                },
+                ..Default::default()
+            };
+        }
         let id = engine::rcell::app::types::ActorId {
             class: class.clone(),
             name: name.clone(),
         };
-        let result = instance.actor_event(&id, &event, app.limits.event_timeout).await;
+        let mut result = {
+            let fut = instance.actor_event(&id, &event, app.limits.event_timeout);
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    r = &mut fut => break r,
+                    // A streamed response's commit point.
+                    Some(ack) = drx.recv() => {
+                        let res = make_durable(replica, own_key, *epoch, node).await;
+                        if res.is_err() {
+                            *fenced = true;
+                        }
+                        let _ = ack.send(res.map_err(|e| format!("write not acknowledged: {e:#}")));
+                    }
+                }
+            }
+        };
+        let ev = std::mem::take(&mut instance.store.data_mut().ev);
         let ok = matches!(result, Ok(ref r) if !matches!(r, Reply::Error { .. }));
         let trapped = result.is_err();
         if trapped {
@@ -553,20 +654,52 @@ impl ActiveCell {
             (None, Some(c)) => c,
             _ => unreachable!(),
         };
-        if ok {
+        if let Event::WsClose { conn: id, .. } = &event {
+            // The connection is gone whatever the handler did; its row
+            // stays readable (attachment, tags) until the handler returns.
+            if !ev.committed && ok {
+                c.execute("DELETE FROM _rcell_ws WHERE conn = ?", [id])?;
+            }
+        }
+        if ev.committed {
+            // A streamed response committed the transaction at its start; the
+            // rest of the event could not write.
+        } else if ok {
+            if let (Event::Fetch { .. }, Ok(Reply::Http { resp })) = (&event, &mut result) {
+                match &ev.ws_accepted {
+                    Some(conn_id) if resp.status == 101 => {
+                        resp.headers
+                            .push((crate::server::WS_ACCEPT_HEADER.into(), conn_id.clone()));
+                    }
+                    // Accepted, but not answered with 101: undo the accept.
+                    Some(conn_id) => {
+                        c.execute("DELETE FROM _rcell_ws WHERE conn = ?", [conn_id])?;
+                    }
+                    None if resp.status == 101 => {
+                        *resp = HttpResp::text(500, "status 101 without accepting the websocket");
+                    }
+                    None => {}
+                }
+            }
             c.execute_batch("COMMIT")?;
         } else {
             c.execute_batch("ROLLBACK")?;
             if is_alarm {
                 retry_alarm(c)?;
             }
+            if let Event::WsClose { conn: id, .. } = &event {
+                c.execute("DELETE FROM _rcell_ws WHERE conn = ?", [id])?;
+            }
         }
-        Ok(match result {
+        // Output of a failed event is dropped, like its writes.
+        let outbox = if ok { ev.ws_outbox } else { Vec::new() };
+        let reply = match result {
             Ok(r) => r,
             Err(trap) => Reply::Error {
                 message: format!("actor trapped: {trap:#}"),
             },
-        })
+        };
+        Ok((reply, outbox))
     }
 
     /// Make the bucket's wake hints for this cell match its SQLite alarm.
@@ -597,6 +730,31 @@ impl ActiveCell {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Capture, upload, then prove ownership (the output gate).
+async fn make_durable(replica: &mut Option<Replica<ObjectStoreClient>>, own_key: &str, epoch: u64, node: &Node) -> Result<()> {
+    let replica = replica.as_mut().ok_or_else(|| anyhow!("cell closed"))?;
+    replica
+        .db_mut()
+        .expect("db")
+        .sync()
+        .map_err(|e| anyhow!("capture: {e}"))?;
+    replica.sync().await.map_err(|e| anyhow!("upload: {e}"))?;
+    let (rec, _) = node
+        .bucket
+        .get_json::<OwnRecord>(own_key)
+        .await?
+        .ok_or_else(|| anyhow!("ownership record lost"))?;
+    if rec.node != node.cfg.node_id || rec.session != node.session || rec.epoch != epoch {
+        bail!(
+            "ownership moved to {} at epoch {} (this node held epoch {})",
+            rec.node,
+            rec.epoch,
+            epoch
+        );
+    }
+    Ok(())
 }
 
 /// After a failed alarm handler: retry with exponential backoff, at most six

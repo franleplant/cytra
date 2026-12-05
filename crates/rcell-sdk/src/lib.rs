@@ -50,7 +50,9 @@ use bindings::rcell::app::assets as wit_assets;
 use bindings::rcell::app::d1 as wit_d1;
 use bindings::rcell::app::env as wit_env;
 use bindings::rcell::app::storage as wit_storage;
+use bindings::rcell::app::streams as wit_streams;
 use bindings::rcell::app::types as wit;
+use bindings::rcell::app::websockets as wit_ws;
 
 pub use wit::SqlValue;
 
@@ -199,6 +201,17 @@ impl Response {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+    /// Complete a WebSocket upgrade the actor accepted with
+    /// [`websocket::accept`]: status 101.
+    pub fn websocket(_ws: &WebSocket) -> Self {
+        Self::status(101)
+    }
+    /// What a handler returns after it answered with a stream
+    /// ([`stream::respond`] or [`stream::StreamedResponse::respond`]). The
+    /// host ignores it.
+    pub fn streamed() -> Self {
+        Self::status(200)
+    }
     pub fn text_body(&self) -> Result<String> {
         Ok(String::from_utf8(self.body.clone())?)
     }
@@ -292,10 +305,37 @@ pub trait Actor: 'static {
     fn alarm(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// When true, `fetch` gets requests with an empty `body` and reads the
+    /// body with [`stream::request_body`]. When false (the default), the SDK
+    /// buffers the body (up to [`stream::MAX_BUFFERED_BODY`]).
+    const STREAM_REQUESTS: bool = false;
+
+    /// A message on a WebSocket this actor accepted. The actor may have been
+    /// evicted and rebuilt since it accepted the connection (hibernation);
+    /// keep per-connection state in an attachment.
+    fn websocket_message(&mut self, _ws: WebSocket, _msg: Message) -> Result<()> {
+        Ok(())
+    }
+
+    /// The client closed the connection, or it was lost (code 1006). The
+    /// connection's attachment is still readable here; it leaves
+    /// [`websocket::list`] when this handler returns. Sends to it are
+    /// dropped.
+    fn websocket_close(&mut self, _ws: WebSocket, _code: u16, _reason: String, _was_clean: bool) -> Result<()> {
+        Ok(())
+    }
+
+    fn websocket_error(&mut self, _ws: WebSocket, _error: String) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The stateless entry point that receives every public request.
 pub trait Worker: 'static {
+    /// See [`Actor::STREAM_REQUESTS`].
+    const STREAM_REQUESTS: bool = false;
+
     fn fetch(req: Request) -> Result<Response>;
 
     fn scheduled(_cron: &str, _scheduled_ms: i64) -> Result<()> {
@@ -322,6 +362,13 @@ pub fn actor(class: &str, name: impl Into<String>) -> ActorStub {
 impl ActorStub {
     pub fn fetch(&self, req: Request) -> Result<Response> {
         Ok(wit_env::actor_fetch(&self.id, &req.into())?.into())
+    }
+    /// Like [`fetch`](Self::fetch), with streamed bodies: `body`, when
+    /// given, is sent as the request body (`req.body` is ignored), and the
+    /// response body is read incrementally.
+    pub fn fetch_streaming(&self, req: Request, body: Option<stream::IncomingBody>) -> Result<stream::StreamedResponse> {
+        let (head, body) = wit_streams::actor_fetch_streaming(&self.id, &req.into(), body.map(|b| b.0))?;
+        Ok(stream::StreamedResponse::from_wit(head, body))
     }
     pub fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>> {
         Ok(wit_env::actor_call(&self.id, method, payload)?)
@@ -769,6 +816,283 @@ impl PreparedStatement {
 }
 
 // ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+/// Streamed request and response bodies.
+///
+/// ```ignore
+/// // Generate a large response without holding it in memory.
+/// let mut w = stream::respond(200, &[("content-type", "application/octet-stream")])?;
+/// for chunk in chunks { w.write(&chunk)?; }
+/// w.finish()?;
+/// Ok(Response::streamed())
+/// ```
+pub mod stream {
+    use super::*;
+
+    /// Largest body the SDK buffers for a handler that does not stream
+    /// requests ([`Actor::STREAM_REQUESTS`], [`Worker::STREAM_REQUESTS`]).
+    pub const MAX_BUFFERED_BODY: usize = 100 << 20;
+
+    /// A body read incrementally.
+    pub struct IncomingBody(pub(crate) wit_streams::IncomingBody);
+
+    impl IncomingBody {
+        /// Up to `max` bytes, or `None` at the end of the body.
+        pub fn read(&mut self, max: usize) -> Result<Option<Vec<u8>>> {
+            Ok(self.0.read(max.clamp(1, u32::MAX as usize) as u32)?)
+        }
+
+        /// The rest of the body, refusing more than `max` bytes.
+        pub fn read_all(mut self, max: usize) -> Result<Vec<u8>> {
+            let mut out = Vec::new();
+            while let Some(chunk) = self.read(1 << 20)? {
+                if out.len() + chunk.len() > max {
+                    return Err(err!("body larger than {max} bytes"));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(out)
+        }
+    }
+
+    /// The body of a streamed response, sent to the client as it is
+    /// written. Dropped without [`finish`](Self::finish), the response is
+    /// aborted.
+    pub struct BodyWriter(wit_streams::BodyWriter);
+
+    impl BodyWriter {
+        /// Waits while the client is behind.
+        pub fn write(&mut self, chunk: &[u8]) -> Result<()> {
+            Ok(self.0.write(chunk)?)
+        }
+        pub fn finish(self) -> Result<()> {
+            Ok(self.0.finish()?)
+        }
+    }
+
+    /// A response whose body is read incrementally.
+    pub struct StreamedResponse {
+        pub status: u16,
+        pub headers: Vec<(String, String)>,
+        pub body: IncomingBody,
+    }
+
+    impl StreamedResponse {
+        pub(crate) fn from_wit(head: wit::ResponseHead, body: wit_streams::IncomingBody) -> Self {
+            StreamedResponse {
+                status: head.status,
+                headers: head.headers,
+                body: IncomingBody(body),
+            }
+        }
+
+        pub fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+
+        /// Answer the current request with this response, passing the body
+        /// through without copying it into the guest (a proxy).
+        pub fn respond(self) -> Result<Response> {
+            let head = wit::ResponseHead {
+                status: self.status,
+                headers: self.headers,
+            };
+            wit_streams::respond_with(&head, self.body.0)?;
+            Ok(Response::streamed())
+        }
+
+        /// Read the whole body (up to [`MAX_BUFFERED_BODY`]).
+        pub fn into_response(self) -> Result<Response> {
+            Ok(Response {
+                status: self.status,
+                headers: self.headers,
+                body: self.body.read_all(MAX_BUFFERED_BODY)?,
+            })
+        }
+    }
+
+    /// The body of the request being handled, when it arrived as a stream.
+    /// Returns it once.
+    pub fn request_body() -> Option<IncomingBody> {
+        wit_streams::request_body().map(IncomingBody)
+    }
+
+    /// Start a streamed response to the request being handled. Return
+    /// [`Response::streamed`] from the handler afterwards.
+    ///
+    /// In an actor this is the event's commit point: the writes made so far
+    /// commit, and nothing is sent until they are durable. Storage is
+    /// read-only for the rest of the event.
+    pub fn respond(status: u16, headers: &[(&str, &str)]) -> Result<BodyWriter> {
+        let head = wit::ResponseHead {
+            status,
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        };
+        Ok(BodyWriter(wit_streams::respond_streaming(&head)?))
+    }
+
+    /// Outbound HTTP(S) with streamed bodies. `body`, when given, is sent
+    /// instead of `req.body`.
+    pub fn fetch(req: Request, body: Option<IncomingBody>) -> Result<StreamedResponse> {
+        let (head, body) = wit_streams::http_fetch_streaming(&req.into(), body.map(|b| b.0))?;
+        Ok(StreamedResponse::from_wit(head, body))
+    }
+
+    /// Buffer the current request's body into `req.body`, if it was streamed.
+    pub(crate) fn buffer(req: &mut Request) -> Result<()> {
+        if let Some(b) = request_body() {
+            req.body = b.read_all(MAX_BUFFERED_BODY)?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSockets
+// ---------------------------------------------------------------------------
+
+/// A WebSocket message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl From<&str> for Message {
+    fn from(s: &str) -> Self {
+        Message::Text(s.to_string())
+    }
+}
+impl From<String> for Message {
+    fn from(s: String) -> Self {
+        Message::Text(s)
+    }
+}
+impl From<Vec<u8>> for Message {
+    fn from(b: Vec<u8>) -> Self {
+        Message::Binary(b)
+    }
+}
+
+impl From<wit::WsMessage> for Message {
+    fn from(m: wit::WsMessage) -> Self {
+        match m {
+            wit::WsMessage::Text(t) => Message::Text(t),
+            wit::WsMessage::Binary(b) => Message::Binary(b),
+        }
+    }
+}
+
+/// A client connection an actor accepted. The handle is just an id: it stays
+/// valid across eviction and failover while the connection is open.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WebSocket {
+    id: String,
+}
+
+impl WebSocket {
+    pub fn from_id(id: impl Into<String>) -> Self {
+        WebSocket { id: id.into() }
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// Sent after the event's writes are durable; dropped if the event fails.
+    pub fn send(&self, msg: impl Into<Message>) -> Result<()> {
+        let m = match msg.into() {
+            Message::Text(t) => wit::WsMessage::Text(t),
+            Message::Binary(b) => wit::WsMessage::Binary(b),
+        };
+        Ok(wit_ws::send(&self.id, &m)?)
+    }
+    /// Close with `code` (1000 or 3000-4999). No close event follows.
+    pub fn close(&self, code: u16, reason: &str) -> Result<()> {
+        Ok(wit_ws::close(&self.id, code, reason)?)
+    }
+    /// A small value kept with the connection (at most 16 KiB). It is
+    /// stored in the actor's database, in this event's transaction.
+    pub fn set_attachment(&self, value: Option<&[u8]>) -> Result<()> {
+        Ok(wit_ws::set_attachment(&self.id, value)?)
+    }
+    pub fn set_attachment_json<T: serde::Serialize>(&self, value: &T) -> Result<()> {
+        self.set_attachment(Some(&serde_json::to_vec(value)?))
+    }
+    pub fn info(&self) -> Result<Option<websocket::Info>> {
+        Ok(wit_ws::get(&self.id)?.map(Into::into))
+    }
+    pub fn attachment(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.info()?.and_then(|i| i.attachment))
+    }
+    pub fn attachment_json<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>> {
+        match self.attachment()? {
+            Some(b) => Ok(Some(serde_json::from_slice(&b)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Accept and enumerate WebSockets (inside an actor).
+pub mod websocket {
+    use super::*;
+
+    /// A connection with its tags and attachment.
+    #[derive(Debug, Clone)]
+    pub struct Info {
+        pub ws: WebSocket,
+        pub tags: Vec<String>,
+        pub attachment: Option<Vec<u8>>,
+    }
+
+    impl From<wit_ws::WebsocketInfo> for Info {
+        fn from(i: wit_ws::WebsocketInfo) -> Self {
+            Info {
+                ws: WebSocket { id: i.id },
+                tags: i.tags,
+                attachment: i.attachment,
+            }
+        }
+    }
+
+    impl Info {
+        pub fn attachment_json<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>> {
+            match &self.attachment {
+                Some(b) => Ok(Some(serde_json::from_slice(b)?)),
+                None => Ok(None),
+            }
+        }
+    }
+
+    /// Accept the WebSocket upgrade this fetch is handling (forwarded by the
+    /// worker with `stub.fetch(req)`), with up to 10 tags. Answer with
+    /// [`Response::websocket`].
+    pub fn accept(tags: &[&str]) -> Result<WebSocket> {
+        accept_with(tags, None)
+    }
+
+    pub fn accept_with(tags: &[&str], attachment: Option<&[u8]>) -> Result<WebSocket> {
+        let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
+        Ok(WebSocket {
+            id: wit_ws::accept(&tags, attachment)?,
+        })
+    }
+
+    /// Open connections, optionally only those tagged `tag`.
+    pub fn list(tag: Option<&str>) -> Result<Vec<Info>> {
+        Ok(wit_ws::list(tag)?.into_iter().map(Into::into).collect())
+    }
+
+    /// The connections themselves (`ctx.getWebSockets(tag)`).
+    pub fn all(tag: Option<&str>) -> Result<Vec<WebSocket>> {
+        Ok(list(tag)?.into_iter().map(|i| i.ws).collect())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Glue: the component export, used through `app!`
 // ---------------------------------------------------------------------------
 
@@ -777,6 +1101,10 @@ pub trait DynActor {
     fn fetch(&mut self, req: Request) -> Result<Response>;
     fn call(&mut self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>>;
     fn alarm(&mut self) -> Result<()>;
+    fn streams_requests(&self) -> bool;
+    fn websocket_message(&mut self, ws: WebSocket, msg: Message) -> Result<()>;
+    fn websocket_close(&mut self, ws: WebSocket, code: u16, reason: String, was_clean: bool) -> Result<()>;
+    fn websocket_error(&mut self, ws: WebSocket, error: String) -> Result<()>;
 }
 
 impl<A: Actor> DynActor for A {
@@ -788,6 +1116,18 @@ impl<A: Actor> DynActor for A {
     }
     fn alarm(&mut self) -> Result<()> {
         Actor::alarm(self)
+    }
+    fn streams_requests(&self) -> bool {
+        A::STREAM_REQUESTS
+    }
+    fn websocket_message(&mut self, ws: WebSocket, msg: Message) -> Result<()> {
+        Actor::websocket_message(self, ws, msg)
+    }
+    fn websocket_close(&mut self, ws: WebSocket, code: u16, reason: String, was_clean: bool) -> Result<()> {
+        Actor::websocket_close(self, ws, code, reason, was_clean)
+    }
+    fn websocket_error(&mut self, ws: WebSocket, error: String) -> Result<()> {
+        Actor::websocket_error(self, ws, error)
     }
 }
 
@@ -813,6 +1153,7 @@ pub fn ctor<A: Actor>(id: ActorId) -> Box<dyn DynActor> {
 #[doc(hidden)]
 pub trait AppDef: 'static {
     fn actors() -> Vec<(&'static str, ActorCtor)>;
+    fn worker_streams_requests() -> bool;
     fn worker_fetch(req: Request) -> Result<Response>;
     fn scheduled(cron: &str, scheduled_ms: i64) -> Result<()>;
 }
@@ -846,8 +1187,12 @@ fn with_actor<T: AppDef, R>(
 }
 
 fn error_response(e: Error) -> wit::HttpResponse {
+    status_response(500, e)
+}
+
+fn status_response(status: u16, e: Error) -> wit::HttpResponse {
     wit::HttpResponse {
-        status: 500,
+        status,
         headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
         body: e.0.into_bytes(),
     }
@@ -862,7 +1207,13 @@ impl<T: AppDef> wit_handlers::Guest for Component<T> {
     }
 
     fn worker_fetch(req: wit::HttpRequest) -> wit::HttpResponse {
-        match T::worker_fetch(req.into()) {
+        let mut req: Request = req.into();
+        if !T::worker_streams_requests() {
+            if let Err(e) = stream::buffer(&mut req) {
+                return status_response(413, e);
+            }
+        }
+        match T::worker_fetch(req) {
             Ok(r) => r.into(),
             Err(e) => error_response(e),
         }
@@ -872,9 +1223,40 @@ impl<T: AppDef> wit_handlers::Guest for Component<T> {
         id: wit::ActorId,
         req: wit::HttpRequest,
     ) -> std::result::Result<wit::HttpResponse, String> {
-        with_actor::<T, _>(id, |a| a.fetch(req.into()))
-            .map(Into::into)
+        with_actor::<T, _>(id, |a| {
+            let mut req: Request = req.into();
+            if !a.streams_requests() {
+                if let Err(e) = stream::buffer(&mut req) {
+                    return Ok(Response::new(413, e.0));
+                }
+            }
+            a.fetch(req)
+        })
+        .map(Into::into)
+        .map_err(|e| e.0)
+    }
+
+    fn actor_websocket_message(
+        id: wit::ActorId,
+        conn: String,
+        msg: wit::WsMessage,
+    ) -> std::result::Result<(), String> {
+        with_actor::<T, _>(id, |a| a.websocket_message(WebSocket { id: conn }, msg.into())).map_err(|e| e.0)
+    }
+
+    fn actor_websocket_close(
+        id: wit::ActorId,
+        conn: String,
+        code: u16,
+        reason: String,
+        was_clean: bool,
+    ) -> std::result::Result<(), String> {
+        with_actor::<T, _>(id, |a| a.websocket_close(WebSocket { id: conn }, code, reason, was_clean))
             .map_err(|e| e.0)
+    }
+
+    fn actor_websocket_error(id: wit::ActorId, conn: String, error: String) -> std::result::Result<(), String> {
+        with_actor::<T, _>(id, |a| a.websocket_error(WebSocket { id: conn }, error)).map_err(|e| e.0)
     }
 
     fn actor_call(
@@ -928,6 +1310,9 @@ macro_rules! app {
             fn actors() -> ::std::vec::Vec<(&'static str, $crate::ActorCtor)> {
                 ::std::vec![$(($crate::class_name::<$actor>(), $crate::ctor::<$actor> as $crate::ActorCtor)),*]
             }
+            fn worker_streams_requests() -> bool {
+                <$worker as $crate::Worker>::STREAM_REQUESTS
+            }
             fn worker_fetch(req: $crate::Request) -> $crate::Result<$crate::Response> {
                 <$worker as $crate::Worker>::fetch(req)
             }
@@ -942,9 +1327,10 @@ macro_rules! app {
 }
 
 pub mod prelude {
-    pub use crate::storage;
+    pub use crate::{storage, stream, websocket};
     pub use crate::{
         actor, err, fetch, log, now_ms, params, var, Actor, ActorId, ActorStub, Assets, Bucket,
-        D1Result, Error, Kv, PreparedStatement, Request, Response, Result, SqlValue, Worker, D1,
+        D1Result, Error, Kv, Message, PreparedStatement, Request, Response, Result, SqlValue,
+        WebSocket, Worker, D1,
     };
 }

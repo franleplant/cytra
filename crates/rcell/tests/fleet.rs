@@ -3,39 +3,16 @@
 
 mod common;
 
-use common::{eventually, get, post, req, TestFleet};
+use common::{eventually, get, post, req, Fleet};
 use rcell::config::AppConfig;
 use rcell::types::{OwnRecord, Scope};
-use rcell::Running;
 use std::time::{Duration, Instant};
 
 fn counter_wasm() -> Vec<u8> {
     common::example_wasm("counter")
 }
 
-struct Fleet;
-
-impl Fleet {
-    /// A fleet with the counter example deployed.
-    #[allow(clippy::new_ret_no_self)] // keeps the tests' `Fleet::new(..)` spelling
-    async fn new(crons: &[&str]) -> TestFleet {
-        let fleet = TestFleet::start().await;
-        let config: AppConfig = serde_json::from_value(serde_json::json!({
-            "name": "counter",
-            "vars": { "GREETING_TARGET": "tests" },
-            "kv_namespaces": [{ "binding": "CACHE", "id": "cache" }],
-            "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
-            "triggers": { "crons": crons },
-        }))
-        .unwrap();
-        rcell::deploy::publish(&fleet.bucket, &fleet.engine, config, &counter_wasm())
-            .await
-            .unwrap();
-        fleet
-    }
-}
-
-async fn value(n: &Running, name: &str) -> i64 {
+async fn value(n: &rcell::Running, name: &str) -> i64 {
     let (s, body) = get(n, &format!("/counter/{name}")).await;
     assert_eq!(s, 200, "{body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();

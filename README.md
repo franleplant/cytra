@@ -58,6 +58,7 @@ impl Actor for Counter {
 
     fn call(&mut self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>> { /* typed RPC */ }
     fn alarm(&mut self) -> Result<()> { /* storage::set_alarm(...) schedules it */ }
+    fn websocket_message(&mut self, ws: WebSocket, msg: Message) -> Result<()> { /* ws.send(...) */ }
 }
 
 // `/<class>/<name>/...` routes to actors; or bring your own `Worker`.
@@ -65,7 +66,60 @@ rcell_sdk::app!(actors = [Counter]);
 ```
 
 Build with `cargo build --release --target wasm32-wasip2` (`crate-type = ["cdylib"]`).
-The full example is [examples/counter](examples/counter/src/lib.rs).
+The full example is [examples/counter](examples/counter/src/lib.rs);
+[examples/chat](examples/chat/src/lib.rs) shows WebSockets and streamed bodies.
+
+### WebSockets
+
+A WebSocket is accepted by an actor, as with Durable Objects' hibernation
+API. The worker forwards the upgrade request with `stub.fetch(req)`; the
+actor accepts it and answers 101:
+
+```rust
+fn fetch(&mut self, req: Request) -> Result<Response> {
+    let ws = websocket::accept(&["lobby"])?;            // tags
+    ws.set_attachment_json(&Who { user: "ana".into() })?; // survives eviction
+    Ok(Response::websocket(&ws))
+}
+
+fn websocket_message(&mut self, ws: WebSocket, msg: Message) -> Result<()> {
+    for peer in websocket::all(Some("lobby"))? {
+        peer.send(msg.clone())?;
+    }
+    Ok(())
+}
+```
+
+The node that received the upgrade (the edge) holds the connection. Each
+message or close is an actor event, routed to the owner like any other event
+(over signed peer HTTP when the owner is another node) and run in its own
+transaction. Sends are output: they leave only after the event's writes are
+durable, and a failed event's sends are dropped. Connection metadata (edge,
+tags, attachment) is stored in the actor's database, so the actor need not
+stay resident while connections are open, and after a failover the new owner
+sends through the same edge. If the edge node dies, its connections close;
+the actor gets a close event (code 1006) when it next sends to one of them.
+
+### Streamed bodies
+
+```rust
+// Worker: proxy an actor's streamed response, and stream the upload to it.
+const STREAM_REQUESTS: bool = true;   // on Worker or Actor: do not buffer
+fn fetch(req: Request) -> Result<Response> {
+    actor("Room", "a").fetch_streaming(req, stream::request_body())?.respond()
+}
+
+// Actor: generate a large response without holding it in memory.
+let mut w = stream::respond(200, &[("content-type", "application/octet-stream")])?;
+for chunk in chunks { w.write(&chunk)?; }
+w.finish()?;
+Ok(Response::streamed())
+```
+
+In an actor, starting a streamed response is the event's commit point: the
+writes made so far commit, the head is released only after they are durable,
+and storage is read-only for the rest of the event. Handlers that do not set
+`STREAM_REQUESTS` get `req.body` buffered, as before.
 
 The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 
@@ -80,8 +134,10 @@ The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 | D1 | `D1::new("DB").prepare(sql).bind(params![..]).all()/first()/run()`, `batch(..)` (one transaction), `exec(sql)`; each database is a replicated cell with one owner, reads never upload |
 | Static assets | `assets.directory` served by every node before the worker (ETag/304, `html_handling`, `not_found_handling`, `run_worker_first`); `Assets::new("ASSETS").fetch(req)` from the worker |
 | Cron | `triggers.crons`, run once per occurrence across the fleet (5 or 6 fields) |
+| WebSockets | an actor accepts an upgrade (`websocket::accept(tags)` + `Response::websocket`); messages and closes arrive as events (`websocket_message`, `websocket_close`, `websocket_error`); `ws.send`/`ws.close`, `websocket::all(tag)`, per-connection attachments; hibernatable: the actor may be evicted or fail over while connections stay open |
+| Streams | `stream::request_body()` reads a request incrementally, `stream::respond()` writes a response as it is produced, `stub.fetch_streaming()` and `stream::fetch()` stream both ways, `StreamedResponse::respond()` proxies without copying |
 | Other | `var()`, outbound `fetch()`, `log::*`, `now_ms()` |
-| Limits | 128 MB memory per instance, 30 s per event, re-entrant call cycles refused |
+| Limits | 128 MB memory per instance, 30 s per event (a streamed body resets it on progress), buffered bodies up to 100 MB, streamed bodies unlimited, re-entrant call cycles refused |
 
 Application config is `rcell.json`, the analogue of `wrangler.json`:
 
@@ -160,6 +216,12 @@ just test     # = cargo test --workspace
   CRUD from two nodes with one owner, batch rollback, read-only queries that
   upload nothing, migrations applied once, D1 from an actor, the `rcell d1`
   path, and failover with every acknowledged write intact.
+- `crates/rcell/tests/websockets_streaming.rs`: examples/chat on in-process
+  fleets: a chat room with clients on two nodes, tags, attachments surviving
+  hibernation, owner failover with sockets kept open, edge node death, sends
+  and streamed responses held by the output gate, a 300 MB streamed response
+  across a peer hop with bounded memory, streamed uploads, and streaming
+  outbound fetch.
 
 To run against another S3-compatible store instead, start nodes with
 `--endpoint`; every node runs the conditional-write self-test before serving
@@ -176,6 +238,7 @@ and refuses a store that ignores conditions.
 | `crates/ltx` | celld's LTX replication crate, vendored unchanged (Apache-2.0) |
 | `examples/counter` | an example application |
 | `examples/assets-d1` | static assets plus a D1 database |
+| `examples/chat` | WebSocket chat rooms and streamed bodies |
 
 ## License
 

@@ -1,9 +1,10 @@
-//! Helpers shared by the end-to-end tests: an in-process local-s3, example
-//! applications built as real wasm components, and rcell nodes.
+//! Helpers shared by the end-to-end tests: an in-process local-s3, an
+//! example application built as a real wasm component, and rcell nodes.
 #![allow(dead_code)]
 
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use rcell::bucket::Bucket;
+use rcell::config::AppConfig;
 use rcell::engine::Engine;
 use rcell::types::{OwnRecord, Scope};
 use rcell::{NodeConfig, Running};
@@ -13,50 +14,80 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub fn example_dir(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(name)
-}
-
-/// Build `examples/<name>` for wasm32-wasip2 once per test binary and
-/// return the component.
+/// Build `examples/<name>` for wasm32-wasip2 once per test process.
 pub fn example_wasm(name: &str) -> Vec<u8> {
     static BUILT: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
-    let mut built = BUILT.get_or_init(Default::default).lock().unwrap();
+    let built = BUILT.get_or_init(Default::default);
+    let mut built = built.lock().unwrap();
     if let Some(w) = built.get(name) {
         return w.clone();
     }
-    let dir = example_dir(name).canonicalize().expect("example dir");
-    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
-    let mut cmd = std::process::Command::new("cargo");
-    cmd.args(["build", "--release", "--target", "wasm32-wasip2"]).current_dir(&dir);
-    if !manifest.lines().any(|l| l.trim() == "[workspace]") {
-        // Cargo looks for a workspace above the example. When the checkout
-        // itself sits inside another workspace (a git worktree under the
-        // main checkout), it finds that one and refuses to build. Build
-        // through a wrapper manifest under target/ that declares its own
-        // empty workspace instead.
-        let wrapper = dir.join("target/rcell-test-wrapper");
-        std::fs::create_dir_all(&wrapper).unwrap();
-        let abs = dir.to_string_lossy();
-        let text = manifest
-            .replace("[lib]\n", &format!("[lib]\npath = \"{abs}/src/lib.rs\"\n"))
-            .replace("path = \"../", &format!("path = \"{abs}/../"))
-            + "\n[workspace]\n";
-        std::fs::write(wrapper.join("Cargo.toml"), text).unwrap();
-        if dir.join("Cargo.lock").exists() {
-            std::fs::copy(dir.join("Cargo.lock"), wrapper.join("Cargo.lock")).unwrap();
-        }
-        cmd.current_dir(&wrapper).env("CARGO_TARGET_DIR", dir.join("target"));
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = root.join("examples").join(name);
+    let target = dir.join("target");
+    let out = std::process::Command::new("cargo")
+        .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .current_dir(&dir)
+        .output()
+        .expect("cargo");
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // A checkout nested inside another Cargo workspace (e.g. a git
+        // worktree under the main checkout) makes cargo adopt the outer
+        // workspace. Build a copy that lives outside it instead.
+        assert!(
+            stderr.contains("believes it's in a workspace"),
+            "building examples/{name} failed:\n{stderr}"
+        );
+        build_detached(&root, &dir, &target, name);
     }
-    let status = cmd.status().expect("cargo");
-    assert!(status.success(), "building examples/{name} failed");
+    // Cargo names the artifact after the package, with `-` as `_`.
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
     let pkg = manifest
         .lines()
         .find_map(|l| l.trim().strip_prefix("name = \"")?.strip_suffix('"').map(String::from))
-        .expect("package name");
-    let wasm = std::fs::read(dir.join(format!("target/wasm32-wasip2/release/{}.wasm", pkg.replace('-', "_")))).unwrap();
+        .expect("package name")
+        .replace('-', "_");
+    let wasm = std::fs::read(target.join(format!("wasm32-wasip2/release/{pkg}.wasm"))).unwrap();
     built.insert(name.to_string(), wasm.clone());
     wasm
+}
+
+fn build_detached(root: &Path, dir: &Path, target: &Path, name: &str) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut h);
+    let copy = std::env::temp_dir().join(format!("rcell-example-{name}-{:x}", h.finish()));
+    std::fs::create_dir_all(copy.join("src")).unwrap();
+    for e in std::fs::read_dir(dir.join("src")).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), copy.join("src").join(e.file_name())).unwrap();
+    }
+    if dir.join("Cargo.lock").exists() {
+        std::fs::copy(dir.join("Cargo.lock"), copy.join("Cargo.lock")).unwrap();
+    }
+    let sdk = std::fs::canonicalize(root.join("crates/rcell-sdk")).unwrap();
+    let mut manifest = std::fs::read_to_string(dir.join("Cargo.toml"))
+        .unwrap()
+        .replace("../../crates/rcell-sdk", &sdk.to_string_lossy());
+    if !manifest.contains("[workspace]") {
+        manifest.push_str("\n[workspace]\n");
+    }
+    std::fs::write(copy.join("Cargo.toml"), manifest).unwrap();
+    let status = std::process::Command::new("cargo")
+        .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .env("CARGO_TARGET_DIR", target)
+        .current_dir(&copy)
+        .status()
+        .expect("cargo");
+    assert!(status.success(), "building examples/{name} (detached copy) failed");
+}
+
+/// The assets/D1 tests call it by this name.
+pub type TestFleet = Fleet;
+
+pub fn example_dir(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(name)
 }
 
 pub fn init_tracing() {
@@ -66,16 +97,37 @@ pub fn init_tracing() {
         .try_init();
 }
 
-/// A local S3 server with one bucket, plus an engine. Nodes get their data
-/// directories under `dir`.
-pub struct TestFleet {
+pub struct Fleet {
     pub dir: tempfile::TempDir,
     pub bucket: Bucket,
     pub engine: Arc<Engine>,
 }
 
-impl TestFleet {
-    pub async fn start() -> TestFleet {
+impl Fleet {
+    /// A fleet running examples/counter.
+    pub async fn new(crons: &[&str]) -> Fleet {
+        let config = serde_json::json!({
+            "name": "counter",
+            "vars": { "GREETING_TARGET": "tests" },
+            "kv_namespaces": [{ "binding": "CACHE", "id": "cache" }],
+            "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
+            "triggers": { "crons": crons },
+        });
+        Fleet::with_app("counter", config).await
+    }
+
+    /// A fleet running `examples/<app>` with the given `rcell.json` config.
+    pub async fn with_app(app: &str, config: serde_json::Value) -> Fleet {
+        let fleet = Fleet::start().await;
+        let config: AppConfig = serde_json::from_value(config).unwrap();
+        rcell::deploy::publish(&fleet.bucket, &fleet.engine, config, &example_wasm(app))
+            .await
+            .unwrap();
+        fleet
+    }
+
+    /// A local S3 server with one bucket and an engine; nothing deployed.
+    pub async fn start() -> Fleet {
         init_tracing();
         let dir = tempfile::tempdir().unwrap();
         let s3 = local_s3::LocalS3::new(dir.path().join("s3")).unwrap();
@@ -96,11 +148,15 @@ impl TestFleet {
             prefix: String::new(),
             name: "fleet".into(),
         };
-        TestFleet {
-            dir,
-            bucket,
-            engine: Engine::new().unwrap(),
-        }
+        Fleet { dir, bucket, engine: Engine::new().unwrap() }
+    }
+
+    /// Wait until `n` serves deployment `version`.
+    pub async fn wait_version(&self, n: &Running, version: u64) {
+        eventually("deployment loaded", Duration::from_secs(10), async || {
+            n.node.app().map(|a| a.version) >= Some(version)
+        })
+        .await;
     }
 
     pub async fn node(&self, id: &str, tweak: impl FnOnce(&mut NodeConfig)) -> Running {
@@ -123,13 +179,48 @@ impl TestFleet {
             .map(|(r, _)| r)
     }
 
-    /// Wait until `n` serves deployment `version`.
-    pub async fn wait_version(&self, n: &Running, version: u64) {
-        eventually("deployment loaded", Duration::from_secs(10), async || {
-            n.node.app().map(|a| a.version) >= Some(version)
-        })
-        .await;
+    /// Hand the ownership record of `scope` to a ghost node at the next
+    /// epoch: what a partitioned owner would find on its next proof.
+    pub async fn steal(&self, scope: &Scope) {
+        let key = format!("cells/{}/own.json", scope.key());
+        let (rec, etag) = self.bucket.get_json::<OwnRecord>(&key).await.unwrap().unwrap();
+        let stolen = OwnRecord {
+            node: "ghost".into(),
+            session: "s".into(),
+            epoch: rec.epoch + 1,
+        };
+        self.bucket.update_json(&key, &etag, &stolen).await.unwrap();
     }
+}
+
+pub async fn req(method: &str, n: &Running, path: &str, body: &str) -> (u16, String) {
+    let client = reqwest::Client::new();
+    let r = client
+        .request(method.parse().unwrap(), format!("http://{}{path}", n.public_addr))
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+pub async fn get(n: &Running, path: &str) -> (u16, String) {
+    req("GET", n, path, "").await
+}
+
+pub async fn post(n: &Running, path: &str) -> (u16, String) {
+    req("POST", n, path, "").await
+}
+
+pub async fn eventually(what: &str, timeout: Duration, mut f: impl AsyncFnMut() -> bool) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for: {what}");
 }
 
 pub struct Resp {
@@ -168,30 +259,6 @@ pub async fn send(method: &str, n: &Running, path: &str, headers: &[(&str, &str)
         headers: r.headers().clone(),
         body: r.text().await.unwrap(),
     }
-}
-
-pub async fn req(method: &str, n: &Running, path: &str, body: &str) -> (u16, String) {
-    let r = send(method, n, path, &[], body).await;
-    (r.status, r.body)
-}
-
-pub async fn get(n: &Running, path: &str) -> (u16, String) {
-    req("GET", n, path, "").await
-}
-
-pub async fn post(n: &Running, path: &str) -> (u16, String) {
-    req("POST", n, path, "").await
-}
-
-pub async fn eventually(what: &str, timeout: Duration, mut f: impl AsyncFnMut() -> bool) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if f().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("timed out waiting for: {what}");
 }
 
 /// Every key under `prefix` in the bucket.

@@ -96,6 +96,9 @@ engine-independent and hard to get right: LTX replication.
 | D1 database = a cell | same: `cells/d1/<db>/`, a host-implemented cell (`d1.rs`); `rcell d1` goes through a node's signed internal route |
 | Static assets, uploaded with the deployment | `deploy-assets/<sha256>` plus a manifest in `deploy/current.json`; memory cache instead of celld's disk cache (`assets.rs`) |
 | `celld dev` with a local store | `rcell dev` with an embedded S3 server (`crates/local-s3`) |
+| `ctx.acceptWebSocket`, hibernation, `ws_registry.rs` | `websocket::accept`, connections held by the edge node, metadata in `_rcell_ws` (`ws.rs`) |
+| WebSocket sends batched behind the output gate | an event's sends flushed after its durability proof (`cell.rs`, `Node::ws_flush`) |
+| HTTP streams (`http_streams.rs`) | `streams` WIT interface, framed peer dispatch (`body.rs`) |
 | `celld diagnose`, `cell list` | `rcell diagnose`, `rcell cells` |
 
 One implementation detail carried over by necessity: `celld-ltx` holds a
@@ -143,15 +146,67 @@ These are honest gaps relative to celld, roughly in order of importance:
    event's SQLite commit is durable.
 5. **Placement.** No rebalancing, memory-pressure shedding, or resident-cell
    limit. Ownership goes to whichever node first receives traffic for a cell.
-6. **Platform surface.** No WebSockets (hibernatable or otherwise), streaming
-   bodies (requests and responses are buffered, 100 MB cap), Queues,
-   Workflows, containers, or dynamic workers. Static assets have no
-   `_headers` / `_redirects` files, no `Range` requests, no route-pattern form
-   of `run_worker_first`, and no asset-only deployments (a component is
-   required). D1 has no `withSession()`, `dump()`, or `migrations list`.
+6. **Platform surface.** No Queues, Workflows, containers, dynamic workers,
+   or outbound WebSocket client (a worker or actor cannot dial a WebSocket
+   server). Static assets have no `_headers` / `_redirects` files, no `Range`
+   requests, no route-pattern form of `run_worker_first`, and no asset-only
+   deployments (a component is required). D1 has no `withSession()`,
+   `dump()`, or `migrations list`.
 7. **Operations.** No OTLP telemetry, no waker lease (every node scans
    `wake/`), no GC of `cron/` claims, no GCS or Azure backends, and no replay
    protection on peer requests beyond the 60 s clock window.
 
 The WIT contract and the cell model were designed so these can be added
 without changing how actors are written.
+
+## WebSockets and streamed bodies: semantics and limits
+
+WebSockets follow Cloudflare's hibernation API and celld's split between the
+node that holds a socket and the cell that owns the actor:
+
+- The node that received the upgrade request (the edge) holds the client
+  connection. It registers the connection before the worker runs, offers it
+  to the first actor fetch that forwards the upgrade, and upgrades only when
+  that actor accepted it and the response is a 101.
+- Messages, closes and errors are actor events dispatched from the edge like
+  any other event, one at a time per connection, so a connection's messages
+  arrive in order and each runs in one transaction. After a failover they go
+  to the new owner; the socket does not move. (celld cannot move a transport
+  to a new owner; rcell can, because the transport never left the edge.)
+- `_rcell_ws` in the actor's database holds each connection's edge node,
+  session, peer address, tags and attachment. This is what lets the actor be
+  evicted while connections are open, and what a new owner uses after a
+  failover.
+- Sends and closes are collected during the event and flushed only after the
+  event's durability proof, in order, to the local socket or through one
+  ordered peer sender per edge node (`/peer/ws`). A failed event's sends are
+  dropped, as its writes are.
+- An edge that no longer holds a connection (closed, node restarted, node
+  dead or fenced) reports it, and the owner gives the actor a close event with
+  code 1006. This is the only way an owner learns of a dead edge: the actor
+  sees the close when it next sends to that connection, not when the edge
+  dies. A fenced edge closes its sockets with 1012; a gracefully stopped edge
+  closes them with 1001 and tells the actors first.
+- A close the actor makes produces no close event. The close handler can
+  still read the connection's attachment; the connection leaves
+  `websocket::list` when the handler returns.
+
+Streamed bodies:
+
+- Public requests are always streamed into the worker; the SDK buffers them
+  (up to 100 MB) for handlers that do not set `STREAM_REQUESTS`. Streamed
+  bodies have no size limit; buffered ones keep the 100 MB cap.
+- Peer dispatch is framed (`u32 length | JSON head | body`), so request and
+  response bodies cross nodes as they are produced. The HMAC covers the head
+  only: a streamed body is not authenticated, which is one more reason to
+  keep the internal listener on a private network.
+- A dispatch with a streamed request body is retried after an ownership
+  change only if no byte of the body was consumed; otherwise it fails.
+- In an actor, `respond-streaming` / `respond-with` is the event's commit
+  point: the transaction commits, the cell runs the durability proof, and the
+  head is released only after it succeeds (if it fails, the cell fences and
+  the caller gets a 503 with no body bytes). The rest of the event is
+  read-only, so no byte is ever released ahead of a write it could reveal.
+- An actor is busy for as long as it streams a response: its other events
+  wait, as with any long event. The 30 s event deadline restarts on every
+  chunk read or written, so a stream that keeps moving is not cut off.
