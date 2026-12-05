@@ -12,6 +12,7 @@ use rcell::types::{enc, Event, QueueOp, Reply, Scope};
 use rcell::Running;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn app_wasm() -> Vec<u8> {
@@ -317,6 +318,134 @@ async fn queue_never_delivers_twice_across_two_nodes() {
     let queue = Scope::Queue { name: "jobs".into() };
     let (on_a, on_b) = (a.node.resident().contains(&queue), b.node.resident().contains(&queue));
     assert!(on_a ^ on_b, "queue resident on a={on_a} b={on_b}");
+    a.node.shutdown().await;
+    b.node.shutdown().await;
+}
+
+/// A connection's path, when it opened, and when it closed.
+type Span = (String, Instant, Option<Instant>);
+
+/// A WebSocket server that records, for each connection, its path and when
+/// it opened and closed. A `linger` handler holds one open for as long as
+/// it runs, so overlapping spans are overlapping handlers.
+#[derive(Clone)]
+struct Spans {
+    addr: std::net::SocketAddr,
+    spans: Arc<Mutex<Vec<Span>>>,
+}
+
+impl Spans {
+    async fn start() -> Spans {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s = Spans { addr: listener.local_addr().unwrap(), spans: Default::default() };
+        let server = s.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let spans = server.spans.clone();
+                tokio::spawn(async move {
+                    use futures_util::StreamExt;
+                    let path = Arc::new(Mutex::new(String::new()));
+                    let p = path.clone();
+                    let callback = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                                         resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        *p.lock().unwrap() = req.uri().path().to_string();
+                        Ok(resp)
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tcp, callback).await else { return };
+                    let i = {
+                        let mut spans = spans.lock().unwrap();
+                        spans.push((path.lock().unwrap().clone(), Instant::now(), None));
+                        spans.len() - 1
+                    };
+                    while let Some(Ok(m)) = ws.next().await {
+                        if m.is_close() {
+                            break;
+                        }
+                    }
+                    spans.lock().unwrap()[i].2 = Some(Instant::now());
+                });
+            }
+        });
+        s
+    }
+
+    /// Closed spans whose path starts with `prefix`, sorted by opening.
+    fn closed(&self, prefix: &str) -> Vec<(String, Instant, Instant)> {
+        let mut v: Vec<_> = self
+            .spans
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _, _)| p.starts_with(prefix))
+            .filter_map(|(p, open, close)| close.map(|c| (p.clone(), *open, c)))
+            .collect();
+        v.sort_by_key(|s| s.1);
+        v
+    }
+
+    fn open(&self) -> usize {
+        self.spans.lock().unwrap().iter().filter(|s| s.2.is_none()).count()
+    }
+}
+
+/// Fail when two spans overlap.
+fn assert_serial(what: &str, spans: &[(String, Instant, Instant)]) {
+    for w in spans.windows(2) {
+        assert!(
+            w[1].1 >= w[0].2,
+            "{what}: {} opened {:?} before {} closed",
+            w[1].0,
+            w[0].2 - w[1].1,
+            w[0].0
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_lease_is_renewed_while_a_slow_handler_runs() {
+    let server = Spans::start().await;
+    let fleet = qw_fleet().await;
+    // Leases stay hidden for event_timeout + 2 s = 4 s. A `linger` handler
+    // waits 6 s on its first attempt inside a host call (a socket read,
+    // which the event deadline does not cut short), so it outlives its
+    // first lease. A redelivery would dial again with attempt 2.
+    let short = |c: &mut rcell::NodeConfig| c.limits.event_timeout = Duration::from_secs(2);
+    let a = fleet.node("a", short).await;
+    let b = fleet.node("b", short).await;
+    let linger = format!("linger 6000 ws://{}", server.addr);
+
+    assert_eq!(req("POST", &a, "/send/JOBS", &linger).await.0, 202);
+    // `serial` has max_concurrency 1: its second message must wait for the
+    // first batch to settle, not for its first lease to run out.
+    let two = serde_json::to_string(&[&linger, &linger]).unwrap();
+    assert_eq!(req("POST", &b, "/send-batch/SERIAL", &two).await.0, 202);
+
+    // jobs: attempt 1 lingers, attempt 2 acks. serial: the same for each of
+    // its two messages, one batch at a time.
+    eventually("every delivery finished", Duration::from_secs(60), async || {
+        !server.closed("/jobs/").is_empty() && server.closed("/serial/").len() >= 2 && server.open() == 0
+    })
+    .await;
+    for queue in ["jobs", "serial"] {
+        eventually(&format!("{queue} drained"), Duration::from_secs(30), async || {
+            queue_stats(&b, queue).await["messages"] == 0
+        })
+        .await;
+    }
+    eventually("every socket closed", Duration::from_secs(10), async || server.open() == 0).await;
+    // A message is never redelivered while its handler still runs...
+    assert_serial("jobs", &server.closed("/jobs/"));
+    // ... and max_concurrency 1 holds across lease renewals.
+    assert_serial("serial", &server.closed("/serial/"));
+    // While a host call may hold a handler past the event deadline, each
+    // message is delivered once: the handler outlived its first lease
+    // (4 s) and settled under the renewed one. (A host-side deadline on
+    // the whole guest call ends the handler at 2 s instead; it is then
+    // retried, never concurrently, which the checks above cover.)
+    let spans = server.closed("/");
+    if spans.iter().any(|(_, open, close)| *close - *open > Duration::from_secs(4)) {
+        assert_eq!(spans.len(), 3, "{spans:?}");
+    }
     a.node.shutdown().await;
     b.node.shutdown().await;
 }

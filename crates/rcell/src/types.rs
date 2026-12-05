@@ -354,6 +354,8 @@ pub enum QueueOp {
     Send { messages: Vec<QueueSend> },
     /// The outcome of a delivery leased under `lease`.
     Settle { lease: String, settlements: Vec<(String, Settle)> },
+    /// Keep the batch leased under `lease` hidden while its handler runs.
+    Renew { lease: String },
     /// Counts and message summaries, for operators and tests.
     Stats,
 }

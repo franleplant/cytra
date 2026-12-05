@@ -13,7 +13,9 @@
 //! handler fail (unsettled messages retry), `slow...` takes 1.5 s, anything
 //! else is acknowledged. A batch holding a `hold...` message takes 600 ms
 //! and is counted in the Sink's `<queue>:in-flight` gauge while it runs,
-//! whose peak is the `<queue>:peak` counter. After `max_retries` a message moves to the
+//! whose peak is the `<queue>:peak` counter. `linger <ms> <ws-url>` holds a
+//! WebSocket to the test's server open while the handler runs, waiting
+//! <ms> on the first attempt. After `max_retries` a message moves to the
 //! dead-letter queue, whose deliveries are recorded and acknowledged.
 use rcell_sdk::prelude::*;
 use rcell_sdk::serde_json::{self, json, Value};
@@ -286,6 +288,20 @@ impl Worker for App {
             )?;
             if body.starts_with("slow") {
                 std::thread::sleep(Duration::from_millis(1500));
+            }
+            if let Some(rest) = body.strip_prefix("linger ") {
+                // `linger <ms> <ws-url>`: hold a WebSocket to
+                // `<ws-url>/<queue>/<id>` open for as long as this handler
+                // runs (it closes when the instance ends), and on the first
+                // attempt wait <ms> in a host call for a message that never
+                // comes.
+                let (ms, url) = rest.split_once(' ').unwrap_or((rest, ""));
+                let sock = websocket::dial(&format!("{url}/{}/{}", batch.queue, m.id), &[])?;
+                if m.attempts == 1 {
+                    let _ = sock.receive(Duration::from_millis(ms.parse().unwrap_or(0)));
+                }
+                m.ack();
+                continue;
             }
             if batch.queue.ends_with("-dlq") {
                 // Dead letters are only recorded.

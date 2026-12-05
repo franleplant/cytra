@@ -240,7 +240,12 @@ became visible; delayed and retried messages wake the queue through the same
 alarm and `wake/` hints actors use. A message that fails `max_retries + 1`
 deliveries moves to `dead_letter_queue`, or is dropped with a log. A crashed
 owner's leases expire and the new owner redelivers them, with the attempt
-counted; `message.id` is stable across redeliveries. Messages sent to a queue
+counted; `message.id` is stable across redeliveries. A lease hides a batch
+for the event timeout plus 2 s, and the node running the handler renews it
+every third of that while the handler runs, so a handler that a host call
+(an outbound fetch, a socket read) holds past the event timeout is neither
+redelivered concurrently nor dropped from the `max_concurrency` count; a
+lease expires only when nobody renews it. Messages sent to a queue
 that no deployment consumes wait in its cell; when a node loads a deployment
 that adds the consumer, it wakes the queue and they are delivered.
 
