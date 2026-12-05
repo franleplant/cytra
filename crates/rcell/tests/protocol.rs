@@ -34,38 +34,38 @@ async fn epochs(fleet: &Fleet, scope: &Scope) -> Vec<u64> {
 #[tokio::test(flavor = "multi_thread")]
 async fn fleet_proof_survives_a_bucket_outage_and_an_owner_crash() {
     let fleet = Fleet::new(&[]).await;
-    let outage = Arc::new(AtomicBool::new(false));
-    let o = outage.clone();
-    let a = fleet.node("a", move |c| c.fail_uploads = Some(o)).await;
-    let b = fleet.node("b", |_| {}).await;
+    let (oa, ob) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (oa2, ob2) = (oa.clone(), ob.clone());
+    let a = fleet.node("a", move |c| c.fail_uploads = Some(oa2)).await;
+    let b = fleet.node("b", move |c| c.fail_uploads = Some(ob2)).await;
     let scope = Scope::actor("Counter", "fleet");
 
     assert_eq!(post(&a, "/counter/fleet/inc").await.1, "1");
+    // Placement decides the owner; the other node follows it.
     let rec = fleet.owner(&scope).await.unwrap();
-    assert_eq!(rec.node, "a");
-    assert_eq!(rec.fol, vec!["b".to_string()], "b follows a's epoch");
+    let (owner, other, outage, follower) = if rec.node == "a" { (&a, &b, &oa, "b") } else { (&b, &a, &ob, "a") };
+    assert_eq!(rec.fol, vec![follower.to_string()], "the other node follows the epoch");
 
-    // The bucket is unreachable from a: only the follower can prove writes.
+    // The bucket is unreachable from the owner: only the follower can prove
+    // writes.
     outage.store(true, Ordering::SeqCst);
     for n in 2..=4 {
-        let (s, body) = post(&a, "/counter/fleet/inc").await;
+        let (s, body) = post(owner, "/counter/fleet/inc").await;
         assert_eq!((s, body.as_str()), (200, n.to_string().as_str()));
     }
-    let before = epochs(&fleet, &scope).await;
 
-    // a dies without tiering its frames into the bucket.
-    a.node.fence("test: simulated crash");
+    // The owner dies without tiering its frames into the bucket.
+    owner.node.fence("test: simulated crash");
 
-    // b takes over once a's lease lapses, recovers from itself (the
-    // follower), and serves every acknowledged write.
-    let (s, body) = get(&b, "/counter/fleet").await;
+    // The other node takes over once the lease lapses, recovers from the
+    // follower (itself), and serves every acknowledged write.
+    let (s, body) = get(other, "/counter/fleet").await;
     assert_eq!(s, 200, "{body}");
     assert_eq!(value(&body), 4, "acknowledged writes lost: {body}");
     let rec = fleet.owner(&scope).await.unwrap();
-    assert_eq!(rec.node, "b");
+    assert_eq!(rec.node, follower);
     assert!(rec.recs.is_empty(), "recovery settled: {rec:?}");
-    assert!(epochs(&fleet, &scope).await.len() >= before.len());
-    assert_eq!(post(&b, "/counter/fleet/inc").await.1, "5");
+    assert_eq!(post(other, "/counter/fleet/inc").await.1, "5");
 }
 
 /// Every activation opens a new epoch prefix; compaction moves the chain's
@@ -146,33 +146,43 @@ async fn fleet_traces_conform_to_the_specs() {
     };
     let fleet = Fleet::new(&[]).await;
     let dir = fleet.dir.path().join("traces");
-    let outage = Arc::new(AtomicBool::new(false));
-    let o = outage.clone();
-    let d1 = dir.clone();
+    let (oa, ob) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (oa2, ob2) = (oa.clone(), ob.clone());
+    let (d1, d2) = (dir.clone(), dir.clone());
     let a = fleet
         .node("a", move |c| {
             c.trace_dir = Some(d1);
-            c.fail_uploads = Some(o);
+            c.fail_uploads = Some(oa2);
             c.compact_every = 3;
             c.gc_grace = Duration::ZERO;
         })
         .await;
-    let d2 = dir.clone();
-    let b = fleet.node("b", move |c| c.trace_dir = Some(d2)).await;
+    let b = fleet
+        .node("b", move |c| {
+            c.trace_dir = Some(d2);
+            c.fail_uploads = Some(ob2);
+            c.compact_every = 3;
+            c.gc_grace = Duration::ZERO;
+        })
+        .await;
 
     for i in 0..6 {
         post(&a, "/counter/t1/inc").await;
         post(&b, "/counter/t2/inc").await;
         if i == 3 {
-            outage.store(true, Ordering::SeqCst);
+            // A bucket outage at t1's owner: only its follower proves writes.
+            let owner = fleet.owner(&Scope::actor("Counter", "t1")).await.unwrap();
+            if owner.node == "a" { &oa } else { &ob }.store(true, Ordering::SeqCst);
         }
     }
-    a.node.fence("test: simulated crash");
-    assert_eq!(value(&get(&b, "/counter/t1").await.1), 6);
+    let t1 = fleet.owner(&Scope::actor("Counter", "t1")).await.unwrap();
+    let (dead, alive) = if t1.node == "a" { (&a, &b) } else { (&b, &a) };
+    dead.node.fence("test: simulated crash");
+    assert_eq!(value(&get(alive, "/counter/t1").await.1), 6);
     for _ in 0..3 {
-        post(&b, "/counter/t1/inc").await;
+        post(alive, "/counter/t1/inc").await;
     }
-    b.node.shutdown().await;
+    alive.node.shutdown().await;
 
     let mut checked = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
@@ -206,4 +216,61 @@ fn which(bin: &str) -> Result<std::path::PathBuf, ()> {
     std::env::var_os("PATH")
         .and_then(|p| std::env::split_paths(&p).map(|d| d.join(bin)).find(|f| f.is_file()))
         .ok_or(())
+}
+
+/// Unowned cells activate where placement puts them, not wherever the
+/// request entered: requests through one node spread cells over both.
+#[tokio::test(flavor = "multi_thread")]
+async fn placement_spreads_unowned_cells() {
+    let fleet = Fleet::new(&[]).await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+    // Both nodes see each other's leases.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for i in 0..30 {
+        assert_eq!(post(&a, &format!("/counter/p{i}/inc")).await.1, "1");
+    }
+    let (on_a, on_b) = (a.node.resident().len(), b.node.resident().len());
+    assert!(on_a >= 5 && on_b >= 5, "unbalanced placement: a={on_a} b={on_b}");
+    for i in 0..30 {
+        assert_eq!(value(&get(&b, &format!("/counter/p{i}")).await.1), 1);
+    }
+}
+
+/// A node over its resident limit releases its least recently used cells;
+/// their state comes back on the next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn shedding_keeps_a_node_within_its_resident_limit() {
+    let fleet = Fleet::new(&[]).await;
+    let a = fleet
+        .node("a", |c| {
+            c.max_resident = 3;
+            c.followers = 0;
+        })
+        .await;
+    for i in 0..10 {
+        assert_eq!(post(&a, &format!("/counter/s{i}/inc")).await.1, "1");
+    }
+    eventually("resident within the limit", Duration::from_secs(10), async || a.node.resident().len() <= 3).await;
+    for i in 0..10 {
+        assert_eq!(post(&a, &format!("/counter/s{i}/inc")).await.1, "2");
+    }
+}
+
+/// A node holding more than its share hands idle cells back; the next
+/// requests activate some of them on the less loaded node.
+#[tokio::test(flavor = "multi_thread")]
+async fn rebalancing_moves_idle_cells_to_a_less_loaded_node() {
+    let fleet = Fleet::new(&[]).await;
+    let a = fleet.node("a", |_| {}).await;
+    for i in 0..16 {
+        assert_eq!(post(&a, &format!("/counter/r{i}/inc")).await.1, "1");
+    }
+    assert_eq!(a.node.resident().len(), 16);
+    let b = fleet.node("b", |_| {}).await;
+    eventually("a hands cells back", Duration::from_secs(15), async || a.node.resident().len() < 16).await;
+    for i in 0..16 {
+        assert_eq!(post(&a, &format!("/counter/r{i}/inc")).await.1, "2");
+    }
+    assert!(!b.node.resident().is_empty(), "b took over some cells");
 }

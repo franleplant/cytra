@@ -111,6 +111,8 @@ pub struct Node {
     /// Frames this node holds for other owners (fleet durability).
     pub follower: crate::follower::FollowerStore,
     pub spec_trace: Option<Arc<crate::spectrace::Sink>>,
+    /// Live nodes, their load and internal address (refreshed every tick).
+    peers: RwLock<Vec<(rcell_logic::placement::NodeLoad, String)>>,
     app: RwLock<Option<Arc<LoadedApp>>>,
     cells: Mutex<HashMap<Scope, CellHandle>>,
     next_gen: AtomicU64,
@@ -176,6 +178,7 @@ impl Node {
             expires_ms: started_ms + cfg.ttl.as_millis() as i64,
             started_ms,
             resident_cells: 0,
+            capacity: cfg.max_resident,
         };
         // A new session overwrites this node id's previous lease. Cells the
         // previous session owned are then taken over (their records name the
@@ -196,6 +199,7 @@ impl Node {
             ws: Default::default(),
             follower: crate::follower::FollowerStore::new(cfg.data_dir.join("follower"))?,
             spec_trace: cfg.trace_dir.as_deref().map(crate::spectrace::sink),
+            peers: RwLock::new(Vec::new()),
             app: RwLock::new(None),
             cells: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
@@ -344,6 +348,19 @@ impl Node {
                     scope.display()
                 );
             }
+            // A cell nobody owns is activated where placement puts it.
+            if attempt == 1 && !chain.contains(&key) {
+                if let Some(addr) = self.placement_target(&scope).await {
+                    match self.forward(&addr, &scope, &event, &chain, body.clone()).await {
+                        Ok((PeerOutcome::Done { reply }, s)) => return Ok((reply, s)),
+                        Ok((PeerOutcome::Failed { message }, _)) => bail!("{message}"),
+                        Ok((PeerOutcome::NotOwner, _)) | Err(ForwardError::BeforeSend(_)) => {}
+                        Err(ForwardError::AfterSend(e)) => {
+                            bail!("lost the connection to the placement target of {}: {e:#}", scope.display())
+                        }
+                    }
+                }
+            }
             match self.local(&scope, event.clone(), chain.clone(), body.clone()).await {
                 CellOutcome::Done(r, s) => return Ok((r, s)),
                 CellOutcome::Failed(m) => bail!("{m}"),
@@ -394,6 +411,7 @@ impl Node {
                 })
                 .clone()
         };
+        handle.last_used.store(now_ms(), Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         // A call from inside this cell's own call chain re-enters it: it
         // runs inside the waiting event (rcell_logic::reentry), not behind it.
@@ -530,6 +548,112 @@ impl Node {
     }
 
     // -----------------------------------------------------------------------
+    // Placement (rcell_logic::placement)
+    // -----------------------------------------------------------------------
+
+    async fn refresh_peers(&self) -> Result<()> {
+        let mut peers = Vec::new();
+        for (k, _) in self.bucket.list("nodes/").await? {
+            let Some((l, _)) = self.bucket.get_json::<NodeLease>(&k).await? else { continue };
+            if l.expires_ms <= now_ms() {
+                continue;
+            }
+            let resident = if l.node == self.cfg.node_id {
+                self.cells.lock().unwrap().len()
+            } else {
+                l.resident_cells
+            };
+            peers.push((
+                rcell_logic::placement::NodeLoad {
+                    node: l.node.clone(),
+                    resident: resident as u32,
+                    capacity: l.capacity as u32,
+                },
+                l.advertise,
+            ));
+        }
+        *self.peers.write().unwrap() = peers;
+        Ok(())
+    }
+
+    /// Where an unowned cell should activate, when that is another node.
+    async fn placement_target(&self, scope: &Scope) -> Option<String> {
+        if self.cells.lock().unwrap().contains_key(scope) {
+            return None;
+        }
+        let peers = self.peers.read().unwrap().clone();
+        if peers.len() < 2 {
+            return None;
+        }
+        // Only a cell nobody owns is placed; an owned one goes to its owner.
+        match self.bucket.get_json::<crate::types::OwnRecord>(&format!("cells/{}/own.json", scope.key())).await {
+            Ok(Some((rec, _))) if !rec.released() => return None,
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+        let loads: Vec<_> = peers.iter().map(|(l, _)| l.clone()).collect();
+        let target = rcell_logic::placement::place(&scope.key(), &loads)?;
+        if target.node == self.cfg.node_id {
+            return None;
+        }
+        peers.into_iter().find(|(l, _)| l.node == target.node).map(|(_, a)| a)
+    }
+
+    fn residents(&self) -> Vec<rcell_logic::placement::Resident<Scope>> {
+        let now = now_ms();
+        self.cells
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(scope, h)| rcell_logic::placement::Resident {
+                key: scope.clone(),
+                idle_ms: (now - h.last_used.load(Ordering::Relaxed)).max(0) as u64,
+                memory: h.memory.load(Ordering::Relaxed),
+                busy: false,
+            })
+            .collect()
+    }
+
+    fn stop_cells(&self, scopes: &[Scope], why: &str) {
+        let cells = self.cells.lock().unwrap();
+        for s in scopes {
+            if let Some(h) = cells.get(s) {
+                tracing::debug!(scope = %s.display(), "{why}");
+                let _ = h.tx.try_send(CellMsg::Stop { release: true });
+            }
+        }
+    }
+
+    /// Release least recently used cells above the resident or memory limit.
+    fn shed(&self) {
+        if self.cfg.max_resident == 0 && self.cfg.max_memory == 0 {
+            return;
+        }
+        let victims = rcell_logic::placement::shed(&self.residents(), self.cfg.max_resident, self.cfg.max_memory);
+        self.stop_cells(&victims, "shedding under pressure");
+    }
+
+    /// Hand idle cells whose placement target is another node back to the
+    /// fleet when this node holds more than its share.
+    fn rebalance(&self) {
+        let loads: Vec<_> = self.peers.read().unwrap().iter().map(|(l, _)| l.clone()).collect();
+        let cells: Vec<rcell_logic::placement::Resident<String>> = self
+            .residents()
+            .into_iter()
+            .map(|r| rcell_logic::placement::Resident {
+                key: r.key.key(),
+                idle_ms: r.idle_ms,
+                memory: r.memory,
+                busy: r.busy,
+            })
+            .collect();
+        let min_idle = (self.cfg.tick.as_millis() as u64 * 5).max(1_000);
+        let keys = rcell_logic::placement::rebalance(&self.cfg.node_id, &loads, &cells, 0.25, min_idle, 8);
+        let scopes: Vec<Scope> = keys.iter().filter_map(|k| Scope::from_key(k)).collect();
+        self.stop_cells(&scopes, "rebalancing");
+    }
+
+    // -----------------------------------------------------------------------
     // Background loops
     // -----------------------------------------------------------------------
 
@@ -552,6 +676,7 @@ impl Node {
                 expires_ms: expires,
                 started_ms: self.started_ms,
                 resident_cells: self.cells.lock().unwrap().len(),
+                capacity: self.cfg.max_resident,
             };
             let mut etag = self.lease_etag.lock().await;
             let t0 = std::time::Instant::now();
@@ -593,6 +718,13 @@ impl Node {
             }
             if let Err(e) = self.poll_deployment().await {
                 tracing::warn!("deployment poll: {e:#}");
+            }
+            if let Err(e) = self.refresh_peers().await {
+                tracing::debug!("peer refresh: {e:#}");
+            }
+            self.shed();
+            if self.cfg.rebalance {
+                self.rebalance();
             }
             if let Err(e) = self.scan_alarms(&mut alarms_in_flight).await {
                 tracing::warn!("alarm scan: {e:#}");

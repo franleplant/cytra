@@ -34,6 +34,10 @@ pub struct CellHandle {
     /// Calls from inside the cell's own call chain (re-entrant calls).
     pub reentry: mpsc::Sender<CellMsg>,
     pub gen: u64,
+    /// When an event last arrived (Unix ms), for least-recently-used shedding.
+    pub last_used: Arc<std::sync::atomic::AtomicI64>,
+    /// Linear memory of the actor's instance, for memory-pressure shedding.
+    pub memory: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[allow(clippy::large_enum_variant)] // almost every message is an event
@@ -80,8 +84,16 @@ impl SharedReply {
 pub fn spawn(node: Arc<Node>, scope: Scope, gen: u64) -> CellHandle {
     let (tx, rx) = cell_channel();
     let (reentry, reentry_rx) = cell_channel();
-    executors().spawn(gen, Box::new(move || Box::pin(run(node, scope, gen, rx, reentry_rx))));
-    CellHandle { tx, reentry, gen }
+    let memory = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let m = memory.clone();
+    executors().spawn(gen, Box::new(move || Box::pin(run(node, scope, gen, rx, reentry_rx, m))));
+    CellHandle {
+        tx,
+        reentry,
+        gen,
+        last_used: Arc::new(std::sync::atomic::AtomicI64::new(now_ms())),
+        memory,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +171,14 @@ async fn drain_all(node: &Node, scope: &Scope, gen: u64, rx: mpsc::Receiver<Cell
     drain(node, scope, gen, rx, || CellOutcome::Retry).await;
 }
 
-async fn run(node: Arc<Node>, scope: Scope, gen: u64, mut rx: mpsc::Receiver<CellMsg>, reentry_rx: mpsc::Receiver<CellMsg>) {
+async fn run(
+    node: Arc<Node>,
+    scope: Scope,
+    gen: u64,
+    mut rx: mpsc::Receiver<CellMsg>,
+    reentry_rx: mpsc::Receiver<CellMsg>,
+    memory: Arc<std::sync::atomic::AtomicU64>,
+) {
     let mut cell = match activate(&node, &scope).await {
         Ok(Activation::Local(mut cell)) => {
             cell.reentry_rx = reentry_rx;
@@ -224,6 +243,9 @@ async fn run(node: Arc<Node>, scope: Scope, gen: u64, mut rx: mpsc::Receiver<Cel
             CellMsg::Event { event, chain, body, reply } => {
                 let reply = SharedReply::new(reply);
                 let out = cell.handle(&node, event, chain, body, &reply).await;
+                if let Kind::Actor { inst: Some((i, _)), .. } = &cell.kind {
+                    memory.store(i.store.data().limits.memory, Ordering::Relaxed);
+                }
                 if cell.fenced {
                     // Leave the node's map before answering, so nothing new
                     // reaches a cell that can no longer acknowledge.

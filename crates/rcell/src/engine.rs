@@ -186,6 +186,37 @@ pub struct LoadedApp {
     pub assets: Option<Arc<crate::assets::AssetManifest>>,
 }
 
+/// The store's limits, recording the linear memory the instance holds
+/// (placement sheds cells when a node's actors hold too much).
+#[derive(Default)]
+pub struct TrackedLimits {
+    pub inner: StoreLimits,
+    /// Bytes of linear memory the instance has grown to.
+    pub memory: u64,
+}
+
+impl wasmtime::ResourceLimiter for TrackedLimits {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        let ok = self.inner.memory_growing(current, desired, maximum)?;
+        if ok {
+            self.memory = self.memory.saturating_sub(current as u64) + desired as u64;
+        }
+        Ok(ok)
+    }
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        self.inner.table_growing(current, desired, maximum)
+    }
+    fn instances(&self) -> usize {
+        self.inner.instances()
+    }
+    fn tables(&self) -> usize {
+        self.inner.tables()
+    }
+    fn memories(&self) -> usize {
+        self.inner.memories()
+    }
+}
+
 pub struct Instance {
     pub store: Store<HostState>,
     pub bindings: App,
@@ -193,10 +224,13 @@ pub struct Instance {
 
 impl LoadedApp {
     pub async fn instantiate(&self, mut state: HostState) -> Result<Instance> {
-        state.limits = StoreLimitsBuilder::new()
-            .memory_size(self.limits.memory_bytes)
-            .instances(16)
-            .build();
+        state.limits = TrackedLimits {
+            inner: StoreLimitsBuilder::new()
+                .memory_size(self.limits.memory_bytes)
+                .instances(16)
+                .build(),
+            memory: 0,
+        };
         let mut store = Store::new(self.pre.engine(), state);
         store.limiter(|s| &mut s.limits);
         // The deadline counts from the event's start, or from the last
@@ -441,7 +475,7 @@ fn to_wit_resp(r: HttpResp) -> HttpResponse {
 pub struct HostState {
     wasi: WasiCtx,
     table: ResourceTable,
-    limits: StoreLimits,
+    pub limits: TrackedLimits,
     node: Weak<Node>,
     /// The actor's database connection, for actor instances.
     pub conn: Option<rusqlite::Connection>,
@@ -485,7 +519,7 @@ impl HostState {
         HostState {
             wasi,
             table: ResourceTable::new(),
-            limits: StoreLimits::default(),
+            limits: TrackedLimits::default(),
             node,
             conn: None,
             chain: Vec::new(),

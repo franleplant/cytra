@@ -432,6 +432,9 @@ pub struct NodeLease {
     pub started_ms: i64,
     #[serde(default)]
     pub resident_cells: usize,
+    /// The node's resident limit (0: unlimited), for placement.
+    #[serde(default)]
+    pub capacity: usize,
 }
 
 /// Between nodes: dispatch an event to a cell the receiver owns.
