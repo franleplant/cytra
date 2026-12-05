@@ -395,7 +395,10 @@ fn plan(cfg: &AssetsConfig, m: &AssetManifest, req: &HttpReq, host: Option<&str>
     };
     match resolve(m, cfg.html_handling, &lookup) {
         Resolved::Asset(p) => Plan::Serve { path: p, status: 200 },
-        Resolved::Redirect(to) => Plan::Redirect { status: 307, location: format!("{to}{query}") },
+        Resolved::Redirect(to) => Plan::Redirect {
+            status: 307,
+            location: format!("{}{query}", rules::encode_local_path(&to)),
+        },
         Resolved::NotFound => {
             // With a worker, a public miss falls back only for a browser
             // navigation; everything else goes to the worker (Cloudflare's
@@ -641,6 +644,24 @@ mod tests {
         assert_eq!(p("/gone/x"), Plan::Serve { path: "/404.html".into(), status: 404 });
         // No rule: the usual routing (a non-navigation miss is the worker's).
         assert_eq!(p("/nope"), Plan::Pass);
+    }
+
+    #[test]
+    fn html_handling_locations_are_encoded() {
+        let m = manifest(&["/a b.html", "/caf\u{e9}/index.html", "/x\r\ny.html"]);
+        let cfg = AssetsConfig {
+            directory: "public".into(),
+            binding: None,
+            not_found_handling: NotFoundHandling::None,
+            html_handling: HtmlHandling::AutoTrailingSlash,
+            run_worker_first: false,
+        };
+        let req = |url: &str| HttpReq { method: "GET".into(), url: url.into(), headers: vec![], body: vec![] };
+        let p = |url: &str| plan(&cfg, &m, &req(url), None, Caller::Public);
+        assert_eq!(p("/a%20b.html?q=1"), Plan::Redirect { status: 307, location: "/a%20b?q=1".into() });
+        assert_eq!(p("/caf%C3%A9"), Plan::Redirect { status: 307, location: "/caf%C3%A9/".into() });
+        // A decoded CR LF never reaches the Location raw.
+        assert_eq!(p("/x%0D%0Ay.html"), Plan::Redirect { status: 307, location: "/x%0D%0Ay".into() });
     }
 
     #[test]

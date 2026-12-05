@@ -200,6 +200,14 @@ async fn headers_and_redirects_files() {
         assert_eq!((r.status, r.header("location")), (status, Some(to)), "{from}");
         assert_eq!(r.header("x-content-type-options"), None, "{from}: headers apply to assets only");
     }
+    // Captures are encoded again: a decoded `?`, `#` or CR LF stays in the
+    // path (CR LF in a Location or header used to fail the response).
+    for (from, to) in [("/blog/a%3Fb%23c", "/docs/a%3Fb%23c"), ("/blog/a%0D%0Ab", "/docs/a%0D%0Ab")] {
+        let r = send("GET", &n, from, &[], "").await;
+        assert_eq!((r.status, r.header("location")), (302, Some(to)), "{from}");
+    }
+    let r = send("GET", &n, "/docs/a%0D%0Ab", &[NAVIGATE], "").await;
+    assert_eq!((r.status, r.header("x-doc-page")), (200, Some("a%0D%0Ab")));
     // A 200 rule serves another asset under the requested URL.
     let r = send("GET", &n, "/people/ana", &[], "").await;
     assert_eq!((r.status, r.body.as_str()), (200, file("about.html").as_str()));

@@ -328,7 +328,13 @@ applies.
 Cloudflare's syntax. `rcell deploy` parses them, stores the rules in the
 manifest, and refuses an invalid file with its line number. Patterns are
 paths with `:placeholder`s (one segment) and one `*` splat (captured as
-`:splat`); destinations and header values substitute them.
+`:splat`); destinations and header values substitute them. Patterns match
+the percent-decoded path, and a capture is percent-encoded again when it is
+substituted (a splat keeps its `/`), so a captured `%3F`, `%23` or `%0D%0A`
+stays in the path instead of adding a query, a fragment or a header line, and
+a local destination never starts with `//` because of a capture (`/r/*
+/:splat` sends `/r//evil.com` to `/evil.com`). Paths longer than 16 KiB match
+no rule.
 
 ```text
 # _redirects: <from> <to> [status], the first matching line wins
