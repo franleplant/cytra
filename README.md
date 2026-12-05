@@ -361,7 +361,7 @@ at a local destination under the original URL, and a missing destination gets
 to asset responses (including 304s and not-found fallbacks, matched against
 the requested path), never to redirects or to worker responses. The first
 rule that sets a header replaces its default value, and later ones append to
-it with `, `. Limits follow Cloudflare: 2,000 static and 100 dynamic
+it with `, `, except `Set-Cookie`, which is sent once per value. Limits follow Cloudflare: 2,000 static and 100 dynamic
 redirects, 1,000 characters per redirect line, 100 header rules, 2,000
 characters per header line; each file is at most 100 KiB, and a rule cannot
 change `connection`, `content-length` or `transfer-encoding`. With

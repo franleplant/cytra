@@ -12,7 +12,8 @@
 //!   200 serves the asset at the local path `to` under the original URL.
 //! - `_headers`: a pattern line, then indented `Name: value` lines that add
 //!   a header and `! Name` lines that remove one. Every matching rule
-//!   applies, in order; a header set by several rules is joined with `, `.
+//!   applies, in order; a header set by several rules is joined with `, `,
+//!   except `Set-Cookie`, which is repeated.
 //!
 //! Patterns match the percent-decoded path. A capture is percent-encoded
 //! again when it is substituted (`/` kept as the path separator), so a
@@ -484,7 +485,13 @@ pub fn apply_headers(rules: &[HeaderRule], host: Option<&str>, path: &str, heade
                         touched.push(name.clone());
                         headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
                     }
-                    match headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                    // Set-Cookie cannot be folded into one comma-joined
+                    // value (RFC 9110 section 5.3): each is its own line.
+                    let existing = match name.as_str() {
+                        "set-cookie" => None,
+                        _ => headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)),
+                    };
+                    match existing {
                         Some((_, v)) => {
                             v.push_str(", ");
                             v.push_str(&value);
@@ -694,6 +701,16 @@ mod tests {
         assert_eq!(get(&h, "x-user").as_deref(), Some("7"));
         assert_eq!(get(&h, "link").as_deref(), Some("</a.css>; rel=preload, </b.js>; rel=preload"));
         assert_eq!(get(&h, "cache-control").as_deref(), Some("public, max-age=0, must-revalidate"));
+
+        // Set-Cookie is repeated, never joined with `, `; a rule that sets
+        // it first still replaces the defaults.
+        let cookies = parse_headers("/*\n  Set-Cookie: a=1; Path=/\n/c\n  Set-Cookie: b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT\n").unwrap();
+        let mut h = pairs(&[("set-cookie", "old=1")]);
+        apply_headers(&cookies, None, "/c", &mut h);
+        assert_eq!(
+            h,
+            pairs(&[("set-cookie", "a=1; Path=/"), ("set-cookie", "b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT")])
+        );
 
         let host = parse_headers("https://:s.example.com/*\n  X-Site: :s\n").unwrap();
         let mut h = Vec::new();
