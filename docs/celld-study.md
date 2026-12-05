@@ -93,6 +93,8 @@ engine-independent and hard to get right: LTX replication.
 | Cron: one run per occurrence | conditional create of `cron/<hash>/<occurrence>` (`node.rs::run_crons`) |
 | KV namespace = a cell | same: a host-implemented cell with its own SQLite (`cell.rs::kv_event`) |
 | R2 binding in the fleet bucket | `r2/<bucket>/<key>` in the fleet bucket |
+| Queue = a cell, `queue(batch)` handler | same: cell `queue/<name>` holds the messages; the owner leases a batch durably, runs the worker's `queue` export, and settles it (`queue.rs`) |
+| Workflow instance = a cell, replayed `run()` | same: cell `workflow/<name>/<id>` holds params, status, step results and deadlines; one new step per replay, durable before the next (`workflow.rs`) |
 | `celld dev` with a local store | `rcell dev` with an embedded S3 server (`crates/local-s3`) |
 | `celld diagnose`, `cell list` | `rcell diagnose`, `rcell cells` |
 
@@ -142,8 +144,14 @@ These are honest gaps relative to celld, roughly in order of importance:
 5. **Placement.** No rebalancing, memory-pressure shedding, or resident-cell
    limit. Ownership goes to whichever node first receives traffic for a cell.
 6. **Platform surface.** No WebSockets (hibernatable or otherwise), streaming
-   bodies (requests and responses are buffered, 100 MB cap), Queues, D1 as a
-   separate binding, Workflows, static assets, containers, or dynamic workers.
+   bodies (requests and responses are buffered, 100 MB cap), D1 as a
+   separate binding, static assets, containers, or dynamic workers. Queues
+   lack `max_concurrency` (a queue may have several batches in flight, but
+   no limit is configurable), message retention limits, pull consumers and
+   the HTTP API. Workflows lack `waitForEvent`/`sendEvent`, `restart`,
+   `createBatch`, per-step timeouts, retention, and instance deletion; a
+   step that exhausts its retries errors the instance instead of returning
+   the error to `run`.
 7. **Operations.** No OTLP telemetry, no waker lease (every node scans
    `wake/`), no GC of `cron/` claims, no GCS or Azure backends, and no replay
    protection on peer requests beyond the 60 s clock window.
