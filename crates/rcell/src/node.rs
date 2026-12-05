@@ -37,6 +37,22 @@ pub struct NodeConfig {
     pub limits: Limits,
     /// Bound on the in-memory static asset cache.
     pub asset_cache_bytes: usize,
+    /// Followers per cell epoch for fleet durability (0: bucket proof only).
+    pub followers: usize,
+    /// Chains larger than this restore paged (pages fault in on demand).
+    pub paged_restore_bytes: u64,
+    /// Snapshot a cell's database after this many frames since the last one.
+    pub compact_every: u64,
+    /// Epoch GC leaves epochs whose newest object is younger than this.
+    pub gc_grace: Duration,
+    /// Most resident cells (0: unlimited); the least recently used are shed.
+    pub max_resident: usize,
+    /// Most bytes of wasm memory across resident actors (0: unlimited).
+    pub max_memory: u64,
+    /// Hand idle cells to less loaded nodes.
+    pub rebalance: bool,
+    /// Write spec traces of every protocol step here (see `spectrace`).
+    pub trace_dir: Option<PathBuf>,
 }
 
 impl NodeConfig {
@@ -51,6 +67,14 @@ impl NodeConfig {
             exit_on_fence: true,
             limits: Limits::default(),
             asset_cache_bytes: 64 << 20,
+            followers: 1,
+            paged_restore_bytes: 64 << 20,
+            compact_every: 512,
+            gc_grace: Duration::from_secs(60),
+            max_resident: 0,
+            max_memory: 0,
+            rebalance: true,
+            trace_dir: None,
         }
     }
 }
@@ -80,6 +104,9 @@ pub struct Node {
     pub asset_cache: crate::assets::AssetCache,
     /// WebSocket connections this node holds as the edge.
     pub ws: crate::ws::WsHub,
+    /// Frames this node holds for other owners (fleet durability).
+    pub follower: crate::follower::FollowerStore,
+    pub spec_trace: Option<Arc<crate::spectrace::Sink>>,
     app: RwLock<Option<Arc<LoadedApp>>>,
     cells: Mutex<HashMap<Scope, CellHandle>>,
     next_gen: AtomicU64,
@@ -163,6 +190,8 @@ impl Node {
             engine,
             asset_cache: crate::assets::AssetCache::new(cfg.asset_cache_bytes),
             ws: Default::default(),
+            follower: crate::follower::FollowerStore::new(cfg.data_dir.join("follower"))?,
+            spec_trace: cfg.trace_dir.as_deref().map(crate::spectrace::sink),
             app: RwLock::new(None),
             cells: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
@@ -456,6 +485,36 @@ impl Node {
     pub fn sign(&self, ts: &str, path: &str, body: &[u8]) -> String {
         sign(&self.peer_secret, ts, path, body)
     }
+
+    /// A signed JSON request to a peer's internal listener.
+    pub async fn peer_call<Q: Serialize, R: serde::de::DeserializeOwned>(&self, addr: &str, path: &str, req: &Q) -> Result<R> {
+        let body = serde_json::to_vec(req)?;
+        let ts = now_ms().to_string();
+        let sig = self.sign(&ts, path, &body);
+        let resp = self
+            .http
+            .post(format!("http://{addr}{path}"))
+            .header("x-rcell-ts", &ts)
+            .header("x-rcell-sig", sig)
+            .header("content-type", "application/json")
+            .timeout(Duration::from_secs(10))
+            .body(body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            bail!("{path} answered {status}: {}", resp.text().await.unwrap_or_default());
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Report a protocol step to the spec trace, if tracing.
+    pub fn trace(&self, scope: &Scope, step: rcell_logic::trace::Step) {
+        if let Some(t) = &self.spec_trace {
+            t.write(&scope.key(), &step);
+        }
+    }
+
 
     /// Verify a peer request's HMAC and clock window.
     pub fn verify(&self, ts: &str, sig: &str, path: &str, body: &[u8]) -> bool {

@@ -205,6 +205,24 @@ impl Bucket {
         Ok(out)
     }
 
+    /// Every key under `prefix` with its last-modified time (Unix ms).
+    pub async fn list_times(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        let dir = match prefix.rfind('/') {
+            Some(i) => &prefix[..i],
+            None => "",
+        };
+        let p = self.path(dir);
+        let mut out: Vec<(String, u64)> = self
+            .store
+            .list(Some(&p))
+            .map_ok(|m| (self.strip(m.location.as_ref()).to_string(), m.last_modified.timestamp_millis().max(0) as u64))
+            .try_collect()
+            .await?;
+        out.retain(|(k, _)| k.starts_with(prefix));
+        out.sort();
+        Ok(out)
+    }
+
     /// Immediate child "directories" under `prefix`.
     pub async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>> {
         let p = self.path(prefix.trim_end_matches('/'));

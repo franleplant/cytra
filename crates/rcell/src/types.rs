@@ -127,7 +127,7 @@ mod scope_tests {
     }
 }
 
-mod b64 {
+pub mod b64 {
     use super::*;
     pub fn serialize<S: serde::Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(v))
@@ -412,15 +412,14 @@ mod opt_b64 {
     }
 }
 
-/// The ownership record `cells/<scope>/own.json`. A record with an empty
-/// `node` is released: any node may acquire it at `epoch + 1`.
+/// The ownership record `cells/<scope>/own.json` (see [`rcell_logic::Own`]).
+/// A record with an empty `node` is released: any node may acquire it at
+/// `epoch + 1`. `fol` and `recs` carry fleet durability.
+pub type OwnRecord = rcell_logic::Own;
+
+/// Bytes as base64 in JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OwnRecord {
-    pub node: String,
-    #[serde(default)]
-    pub session: String,
-    pub epoch: u64,
-}
+pub struct Bytes64(#[serde(with = "b64")] pub Vec<u8>);
 
 /// The node lease `nodes/<node>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

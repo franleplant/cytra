@@ -165,6 +165,7 @@ async fn fenced_owner_never_acknowledges() {
         node: "ghost".into(),
         session: "s".into(),
         epoch: rec.epoch + 1,
+        ..Default::default()
     };
     fleet.bucket.update_json(&key, &etag, &stolen).await.unwrap();
 

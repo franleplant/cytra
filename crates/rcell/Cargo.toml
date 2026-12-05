@@ -16,6 +16,7 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
+rcell-logic = { path = "../rcell-logic" }
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true

@@ -209,6 +209,7 @@ impl Fleet {
             node: "ghost".into(),
             session: "s".into(),
             epoch: rec.epoch + 1,
+            ..Default::default()
         };
         self.bucket.update_json(&key, &etag, &stolen).await.unwrap();
     }

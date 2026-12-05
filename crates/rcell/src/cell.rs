@@ -1,27 +1,31 @@
 //! A cell task: the single writer of one cell on this node.
 //!
-//! Lifecycle: acquire the ownership record (conditional write, new epoch) →
-//! restore the newest self-contained epoch from the bucket → upload a full
-//! snapshot into the new epoch prefix → serve events one at a time → after an
-//! idle period, release the record and stop.
+//! The persistence protocol is `rcell_logic::protocol`, run over
+//! [`HostEnv`]: acquire own.json at a new epoch, recover what followers of
+//! older epochs hold, restore along the epoch chain (wholly or paged), open
+//! the epoch with a continuation marker, serve events one at a time, and
+//! after an idle period release the record and stop.
 //!
-//! Every event runs in one SQLite transaction. When it wrote, the output gate
-//! holds the reply until the LTX segment is in the bucket AND the ownership
-//! record still names this node at this epoch (celld's bucket proof). A cell
-//! that cannot prove durability fences itself.
+//! Every event runs in one SQLite transaction (or, for an actor that calls
+//! out, one per segment between outbound calls). When it wrote, the output
+//! gate holds the reply until the frame is proven durable: by every follower
+//! holding it (the fleet proof) or by the bucket and a re-read of own.json
+//! (the bucket proof), whichever comes first. A cell that cannot prove
+//! durability fences itself.
 
 use crate::body::{BodyStream, SharedBody};
-use crate::bucket::Cas;
 use crate::engine::{self, EventCtx, Instance, LoadedApp};
 use crate::node::{cell_channel, Node};
-use crate::types::{enc, now_ms, Event, HttpResp, KvOp, OwnRecord, Reply, Scope};
+use crate::replica::{own_key, HostEnv};
+use crate::types::{enc, now_ms, Event, HttpResp, KvOp, NodeLease, OwnRecord, Reply, Scope};
 use crate::ws::{OutFrame, UNKNOWN_WS};
-use anyhow::{anyhow, bail, Context, Result};
-use celld_ltx::{Db, ObjectStoreClient, ObjectStoreConfig, Pos, Replica, TXID};
+use anyhow::{anyhow, bail, Result};
+use rcell_logic::env::Env;
+use rcell_logic::protocol::{self, fenced_at, Activated, Proof, Stage};
+use rcell_logic::trace::{Action, Step};
 use sha2::Digest;
-use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone)]
@@ -161,6 +165,17 @@ async fn run(node: Arc<Node>, scope: Scope, gen: u64, mut rx: mpsc::Receiver<Cel
     };
     tracing::debug!(scope = %scope.display(), epoch = cell.epoch, "cell active");
     loop {
+        // Work that waits for no one: upload what the fleet acknowledged,
+        // notice a finished hydration, compact, collect old epochs.
+        if let Err(e) = cell.background(&node).await {
+            tracing::warn!(scope = %scope.display(), "background step failed: {e:#}");
+        }
+        if cell.fenced {
+            node.remove_cell(&scope, gen);
+            cell.stop(&node, false).await;
+            drain(&node, &scope, gen, rx, || CellOutcome::Retry).await;
+            return;
+        }
         let msg = match tokio::time::timeout(node.cfg.idle_evict, rx.recv()).await {
             Ok(Some(m)) => m,
             Ok(None) => break,
@@ -253,37 +268,62 @@ enum Effect {
     Deliver(crate::queue::Delivery),
 }
 
-struct ActiveCell {
+pub(crate) struct ActiveCell {
     scope: Scope,
     epoch: u64,
-    own_key: String,
-    own_etag: String,
-    dir: PathBuf,
-    replica: Option<Replica<ObjectStoreClient>>,
+    env: HostEnv,
+    proto: protocol::Cell,
     kind: Kind,
     fenced: bool,
-}
-
-fn own_key(scope: &Scope) -> String {
-    format!("cells/{}/own.json", scope.key())
-}
-
-fn ltx_prefix(scope: &Scope) -> String {
-    format!("cells/{}/ltx/", scope.key())
-}
-
-fn ltx_client(node: &Node, scope: &Scope, epoch: u64) -> ObjectStoreClient {
-    ObjectStoreClient::with_store(
-        ObjectStoreConfig {
-            bucket: node.bucket.name.clone(),
-            path: node.bucket.full_key(&format!("{}e{epoch}", ltx_prefix(scope))),
-            ..Default::default()
-        },
-        node.bucket.store.clone(),
-    )
+    /// The fleet acknowledged frames the bucket does not hold yet.
+    untiered: bool,
+    frames_since_snapshot: u64,
+    last_gc_ms: i64,
+    /// Set by the background fill of a paged activation.
+    hydrated: Option<Arc<AtomicBool>>,
 }
 
 const KV_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;";
+
+/// Every cell writes this table when it opens, so a fresh cell's first frame
+/// exists even when its schema is empty (a new D1 database).
+const META_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS _rcell_meta(k TEXT PRIMARY KEY, v BLOB) WITHOUT ROWID; \
+INSERT OR IGNORE INTO _rcell_meta(k, v) VALUES ('created', 1);";
+
+fn schema(scope: &Scope) -> String {
+    let own = match scope {
+        Scope::Actor { .. } => engine::SYSTEM_SCHEMA.to_string(),
+        Scope::Kv { .. } => KV_SCHEMA.to_string(),
+        Scope::D1 { .. } => String::new(),
+        Scope::Queue { .. } => format!("{}\n{}", engine::SYSTEM_SCHEMA, crate::queue::SCHEMA),
+        Scope::Workflow { .. } => format!("{}\n{}", engine::SYSTEM_SCHEMA, crate::workflow::SCHEMA),
+    };
+    format!("{META_SCHEMA}\n{own}")
+}
+
+pub fn options(node: &Node) -> protocol::Options {
+    protocol::Options {
+        followers: node.cfg.followers,
+        paged_restore_bytes: node.cfg.paged_restore_bytes,
+        gc_grace_ms: node.cfg.gc_grace.as_millis() as u64,
+    }
+}
+
+/// After a failed activation: what the specs see. A cell fenced at its
+/// activation proof stops; any other failure after acquiring abandons the
+/// activation (the specs' crash of local state).
+fn report_failed_activation(env: &HostEnv, e: &anyhow::Error) {
+    let name = env.me().node.clone();
+    match fenced_at(e) {
+        Some(Stage::ProveOpen) => env.trace(Step::new(Action::Stop, &name)),
+        _ if env.acquired() => {
+            env.trace(Step::new(Action::Crash, &name));
+            env.trace(Step::new(Action::Restart, &name));
+        }
+        _ => {}
+    }
+    env.unorder();
+}
 
 async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
     match scope {
@@ -301,50 +341,6 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
         }
         Scope::Kv { .. } | Scope::D1 { .. } | Scope::Queue { .. } => {}
     }
-    let key = own_key(scope);
-    let mine = |epoch| OwnRecord {
-        node: node.cfg.node_id.clone(),
-        session: node.session.clone(),
-        epoch,
-    };
-    let mut acquired = None;
-    for _ in 0..10 {
-        let cas = match node.bucket.get_json::<OwnRecord>(&key).await? {
-            None => {
-                // LTX without a record means the record was lost (e.g. to a
-                // lifecycle rule). Starting at epoch 1 would serve an empty
-                // database, so refuse, as celld does.
-                if !node.bucket.list(&ltx_prefix(scope)).await?.is_empty() {
-                    bail!("ownership record lost: {key} is missing but LTX data exists");
-                }
-                (1, node.bucket.create_json(&key, &mine(1)).await?)
-            }
-            Some((rec, etag)) => {
-                let ours = rec.node == node.cfg.node_id && rec.session == node.session;
-                if !rec.node.is_empty() && !ours {
-                    let lease = node
-                        .bucket
-                        .get_json::<crate::types::NodeLease>(&crate::node::lease_key(&rec.node))
-                        .await?;
-                    if let Some((lease, _)) = lease {
-                        if lease.session == rec.session && lease.expires_ms > now_ms() {
-                            return Ok(Activation::Remote(lease.advertise));
-                        }
-                    }
-                    tracing::info!(scope = %scope.display(), from = %rec.node, epoch = rec.epoch + 1, "taking over cell from a dead owner");
-                }
-                // Every activation advances the epoch, so an epoch never has
-                // two writers.
-                (rec.epoch + 1, node.bucket.update_json(&key, &etag, &mine(rec.epoch + 1)).await?)
-            }
-        };
-        if let (epoch, Cas::Applied(etag)) = cas {
-            acquired = Some((epoch, etag));
-            break;
-        }
-    }
-    let (epoch, own_etag) = acquired.ok_or_else(|| anyhow!("ownership record contended"))?;
-
     let hash = hex::encode(&sha2::Sha256::digest(scope.key().as_bytes())[..10]);
     let cells_dir = node.cfg.data_dir.join("cells");
     // Remove this cell's directories from earlier activations.
@@ -355,37 +351,47 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
             }
         }
     }
-    let dir = cells_dir.join(format!("{hash}-e{epoch}"));
+    let dir = cells_dir.join(format!("{hash}-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir)?;
-    let db_path = dir.join("db.sqlite");
-    restore_latest(node, scope, epoch, &db_path).await?;
-
-    // celld-ltx's Db must open before any other writer.
-    let db = Db::open(&db_path).map_err(|e| anyhow!("opening replicated db: {e}"))?;
-    let conn = rusqlite::Connection::open(&db_path)?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    match scope {
-        Scope::Actor { .. } => conn.execute_batch(engine::SYSTEM_SCHEMA)?,
-        Scope::Kv { .. } => conn.execute_batch(KV_SCHEMA)?,
-        Scope::D1 { .. } => {}
-        Scope::Queue { .. } => {
-            conn.execute_batch(engine::SYSTEM_SCHEMA)?;
-            conn.execute_batch(crate::queue::SCHEMA)?;
+    let env = HostEnv::new(node.clone(), scope.clone(), dir.clone(), schema(scope));
+    let proto = match protocol::activate(&env, &options(node)).await {
+        Ok(Activated::Local(cell)) => *cell,
+        Ok(Activated::Remote) => {
+            env.unorder();
+            let _ = std::fs::remove_dir_all(&dir);
+            let rec = node.bucket.get_json::<OwnRecord>(&own_key(scope)).await?;
+            let Some((rec, _)) = rec else { bail!("ownership record vanished") };
+            let lease = node.bucket.get_json::<NodeLease>(&crate::node::lease_key(&rec.node)).await?;
+            return match lease {
+                Some((l, _)) if l.session == rec.session && l.expires_ms > now_ms() => Ok(Activation::Remote(l.advertise)),
+                _ => bail!("owner {} is no longer live; retry", rec.node),
+            };
         }
-        Scope::Workflow { .. } => {
-            conn.execute_batch(engine::SYSTEM_SCHEMA)?;
-            conn.execute_batch(crate::workflow::SCHEMA)?;
+        Err(e) => {
+            report_failed_activation(&env, &e);
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
         }
+    };
+    env.unorder();
+    let mut proto = proto;
+    // The schema statements may have written a frame after the opener.
+    for _ in proto.first + 1..=env.captured() {
+        proto.wrote(&env);
     }
-    let mut replica = Replica::new(db, ltx_client(node, scope, epoch));
-    replica.seed_pos(Pos::ZERO);
-    let mut cell = ActiveCell {
+    let conn = env.local.borrow_mut().conn.take().ok_or_else(|| anyhow!("no connection after open"))?;
+    let hydrated = env.local.borrow().paged_vfs.clone().map(|name| {
+        let flag = Arc::new(AtomicBool::new(false));
+        let (f, path) = (flag.clone(), env.local.borrow().db_path.clone());
+        tokio::task::spawn_blocking(move || hydrate(&name, &path, &f));
+        flag
+    });
+    let epoch = proto.epoch;
+    Ok(Activation::Local(Box::new(ActiveCell {
         scope: scope.clone(),
         epoch,
-        own_key: key,
-        own_etag,
-        dir,
-        replica: Some(replica),
+        env,
+        proto,
         kind: match scope {
             Scope::Actor { class, name } => Kind::Actor {
                 class: class.clone(),
@@ -399,36 +405,48 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
             Scope::Workflow { name, .. } => Kind::Workflow { name: name.clone(), conn },
         },
         fenced: false,
-    };
-    // The first sync uploads the whole database: the epoch is self-contained.
-    cell.make_durable(node).await.context("initial snapshot")?;
-    Ok(Activation::Local(Box::new(cell)))
+        untiered: false,
+        frames_since_snapshot: 0,
+        last_gc_ms: now_ms(),
+        hydrated,
+    })))
 }
 
-/// Restore the newest epoch below `epoch` that holds data. An epoch with
-/// objects must restore successfully: falling back past it could lose
-/// acknowledged writes.
-async fn restore_latest(node: &Node, scope: &Scope, epoch: u64, out: &Path) -> Result<()> {
-    let mut epochs: Vec<u64> = node
-        .bucket
-        .list_dirs(&ltx_prefix(scope))
-        .await?
-        .iter()
-        .filter_map(|d| d.trim_end_matches('/').rsplit('/').next()?.strip_prefix('e')?.parse().ok())
-        .filter(|e| *e < epoch)
-        .collect();
-    epochs.sort_unstable_by(|a, b| b.cmp(a));
-    for e in epochs {
-        let prefix = format!("{}e{e}/", ltx_prefix(scope));
-        if node.bucket.list(&prefix).await?.is_empty() {
-            continue;
+/// A paged activation's background fill: fault in every page, then report.
+fn hydrate(name: &str, path: &std::path::Path, done: &AtomicBool) {
+    let mut h = match celld_ltx::paged_vfs::Hydrator::open(name, path) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!("paged hydration could not start: {e}");
+            return;
         }
-        let client = ltx_client(node, scope, e);
-        celld_ltx::restore(&client, out, TXID(0))
-            .await
-            .map_err(|err| anyhow!("restoring {} from epoch {e}: {err}", scope.display()))?;
-        tracing::debug!(scope = %scope.display(), from_epoch = e, epoch, "restored");
-        return Ok(());
+    };
+    loop {
+        match h.step(256) {
+            Ok(p) if p.complete() => {
+                done.store(true, Ordering::SeqCst);
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("paged hydration failed: {e}");
+                return;
+            }
+        }
+    }
+}
+
+/// Capture committed writes and prove them durable (the output gate).
+async fn make_durable(env: &HostEnv, proto: &mut protocol::Cell, frames: &mut u64, untiered: &mut bool) -> Result<()> {
+    let captured = env.capture()?;
+    for _ in captured.clone() {
+        proto.wrote(env);
+        *frames += 1;
+    }
+    let r = proto.make_durable(env).await;
+    env.unorder();
+    if r? == Proof::Fleet {
+        *untiered = true;
     }
     Ok(())
 }
@@ -443,9 +461,53 @@ impl ActiveCell {
         }
     }
 
-    /// Capture, upload, then prove ownership (the output gate).
-    async fn make_durable(&mut self, node: &Node) -> Result<()> {
-        make_durable(&mut self.replica, &self.own_key, self.epoch, node).await
+    /// Capture, then prove durability (the output gate).
+    async fn make_durable(&mut self, _node: &Node) -> Result<()> {
+        make_durable(&self.env, &mut self.proto, &mut self.frames_since_snapshot, &mut self.untiered).await
+    }
+
+    /// Between events: tier fleet-acknowledged frames into the bucket, note
+    /// a finished hydration, compact, and collect superseded epochs.
+    async fn background(&mut self, node: &Arc<Node>) -> Result<()> {
+        if self.fenced {
+            return Ok(());
+        }
+        let r = self.background_inner(node).await;
+        self.env.unorder();
+        if let Err(e) = &r {
+            if protocol::is_fenced(e) {
+                self.fenced = true;
+                return Ok(());
+            }
+        }
+        r
+    }
+
+    async fn background_inner(&mut self, node: &Arc<Node>) -> Result<()> {
+        if self.untiered {
+            self.proto.tier(&self.env).await?;
+            self.untiered = false;
+            self.env
+                .forget(&self.proto.ensemble.followers, self.epoch, self.proto.proven)
+                .await;
+        }
+        if self.hydrated.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
+            self.proto.hydrated(&self.env);
+            self.hydrated = None;
+        }
+        let long_chain = self.proto.first > 1 && self.proto.snapshot.is_none() && !self.proto.paged;
+        if self.frames_since_snapshot >= node.cfg.compact_every || (long_chain && self.frames_since_snapshot > 0) {
+            self.proto.compact(&self.env).await?;
+            self.frames_since_snapshot = 0;
+        }
+        if now_ms() - self.last_gc_ms >= node.cfg.gc_grace.as_millis() as i64 / 2 {
+            self.last_gc_ms = now_ms();
+            let deleted = self.proto.collect(&self.env, node.cfg.gc_grace.as_millis() as u64).await?;
+            if !deleted.is_empty() {
+                tracing::debug!(scope = %self.scope.display(), ?deleted, "epoch GC");
+            }
+        }
+        Ok(())
     }
 
     async fn handle(
@@ -501,14 +563,16 @@ impl ActiveCell {
                 (crate::workflow::event(conn, node, &self.scope, name, event, &chain).await?, Vec::new())
             }
         };
-        let wrote = d1_wrote || engine::total_changes(self.conn()) != before;
+        let _ = (d1_wrote, before);
         if self.fenced {
             // A commit point inside the event could not prove durability.
             return Ok(Reply::Http {
                 resp: HttpResp::text(503, "write not acknowledged: durability was not proven"),
             });
         }
-        if wrote {
+        // Whatever the event committed (including schema changes) shows up
+        // as captured frames.
+        {
             if let Err(e) = self.make_durable(node).await {
                 self.fenced = true;
                 // Never acknowledge (and start nothing): the write may not
@@ -618,10 +682,11 @@ impl ActiveCell {
         let scope_key = self.scope.key();
         let ActiveCell {
             kind,
-            replica,
-            own_key,
-            epoch,
+            env,
+            proto,
             fenced,
+            frames_since_snapshot,
+            untiered,
             ..
         } = self;
         let Kind::Actor { class, name, inst, conn } = kind else { unreachable!() };
@@ -689,7 +754,7 @@ impl ActiveCell {
                     r = &mut fut => break r,
                     // A streamed response's commit point.
                     Some(ack) = drx.recv() => {
-                        let res = make_durable(replica, own_key, *epoch, node).await;
+                        let res = make_durable(env, proto, frames_since_snapshot, untiered).await;
                         if res.is_err() {
                             *fenced = true;
                         }
@@ -769,50 +834,40 @@ impl ActiveCell {
         if let Kind::Actor { inst, .. } = &mut self.kind {
             *inst = None;
         }
-        if let Some(replica) = self.replica.take() {
-            if let Some(db) = replica.into_db() {
-                let _ = db.close();
-            }
-        }
         if release && !self.fenced {
-            let rec = OwnRecord {
-                node: String::new(),
-                session: String::new(),
-                epoch: self.epoch,
-            };
-            match node.bucket.update_json(&self.own_key, &self.own_etag, &rec).await {
-                Ok(Cas::Applied(_)) => {}
-                Ok(Cas::Conflict) => tracing::debug!(scope = %self.scope.display(), "release skipped: record moved"),
-                Err(e) => tracing::warn!(scope = %self.scope.display(), "release failed: {e:#}"),
+            // Idle eviction: every frame into the bucket, then the release.
+            let r = self.proto.release(&self.env).await;
+            self.env.unorder();
+            if let Err(e) = r {
+                tracing::warn!(scope = %self.scope.display(), "release failed: {e:#}");
             }
+        } else if self.fenced {
+            self.env.trace(Step::new(Action::Stop, &node.cfg.node_id));
+        } else {
+            // The node stops without releasing (fenced node, shutdown of a
+            // test fleet): its local state is gone.
+            self.env.trace(Step::new(Action::Crash, &node.cfg.node_id));
+            self.env.trace(Step::new(Action::Restart, &node.cfg.node_id));
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let (db, vfs, dir) = {
+            let mut l = self.env.local.borrow_mut();
+            (l.db.take(), l.paged_vfs.take(), l.dir.clone())
+        };
+        // Connections first, then the replicated db, then the VFS.
+        self.kind = Kind::Kv {
+            conn: match rusqlite::Connection::open_in_memory() {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+        };
+        if let Some(db) = db {
+            let _ = db.close();
+        }
+        if let Some(name) = vfs {
+            let _ = celld_ltx::paged_vfs::unregister_paged_vfs(&name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// Capture, upload, then prove ownership (the output gate).
-async fn make_durable(replica: &mut Option<Replica<ObjectStoreClient>>, own_key: &str, epoch: u64, node: &Node) -> Result<()> {
-    let replica = replica.as_mut().ok_or_else(|| anyhow!("cell closed"))?;
-    replica
-        .db_mut()
-        .expect("db")
-        .sync()
-        .map_err(|e| anyhow!("capture: {e}"))?;
-    replica.sync().await.map_err(|e| anyhow!("upload: {e}"))?;
-    let (rec, _) = node
-        .bucket
-        .get_json::<OwnRecord>(own_key)
-        .await?
-        .ok_or_else(|| anyhow!("ownership record lost"))?;
-    if rec.node != node.cfg.node_id || rec.session != node.session || rec.epoch != epoch {
-        bail!(
-            "ownership moved to {} at epoch {} (this node held epoch {})",
-            rec.node,
-            rec.epoch,
-            epoch
-        );
-    }
-    Ok(())
 }
 
 /// After a failed alarm handler: retry with exponential backoff, at most six
