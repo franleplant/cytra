@@ -25,7 +25,8 @@
 (*                                                                         *)
 (* Code map (crates/rcell-logic/src/fleet.rs, crates/rcell/src/fleet.rs):  *)
 (*   Acquire      activate(): CAS own.json, carry owed recoveries          *)
-(*   Seal/RecoverUpload  recovery: seal a follower, upload its fragment    *)
+(*   Seal         recovery: a follower persists the seal, sends fragment *)
+(*   RecoverUpload upload the fragment read                              *)
 (*   Settle       CAS own.json: clear `rec`, name this epoch's followers   *)
 (*   Restore      restore from the bucket after every owed recovery        *)
 (*   StreamFrame  a follower accepts the next frame (fsync), confirms      *)
@@ -54,12 +55,14 @@ VARIABLES
   flog,     \* [Nodes -> [Epochs -> Nat]]: last frame a follower holds (0: none)
   sealed,   \* [Nodes -> 0..MaxEpoch]: persisted seal mark
   flb,      \* [Nodes -> [Epochs -> Nat]]: base of a follower's fragment
+  got,      \* [Nodes -> set of [epoch, base, end]]: fragments a recovering
+            \* node has read from sealed followers, not yet uploaded
   acked,
   st, ep, upl, first, fbase,
   folOf,    \* the followers a node named for its epoch (its belief)
   conf, owed, up, crashes, writers
 
-vars == <<own, bucket, wlog, flog, flb, sealed, acked, st, ep, upl, first,
+vars == <<own, bucket, wlog, flog, flb, got, sealed, acked, st, ep, upl, first,
           fbase, folOf, conf, owed, up, crashes, writers>>
 
 Mine(n) == own.owner = n /\ own.epoch = ep[n]
@@ -73,6 +76,7 @@ Init ==
   /\ flog = [f \in Nodes |-> [e \in Epochs |-> 0]]
   /\ sealed = [f \in Nodes |-> 0]
   /\ flb = [f \in Nodes |-> [e \in Epochs |-> 0]]
+  /\ got = [n \in Nodes |-> {}]
   /\ folOf = [n \in Nodes |-> {}]
   /\ acked = {}
   /\ st = [n \in Nodes |-> "idle"]
@@ -99,22 +103,31 @@ Acquire(n) ==
   /\ st' = [st EXCEPT ![n] = "recovering"]
   /\ conf' = [conf EXCEPT ![n] = [f \in Nodes |-> 0]]
   /\ writers' = [writers EXCEPT ![own.epoch + 1] = @ \cup {n}]
+  /\ got' = [got EXCEPT ![n] = {}]
   /\ UNCHANGED <<bucket, wlog, flog, sealed, acked, upl, first, fbase, up, crashes, flb, folOf>>
 
-\* Recovery of one owed epoch from one of its followers: seal it (the seal is
-\* persisted before the follower answers), then upload what it holds beyond
-\* the bucket. With BreakNoSeal the read is not a seal.
-Recover(n) ==
-  /\ st[n] = "recovering" /\ up[n]
-  /\ \E r \in owed[n], f \in Nodes :
-       /\ f \in r.fol /\ up[f]
+\* Recovery of one owed epoch, in two requests. Seal: one of the epoch's
+\* followers persists the seal and answers with its fragment (it must be up
+\* to answer). With BreakNoSeal the read is not a seal.
+Seal(n, f) ==
+  /\ st[n] = "recovering" /\ up[n] /\ up[f]
+  /\ \E r \in owed[n] :
+       /\ f \in r.fol
+       /\ r.epoch \notin {g.epoch : g \in got[n]}
        /\ sealed' = IF BreakNoSeal THEN sealed ELSE [sealed EXCEPT ![f] = Max(@, r.epoch)]
-       \* The fragment (flb, flog] extends the bucket only if it is contiguous
-       \* with what the bucket already holds.
-       /\ bucket' = [bucket EXCEPT ![r.epoch] =
-                       IF flb[f][r.epoch] <= @ THEN Max(@, flog[f][r.epoch]) ELSE @]
+       /\ got' = [got EXCEPT ![n] = @ \cup {[epoch |-> r.epoch, base |-> flb[f][r.epoch], end |-> flog[f][r.epoch]]}]
+  /\ UNCHANGED <<own, bucket, wlog, flog, flb, acked, st, ep, upl, first, fbase, conf, owed, up, crashes, writers, folOf>>
+
+\* Upload the fragment read: it extends the bucket only if it is contiguous
+\* with what the bucket already holds. The follower need not be up.
+RecoverUpload(n) ==
+  /\ st[n] = "recovering" /\ up[n]
+  /\ \E g \in got[n], r \in owed[n] :
+       /\ r.epoch = g.epoch
+       /\ bucket' = [bucket EXCEPT ![g.epoch] = IF g.base <= @ THEN Max(@, g.end) ELSE @]
        /\ owed' = [owed EXCEPT ![n] = @ \ {r}]
-  /\ UNCHANGED <<own, wlog, flog, acked, st, ep, upl, first, fbase, conf, up, crashes, writers, flb, folOf>>
+       /\ got' = [got EXCEPT ![n] = @ \ {g}]
+  /\ UNCHANGED <<own, wlog, flog, flb, sealed, acked, st, ep, upl, first, fbase, conf, up, crashes, writers, folOf>>
 
 \* Every owed recovery is in the bucket: clear `rec` and name this epoch's
 \* followers, by CAS. Followers are named before any fleet ack can count.
@@ -126,8 +139,8 @@ Settle(n) ==
             /\ folOf' = [folOf EXCEPT ![n] = fol]
             /\ st' = [st EXCEPT ![n] = "restoring"]
      ELSE /\ st' = [st EXCEPT ![n] = "idle"]
-          /\ UNCHANGED <<own, folOf>>
-  /\ UNCHANGED <<bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb>>
+          /\ UNCHANGED <<own, folOf, got>>
+  /\ UNCHANGED <<bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, got>>
 
 \* Restore the newest epoch below ours that the bucket holds; our epoch's
 \* first object is the snapshot plus a marker at cut + 1.
@@ -144,7 +157,7 @@ Restore(n) ==
         /\ fbase' = [fbase EXCEPT ![n] = Len(log) + 1]
         /\ upl' = [upl EXCEPT ![n] = 0]
   /\ st' = [st EXCEPT ![n] = "opening"]
-  /\ UNCHANGED <<own, bucket, flog, sealed, acked, ep, conf, owed, up, crashes, writers, flb, folOf>>
+  /\ UNCHANGED <<own, bucket, flog, sealed, acked, ep, conf, owed, up, crashes, writers, flb, folOf, got>>
 
 \* The first upload is the whole image through the marker; later ones add
 \* one frame. Unconditional, into our epoch.
@@ -154,18 +167,18 @@ Upload(n) ==
   /\ LET to == IF upl[n] = 0 THEN first[n] ELSE upl[n] + 1
      IN /\ upl' = [upl EXCEPT ![n] = to]
         /\ bucket' = [bucket EXCEPT ![ep[n]] = Max(@, to)]
-  /\ UNCHANGED <<own, wlog, flog, sealed, acked, st, ep, first, fbase, conf, owed, up, crashes, writers, flb, folOf>>
+  /\ UNCHANGED <<own, wlog, flog, sealed, acked, st, ep, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got>>
 
 ProveOpen(n) ==
   /\ st[n] = "opening" /\ up[n] /\ upl[n] >= first[n]
   /\ st' = [st EXCEPT ![n] = IF Mine(n) THEN "active" ELSE "idle"]
-  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got>>
 
 Write(n) ==
   /\ st[n] = "active" /\ up[n]
   /\ Len(wlog[ep[n]]) < MaxTxid
   /\ wlog' = [wlog EXCEPT ![ep[n]] = Append(@, <<ep[n], Len(@) + 1>>)]
-  /\ UNCHANGED <<own, bucket, flog, sealed, acked, st, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf>>
+  /\ UNCHANGED <<own, bucket, flog, sealed, acked, st, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got>>
 
 \* The bucket proof.
 Prove(n) ==
@@ -175,7 +188,7 @@ Prove(n) ==
           /\ UNCHANGED st
      ELSE /\ st' = [st EXCEPT ![n] = "idle"]
           /\ UNCHANGED acked
-  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got>>
 
 \* The owner streams the next frame to one of its followers, which appends
 \* it (fsync) only if the epoch is above its seal mark. A follower's fragment
@@ -190,7 +203,7 @@ StreamFrame(n, f) ==
         /\ flog' = [flog EXCEPT ![f][e] = have + 1]
         /\ flb' = [flb EXCEPT ![f][e] = IF flog[f][e] = 0 THEN fbase[n] ELSE @]
         /\ conf' = [conf EXCEPT ![n][f] = have + 1]
-  /\ UNCHANGED <<own, bucket, wlog, sealed, acked, st, ep, upl, first, fbase, owed, up, crashes, writers, folOf>>
+  /\ UNCHANGED <<own, bucket, wlog, sealed, acked, st, ep, upl, first, fbase, owed, up, crashes, writers, folOf, got>>
 
 \* The fleet proof. Write-all: every follower the owner named confirmed the
 \* frame. The owner acts on its belief; safety comes from seal marks and lost
@@ -203,13 +216,13 @@ FleetAck(n) ==
          reach == IF BreakAckOne THEN Highest(confs) ELSE Lowest(confs)
      IN /\ reach > first[n]
         /\ acked' = acked \cup {wlog[ep[n]][i] : i \in first[n]..reach}
-  /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, st, ep, upl, first, fbase, folOf, conf, owed, up, crashes, writers>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, st, ep, upl, first, fbase, folOf, conf, owed, up, crashes, writers, got>>
 
-\* Replace the followers (one died, say): first every local frame is in the
-\* bucket and proven, then a CAS names the new followers, whose fragments
-\* start at the bucket's end.
+\* Replace the followers (one died, or none were live at activation): first
+\* every local frame is in the bucket and proven, then a CAS names the new
+\* followers, whose fragments start at the bucket's end.
 Reconfigure(n) ==
-  /\ st[n] = "active" /\ up[n] /\ folOf[n] # {}
+  /\ st[n] = "active" /\ up[n]
   /\ BreakReconfTier \/ (upl[n] = Len(wlog[ep[n]]) /\ bucket[ep[n]] >= Len(wlog[ep[n]]))
   /\ IF Mine(n)
      THEN \E fol \in FolChoices(n) :
@@ -220,8 +233,8 @@ Reconfigure(n) ==
             /\ conf' = [conf EXCEPT ![n] = [f \in Nodes |-> 0]]
             /\ UNCHANGED st
      ELSE /\ st' = [st EXCEPT ![n] = "idle"]
-          /\ UNCHANGED <<own, folOf, fbase, conf>>
-  /\ UNCHANGED <<bucket, wlog, flog, flb, sealed, acked, ep, upl, first, owed, up, crashes, writers>>
+          /\ UNCHANGED <<own, folOf, fbase, conf, got>>
+  /\ UNCHANGED <<bucket, wlog, flog, flb, sealed, acked, ep, upl, first, owed, up, crashes, writers, got>>
 
 \* Idle eviction: everything uploaded, then release by CAS. The bucket holds
 \* every frame, so the record names no followers.
@@ -231,7 +244,7 @@ Release(n) ==
   /\ own' = IF Mine(n) THEN [own EXCEPT !.owner = None, !.fol = {}] ELSE own
   /\ st' = [st EXCEPT ![n] = "idle"]
   /\ folOf' = [folOf EXCEPT ![n] = {}]
-  /\ UNCHANGED <<bucket, wlog, flog, flb, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers>>
+  /\ UNCHANGED <<bucket, wlog, flog, flb, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, got>>
 
 \* A process dies: its local state is gone, its disk (follower fragments and
 \* seal marks) survives. It may come back later.
@@ -241,19 +254,20 @@ Crash(n) ==
   /\ st' = [st EXCEPT ![n] = "idle"]
   /\ folOf' = [folOf EXCEPT ![n] = {}]
   /\ owed' = [owed EXCEPT ![n] = {}]
+  /\ got' = [got EXCEPT ![n] = {}]
   /\ crashes' = crashes + 1
   /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, acked, ep, upl, first, fbase, conf, writers>>
 Restart(n) ==
   /\ ~up[n]
   /\ up' = [up EXCEPT ![n] = TRUE]
-  /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, acked, st, ep, upl, first, fbase, folOf, conf, owed, crashes, writers>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, acked, st, ep, upl, first, fbase, folOf, conf, owed, crashes, writers, got>>
 
 Next ==
   \/ \E n \in Nodes :
-       \/ Acquire(n) \/ Recover(n) \/ Settle(n) \/ Restore(n) \/ Upload(n)
+       \/ Acquire(n) \/ RecoverUpload(n) \/ Settle(n) \/ Restore(n) \/ Upload(n)
        \/ ProveOpen(n) \/ Write(n) \/ Prove(n) \/ FleetAck(n)
        \/ Reconfigure(n) \/ Release(n) \/ Crash(n) \/ Restart(n)
-  \/ \E n, f \in Nodes : StreamFrame(n, f)
+  \/ \E n, f \in Nodes : StreamFrame(n, f) \/ Seal(n, f)
 
 Spec == Init /\ [][Next]_vars
 

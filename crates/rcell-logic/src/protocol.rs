@@ -3,7 +3,7 @@
 //! | step | spec action |
 //! | --- | --- |
 //! | [`activate`]: CAS own.json to a new epoch | `Acquire` |
-//! | seal one follower per owed epoch, upload its fragment | `Recover` |
+//! | seal one follower per owed epoch, upload its fragment | `Seal`, `RecoverUpload` |
 //! | CAS own.json: clear owed recoveries, name followers | `Settle` |
 //! | restore along the chain, open the epoch | `Restore` |
 //! | upload the opener, re-read own.json | `Upload`, `ProveOpen` |
@@ -47,13 +47,25 @@ impl Default for Options {
 }
 
 /// The cell lost ownership or durability: it must stop without
-/// acknowledging anything more.
+/// acknowledging anything more. `stage` is the step that found out.
 #[derive(Debug)]
-pub struct Fenced(pub String);
+pub struct Fenced {
+    pub stage: Stage,
+    pub why: String,
+}
+
+/// Where a cell learned it was deposed (the spec action that fenced it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Settle,
+    ProveOpen,
+    Prove,
+    Reconfigure,
+}
 
 impl std::fmt::Display for Fenced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "fenced: {}", self.0)
+        write!(f, "fenced at {:?}: {}", self.stage, self.why)
     }
 }
 impl std::error::Error for Fenced {}
@@ -86,12 +98,17 @@ pub struct Cell {
     pub snapshot: Option<Txid>,
 }
 
-fn fenced<T>(why: impl Into<String>) -> Result<T> {
-    Err(anyhow!(Fenced(why.into())))
+fn fenced<T>(stage: Stage, why: impl Into<String>) -> Result<T> {
+    Err(anyhow!(Fenced { stage, why: why.into() }))
 }
 
 pub fn is_fenced(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Fenced>().is_some()
+}
+
+/// The stage a fence happened at, if `e` is one.
+pub fn fenced_at(e: &anyhow::Error) -> Option<Stage> {
+    e.downcast_ref::<Fenced>().map(|f| f.stage)
 }
 
 /// Acquire, recover, settle, restore, open, prove the opener.
@@ -135,6 +152,7 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
         let mut done = false;
         for f in &owed.fol {
             let Ok(frag) = env.seal(f, owed.epoch, !m.recover_without_seal).await else { continue };
+            env.trace(Step::new(Action::Seal { follower: f.clone() }, &me.node));
             if let Some(frag) = frag {
                 let end = env.epoch_end(owed.epoch).await?;
                 env.recover(f, owed.epoch, frag, end).await?;
@@ -162,7 +180,10 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
     let settled = ownership::settle(&own, followers);
     let etag = match env.own_update(&etag, &settled).await? {
         Cas::Applied(etag) => etag,
-        Cas::Conflict => return fenced("own.json moved before the activation settled"),
+        Cas::Conflict => {
+            env.trace(Step::new(Action::Settle, &me.node));
+            return fenced(Stage::Settle, "own.json moved before the activation settled");
+        }
     };
     env.trace(Step::new(Action::Settle, &me.node).own(&settled));
 
@@ -204,7 +225,7 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
         Some((o, _)) if o.names(&me, epoch) => {}
         _ => {
             env.trace(Step::new(Action::ProveOpen, &me.node));
-            return fenced("own.json moved before the activation proof");
+            return fenced(Stage::ProveOpen, "own.json moved before the activation proof");
         }
     }
     cell.proven = cell.uploaded;
@@ -248,7 +269,7 @@ impl Cell {
         let mine = matches!(env.own_get().await?, Some((o, _)) if o.names(&me, self.epoch));
         if !mine && !env.mutations().skip_ack_reread {
             env.trace(Step::new(Action::Prove, &me.node));
-            return fenced("own.json moved: the bucket proof failed");
+            return fenced(Stage::Prove, "own.json moved: the bucket proof failed");
         }
         let from = self.first;
         self.proven = self.uploaded;
@@ -279,6 +300,10 @@ impl Cell {
                     // this write. The bucket proof still can.
                     _ => return Ok(None),
                 }
+            }
+            if env.mutations().ack_one_follower {
+                // The broken variant: one follower holding it is enough.
+                return Ok(Some((ens, to)));
             }
         }
         let reach = ens.reach(env.mutations()).unwrap_or(ens.base);
@@ -346,15 +371,20 @@ impl Cell {
         if self.paged {
             return Ok(());
         }
-        // The snapshot covers exactly what is uploaded.
-        self.tier(env).await?;
+        // The snapshot covers exactly what is uploaded, and the tier's proof
+        // is a second fence: a deposed cell stops here before it snapshots.
+        // (The mutation removes both guards.)
+        if !env.mutations().skip_prune_reread {
+            self.tier(env).await?;
+        }
         let me = env.me().clone();
         let snap = env.snapshot(self.epoch).await?;
         env.trace(Step::new(Action::CompactUpload, &me.node));
         let mine = matches!(env.own_get().await?, Some((o, _)) if o.names(&me, self.epoch));
         env.trace(Step::new(Action::CompactCheck, &me.node));
         if !mine && !env.mutations().skip_prune_reread {
-            return fenced("own.json moved before pruning");
+            // Deposed: prune nothing. The next proof fences the cell.
+            return Ok(());
         }
         env.prune(self.epoch, snap).await?;
         self.snapshot = Some(snap);
@@ -383,7 +413,8 @@ impl Cell {
         let mine = matches!(env.own_get().await?, Some((o, _)) if o.names(&me, self.epoch));
         env.trace(Step::new(Action::GCCheck, &me.node));
         if !mine && !env.mutations().skip_gc_reread {
-            return fenced("own.json moved before epoch GC");
+            // Deposed: delete nothing. The next proof fences the cell.
+            return Ok(vec![]);
         }
         for e in &delete {
             env.delete_epoch(*e).await?;
@@ -424,7 +455,10 @@ impl Cell {
                 env.trace(Step::new(Action::Reconfigure, &me.node).own(&self.own));
                 Ok(())
             }
-            Cas::Conflict => fenced("own.json moved before reconfiguring followers"),
+            Cas::Conflict => {
+                env.trace(Step::new(Action::Reconfigure, &me.node));
+                fenced(Stage::Reconfigure, "own.json moved before reconfiguring followers")
+            }
         }
     }
 

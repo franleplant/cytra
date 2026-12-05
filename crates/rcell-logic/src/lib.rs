@@ -87,7 +87,8 @@ pub struct Mutations {
     pub skip_ack_reread: bool,
     /// Epoch GC deletes without re-reading own.json.
     pub skip_gc_reread: bool,
-    /// Compaction prunes without re-reading own.json.
+    /// Compaction snapshots without first proving its uploads, and prunes
+    /// without re-reading own.json (both of its fences).
     pub skip_prune_reread: bool,
     /// A fleet ack when any one follower holds the frame.
     pub ack_one_follower: bool,

@@ -48,6 +48,7 @@ pub enum Action {
     Stop,
     Crash,
     // FleetDurability only.
+    Seal { follower: String },
     Recover,
     Settle,
     StreamFrame { follower: String },
@@ -75,7 +76,8 @@ impl Action {
             Action::Release => "Release",
             Action::Stop => "Stop",
             Action::Crash => "Crash",
-            Action::Recover => "Recover",
+            Action::Seal { .. } => "Seal",
+            Action::Recover => "RecoverUpload",
             Action::Settle => "Settle",
             Action::StreamFrame { .. } => "StreamFrame",
             Action::FleetAck => "FleetAck",
@@ -87,7 +89,9 @@ impl Action {
     fn in_spec(&self, spec: Spec) -> bool {
         use Action::*;
         match spec {
-            Spec::CellPersistence => !matches!(self, Recover | Settle | StreamFrame { .. } | FleetAck | Reconfigure | Restart),
+            Spec::CellPersistence => {
+                !matches!(self, Seal { .. } | Recover | Settle | StreamFrame { .. } | FleetAck | Reconfigure | Restart)
+            }
             Spec::FleetDurability => !matches!(
                 self,
                 CompactUpload | CompactCheck | CompactPrune | Hydrate | GCList | GCCheck | GCDelete | Stop
@@ -144,7 +148,7 @@ impl Step {
             return None;
         }
         let mut params = vec![Value::String(self.node.clone())];
-        if let Action::StreamFrame { follower } = &self.action {
+        if let Action::StreamFrame { follower } | Action::Seal { follower } = &self.action {
             params.push(Value::String(follower.clone()));
         }
         let mut state = Map::new();
