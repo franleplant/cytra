@@ -385,11 +385,28 @@ enum Plan {
     NotFound,
 }
 
+/// A `_redirects` destination with the request's query (`?...`, or empty)
+/// carried over, as Cloudflare does: a destination with a query of its own
+/// keeps it instead. A fragment stays last.
+fn keep_query(location: String, query: &str) -> String {
+    if query.len() <= 1 {
+        return location;
+    }
+    let (before, fragment) = location.split_at(location.find('#').unwrap_or(location.len()));
+    match before.split_once('?') {
+        Some((_, own)) if !own.is_empty() => location,
+        Some((path, _)) => format!("{path}{query}{fragment}"),
+        None => format!("{before}{query}{fragment}"),
+    }
+}
+
 fn plan(cfg: &AssetsConfig, m: &AssetManifest, req: &HttpReq, host: Option<&str>, caller: Caller) -> Plan {
     let (path, query) = split_url(&req.url);
     // `_redirects` runs first, whether or not a file matches the path.
     let (lookup, rewritten) = match rules::redirect(&m.redirects, host, &path) {
-        Some(Redirected::Location { status, location }) => return Plan::Redirect { status, location },
+        Some(Redirected::Location { status, location }) => {
+            return Plan::Redirect { status, location: keep_query(location, &query) }
+        }
         Some(Redirected::Rewrite(to)) => (to, true),
         None => (path, false),
     };
@@ -636,14 +653,29 @@ mod tests {
         };
         let req = |url: &str| HttpReq { method: "GET".into(), url: url.into(), headers: vec![], body: vec![] };
         let p = |url: &str| plan(&cfg, &m, &req(url), None, Caller::Public);
-        // A redirect wins although /about.html exists.
-        assert_eq!(p("/about?x=1"), Plan::Redirect { status: 301, location: "/index.html".into() });
+        // A redirect wins although /about.html exists, and keeps the
+        // request's query (Cloudflare's asset worker does).
+        assert_eq!(p("/about?x=1"), Plan::Redirect { status: 301, location: "/index.html?x=1".into() });
+        assert_eq!(p("/about"), Plan::Redirect { status: 301, location: "/index.html".into() });
         // A 200 rewrite goes through html_handling to the file.
         assert_eq!(p("/u/ana"), Plan::Serve { path: "/people/ana.html".into(), status: 200 });
         // A rewrite to a missing asset gets the not-found page.
         assert_eq!(p("/gone/x"), Plan::Serve { path: "/404.html".into(), status: 404 });
         // No rule: the usual routing (a non-navigation miss is the worker's).
         assert_eq!(p("/nope"), Plan::Pass);
+    }
+
+    #[test]
+    fn redirects_keep_the_query_unless_the_destination_has_one() {
+        let k = |l: &str, q: &str| keep_query(l.to_string(), q);
+        assert_eq!(k("/new", "?a=1"), "/new?a=1");
+        assert_eq!(k("/new", ""), "/new");
+        assert_eq!(k("/new", "?"), "/new");
+        assert_eq!(k("/new?b=2", "?a=1"), "/new?b=2");
+        assert_eq!(k("/new?", "?a=1"), "/new?a=1");
+        assert_eq!(k("/new#top", "?a=1"), "/new?a=1#top");
+        assert_eq!(k("/new?b=2#top", "?a=1"), "/new?b=2#top");
+        assert_eq!(k("https://example.com/x", "?a=1"), "https://example.com/x?a=1");
     }
 
     #[test]

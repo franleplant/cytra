@@ -466,7 +466,7 @@ fn header_name(name: &str) -> Result<String> {
 
 /// Apply every rule matching the request (`host`, decoded `path`) to a
 /// response's headers. The first rule that sets a header replaces the
-/// default value; later ones append to it.
+/// default value; later ones append to it (`Set-Cookie` is repeated).
 pub fn apply_headers(rules: &[HeaderRule], host: Option<&str>, path: &str, headers: &mut Vec<(String, String)>) {
     let mut touched: Vec<String> = Vec::new();
     for rule in rules {

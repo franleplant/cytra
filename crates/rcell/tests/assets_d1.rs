@@ -200,6 +200,11 @@ async fn headers_and_redirects_files() {
         assert_eq!((r.status, r.header("location")), (status, Some(to)), "{from}");
         assert_eq!(r.header("x-content-type-options"), None, "{from}: headers apply to assets only");
     }
+    // The request's query string is carried over, as on Cloudflare.
+    for (from, to) in [("/home?ref=mail", "/?ref=mail"), ("/source?a=1&b", "https://example.com/rcell?a=1&b")] {
+        let r = send("GET", &n, from, &[], "").await;
+        assert_eq!(r.header("location"), Some(to), "{from}");
+    }
     // Captures are encoded again: a decoded `?`, `#` or CR LF stays in the
     // path (CR LF in a Location or header used to fail the response).
     for (from, to) in [("/blog/a%3Fb%23c", "/docs/a%3Fb%23c"), ("/blog/a%0D%0Ab", "/docs/a%0D%0Ab")] {

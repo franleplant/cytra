@@ -355,7 +355,11 @@ https://:tenant.example.com/*
 
 Redirects run before the file lookup, even when a file matches. Status 301,
 302 (the default), 303, 307 and 308 answer with the destination as
-`Location` (the request's query string is not appended); 200 serves the asset
+`Location`, carrying the request's query string over unless the destination
+has a query of its own (`/home /` sends `/home?ref=x` to `/?ref=x`), as
+Cloudflare's asset worker does (its documentation does not state this; the
+behaviour is in `workers-shared/asset-worker`, and celld drops the query);
+200 serves the asset
 at a local destination under the original URL, and a missing destination gets
 `not_found_handling`. Every matching `_headers` rule applies, in file order,
 to asset responses (including 304s and not-found fallbacks, matched against
