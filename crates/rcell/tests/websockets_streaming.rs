@@ -222,34 +222,39 @@ async fn owner_failover_keeps_sockets_open() {
     let b = fleet.node("b", |_| {}).await;
     let c = fleet.node("c", |_| {}).await;
 
-    // c owns the room; the clients are on a and b.
+    // Placement chooses the room's owner; the clients are on the other two
+    // nodes.
     assert_eq!(json(&c, "/room/f/members").await, serde_json::json!([]));
     let scope = Scope::actor("Room", "f");
-    assert!(c.node.resident().contains(&scope));
     let before = fleet.owner(&scope).await.unwrap();
-    let mut alice = connect(&a, "f", "alice").await;
-    let mut bob = connect(&b, "f", "bob").await;
+    let nodes = [&a, &b, &c];
+    let owner = *nodes.iter().find(|n| n.node.cfg.node_id == before.node).unwrap();
+    let edges: Vec<&Running> = nodes.iter().copied().filter(|n| n.node.cfg.node_id != before.node).collect();
+    assert!(owner.node.resident().contains(&scope));
+    let mut alice = connect(edges[0], "f", "alice").await;
+    let mut bob = connect(edges[1], "f", "bob").await;
     send(&mut alice, "one").await;
     assert_eq!(recv(&mut alice).await, "alice: one");
     assert_eq!(recv(&mut bob).await, "alice: one");
 
     // The owner dies. The sockets stay open on their edges; the next
-    // message waits out c's lease and reaches the new owner.
-    c.node.fence("test crash");
+    // message waits out the owner's lease and reaches the new owner.
+    owner.node.fence("test crash");
     send(&mut bob, "two").await;
     assert_eq!(recv(&mut bob).await, "bob: two");
     assert_eq!(recv(&mut alice).await, "bob: two");
     let after = fleet.owner(&scope).await.unwrap();
-    assert!(after.node == "a" || after.node == "b", "new owner {}", after.node);
+    assert!(edges.iter().any(|n| n.node.cfg.node_id == after.node), "new owner {}", after.node);
     assert!(after.epoch > before.epoch);
 
     // Connection metadata moved with the actor's database.
     send(&mut alice, "whoami").await;
     let who: serde_json::Value = serde_json::from_str(&recv(&mut alice).await).unwrap();
     assert_eq!(who["user"], "alice");
-    assert_eq!(json(&a, "/room/f/members").await, serde_json::json!(["alice", "bob"]));
-    a.node.shutdown().await;
-    b.node.shutdown().await;
+    assert_eq!(json(edges[0], "/room/f/members").await, serde_json::json!(["alice", "bob"]));
+    for n in edges {
+        n.node.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -258,9 +263,14 @@ async fn edge_node_death_closes_its_sockets_and_tells_the_actor() {
     let a = fleet.node("a", |_| {}).await;
     let b = fleet.node("b", |_| {}).await;
 
-    // bob's upgrade activates the room on b; alice's edge is a.
+    // Placement chooses the room's owner (b below); bob's edge is the
+    // owner, alice's the other node (a below).
+    assert_eq!(json(&a, "/room/e/members").await, serde_json::json!([]));
+    let scope = Scope::actor("Room", "e");
+    let owner = fleet.owner(&scope).await.unwrap().node;
+    let (a, b) = if owner == "b" { (a, b) } else { (b, a) };
+    assert!(b.node.resident().contains(&scope));
     let mut bob = connect(&b, "e", "bob").await;
-    assert!(b.node.resident().contains(&Scope::actor("Room", "e")));
     let mut alice = connect(&a, "e", "alice").await;
     send(&mut alice, "x").await;
     assert_eq!(recv(&mut bob).await, "alice: x");
