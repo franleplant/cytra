@@ -26,6 +26,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How long past a lease's expiry a takeover waits (clock disagreement
+/// between nodes). Reads served by a deposed owner are bounded by its lease
+/// plus this; acknowledged writes never depend on it.
+pub const LEASE_GUARD_MS: i64 = 1_000;
+
 pub fn own_key(scope: &Scope) -> String {
     format!("cells/{}/own.json", scope.key())
 }
@@ -174,16 +179,20 @@ impl HostEnv {
             .map_err(|e| anyhow!("reading local frame {txid}: {e}"))
     }
 
+    /// A follower's address: from the node's peer view (refreshed every
+    /// tick, no bucket request), else from its lease record. Liveness is not
+    /// judged here: the follower's own answer (or silence) is the judgement,
+    /// so the fleet proof keeps working while the bucket does not.
     async fn peer_addr(&self, node: &str) -> Result<String> {
+        if let Some(a) = self.node.peer_addr(node) {
+            return Ok(a);
+        }
         let (lease, _) = self
             .node
             .bucket
             .get_json::<NodeLease>(&lease_key(node))
             .await?
             .ok_or_else(|| anyhow!("node {node} has no lease"))?;
-        if lease.expires_ms <= now_ms() {
-            anyhow::bail!("node {node}'s lease expired");
-        }
         Ok(lease.advertise)
     }
 
@@ -243,7 +252,9 @@ impl Env for HostEnv {
 
     async fn owner_live(&self, own: &Own) -> Result<bool> {
         let lease = self.node.bucket.get_json::<NodeLease>(&lease_key(&own.node)).await?;
-        Ok(matches!(lease, Some((l, _)) if l.session == own.session && l.expires_ms > now_ms()))
+        // A guard band past the expiry: the owner stops serving at its own
+        // expiry, and the two clocks may disagree by up to this much.
+        Ok(matches!(lease, Some((l, _)) if l.session == own.session && l.expires_ms + LEASE_GUARD_MS > now_ms()))
     }
 
     async fn any_data(&self) -> Result<bool> {
@@ -485,6 +496,7 @@ impl Env for HostEnv {
         let req = FrameReq {
             cell: self.scope.key(),
             owner: self.me.node.clone(),
+            owner_session: self.me.session.clone(),
             epoch,
             base,
             txid,

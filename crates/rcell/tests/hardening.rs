@@ -85,7 +85,9 @@ async fn a_host_call_cannot_outlive_the_event_deadline() {
     for _ in 0..20 {
         let (s, body) = post(&n, "/counter/d/inc").await;
         if s == 200 {
-            assert_eq!(body, "1");
+            // An attempt the worker gave up on may still have run in the
+            // actor, so the count may be past 1.
+            assert!(body.parse::<i64>().unwrap() >= 1, "{body}");
             return;
         }
         last = body;

@@ -26,6 +26,9 @@ pub struct FollowerStore {
 pub struct FrameReq {
     pub cell: String,
     pub owner: String,
+    /// The owner's node session (binds the fragment to this incarnation).
+    #[serde(default)]
+    pub owner_session: String,
     pub epoch: Epoch,
     pub base: Txid,
     pub txid: Txid,
@@ -97,9 +100,20 @@ impl FollowerStore {
     }
 
     fn save(&self, cell: &str, st: &FollowerCell) -> Result<()> {
+        self.ensure_dir(cell)?;
         let dir = self.dir(cell);
-        std::fs::create_dir_all(&dir)?;
         write_durable(&dir.join("state.json"), &serde_json::to_vec(st)?)?;
+        Ok(())
+    }
+
+    /// The cell's directory, its entry in the root durable before use (a
+    /// power cut must not lose a directory whose files were fsynced).
+    fn ensure_dir(&self, cell: &str) -> Result<()> {
+        let dir = self.dir(cell);
+        if !dir.exists() {
+            std::fs::create_dir_all(&dir)?;
+            fsync_dir(&self.root)?;
+        }
         Ok(())
     }
 
@@ -113,11 +127,10 @@ impl FollowerStore {
         let _g = self.lock.lock().unwrap();
         let mut st = self.load(&r.cell)?;
         let mut probe = st.clone();
-        let res = probe.accept(r.epoch, r.base, r.txid);
+        let res = probe.accept(r.epoch, rcell_logic::fleet::owner_of(&r.owner_session), r.base, r.txid);
         if let Ok(a) = &res {
             if a.appended {
-                let dir = self.dir(&r.cell);
-                std::fs::create_dir_all(&dir)?;
+                self.ensure_dir(&r.cell)?;
                 write_durable(&self.frame_path(&r.cell, r.epoch, r.txid), &r.data).context("writing frame")?;
                 st = probe;
                 self.save(&r.cell, &st)?;
@@ -146,23 +159,29 @@ impl FollowerStore {
         }
     }
 
-    /// Drop frames the bucket holds. The fragment keeps its end, so later
-    /// frames still continue it; a recovery then finds nothing to upload
-    /// below the bucket's end, which is correct.
+    /// Drop frames the bucket holds: the fragment of `epoch` now starts at
+    /// `through` (persisted, so later calls only delete new frames), and the
+    /// cell's older epochs are covered by the bucket once a newer owner proves
+    /// its own frames (that owner settled every owed recovery first).
     pub fn forget(&self, r: &ForgetReq) -> Result<()> {
         let _g = self.lock.lock().unwrap();
-        let st = self.load(&r.cell)?;
-        let Some(f) = st.fragments.get(&r.epoch) else { return Ok(()) };
-        for t in f.base + 1..=r.through.min(f.end) {
-            let _ = std::fs::remove_file(self.frame_path(&r.cell, r.epoch, t));
+        let mut st = self.load(&r.cell)?;
+        let freed = st.advance(r.epoch, r.through);
+        let older: Vec<(Epoch, Fragment)> = st.fragments.range(..r.epoch).map(|(e, f)| (*e, *f)).collect();
+        if freed.is_none() && older.is_empty() {
+            return Ok(());
         }
-        // Older epochs of this cell are covered by the bucket too once a
-        // newer owner proves its own frames.
-        for (e, frag) in &st.fragments {
-            if *e < r.epoch {
-                for t in frag.base + 1..=frag.end {
-                    let _ = std::fs::remove_file(self.frame_path(&r.cell, *e, t));
-                }
+        st.forget_through(r.epoch.saturating_sub(1));
+        // State first: a crash after it leaves only unreferenced files.
+        self.save(&r.cell, &st)?;
+        if let Some((from, to)) = freed {
+            for t in from + 1..=to {
+                let _ = std::fs::remove_file(self.frame_path(&r.cell, r.epoch, t));
+            }
+        }
+        for (e, frag) in older {
+            for t in frag.base + 1..=frag.end {
+                let _ = std::fs::remove_file(self.frame_path(&r.cell, e, t));
             }
         }
         Ok(())
@@ -179,6 +198,7 @@ mod tests {
         let req = |txid| FrameReq {
             cell: "actor/C/x".into(),
             owner: "a".into(),
+            owner_session: "s".into(),
             epoch: 3,
             base: 10,
             txid,
@@ -195,5 +215,32 @@ mod tests {
         assert!(matches!(s.append(&req(13)).unwrap(), Err(Refusal::Sealed { .. })));
         let got = s.fetch(&FetchReq { cell: "actor/C/x".into(), epoch: 3, txid: 12 }).unwrap();
         assert_eq!(got, Some(vec![12u8; 8]));
+    }
+
+    #[test]
+    fn forget_advances_the_fragment_and_deletes_each_frame_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FollowerStore::new(dir.path().into()).unwrap();
+        let req = |epoch, txid| FrameReq {
+            cell: "c".into(),
+            owner: "a".into(),
+            owner_session: "s".into(),
+            epoch,
+            base: 0,
+            txid,
+            data: vec![1],
+        };
+        for t in 1..=4 {
+            assert!(s.append(&req(2, t)).unwrap().is_ok());
+        }
+        s.forget(&ForgetReq { cell: "c".into(), epoch: 2, through: 3 }).unwrap();
+        let fetch = |e, t| s.fetch(&FetchReq { cell: "c".into(), epoch: e, txid: t }).unwrap();
+        assert!(fetch(2, 3).is_none() && fetch(2, 4).is_some());
+        assert_eq!(s.load("c").unwrap().fragments[&2], Fragment { base: 3, end: 4 });
+        // A newer epoch's owner proving frames drops the older epoch.
+        assert!(s.append(&req(3, 1)).unwrap().is_ok());
+        s.forget(&ForgetReq { cell: "c".into(), epoch: 3, through: 1 }).unwrap();
+        assert!(fetch(2, 4).is_none());
+        assert!(!s.load("c").unwrap().fragments.contains_key(&2));
     }
 }

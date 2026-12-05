@@ -279,12 +279,11 @@ pub async fn admin_dispatch(bucket: &Bucket, database: &str, op: D1Op) -> Result
         if lease.expires_ms <= now_ms() {
             continue;
         }
-        let ts = now_ms().to_string();
-        let sig = crate::node::sign(&secret, &ts, ADMIN_PATH, &body);
-        let sent = http
-            .post(format!("http://{}{ADMIN_PATH}", lease.advertise))
-            .header("x-rcell-ts", &ts)
-            .header("x-rcell-sig", sig)
+        let mut rb = http.post(format!("http://{}{ADMIN_PATH}", lease.advertise));
+        for (k, v) in crate::node::signed_headers(&secret, &lease.advertise, ADMIN_PATH, &body) {
+            rb = rb.header(k, v);
+        }
+        let sent = rb
             .header("content-type", "application/json")
             .body(body.clone())
             .send()
