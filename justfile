@@ -1,8 +1,32 @@
 # Run everything inside the Nix dev shell: `nix develop` (or direnv).
 
-# All tests: local-s3 conformance, LTX replication contract, fleet end-to-end.
+# All tests: unit, deterministic simulation, local-s3 conformance, fleet
+# end-to-end, protocol end-to-end (including spec trace conformance).
 test:
     cargo test --workspace
+
+# Every verification layer, in order (see docs/verification.md).
+verify: specs test dst conform fuzz-smoke
+
+# TLA+: model-check every configuration against its pinned verdict.
+specs:
+    specs/check.sh
+
+# Deterministic simulation soak: SEEDS seeds per configuration.
+dst SEEDS="20000":
+    RCELL_DST_SEEDS={{SEEDS}} cargo test --release -p rcell-sim
+
+# Simulator traces checked against the specs with everystate conform.
+conform SEEDS="50":
+    scripts/conform-sim.sh {{SEEDS}}
+
+# One fuzz target for SECS seconds (nightly; runs in the fuzz shell).
+fuzz TARGET SECS="300":
+    cd fuzz && nix develop ..#fuzz -c cargo fuzz run -O {{TARGET}} -- -max_total_time={{SECS}}
+
+# Every fuzz target for a minute.
+fuzz-smoke:
+    for t in follower_cell ltx_decode local_s3_model protocol_sim; do just fuzz $t 60; done
 
 # Build the example components.
 example:
@@ -22,4 +46,4 @@ s3:
     cargo run -p local-s3 -- --data .local-s3 --listen 127.0.0.1:9000 --bucket fleet
 
 lint:
-    cargo clippy --workspace --all-targets
+    cargo clippy --workspace --all-targets -- -D warnings

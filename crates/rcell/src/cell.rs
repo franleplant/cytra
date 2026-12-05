@@ -324,6 +324,9 @@ pub(crate) struct ActiveCell {
     fenced: bool,
     /// The fleet acknowledged frames the bucket does not hold yet.
     untiered: bool,
+    /// Writes in a row the fleet could not prove (a follower stopped
+    /// answering): past a few, the cell replaces dead followers.
+    fleet_misses: u32,
     frames_since_snapshot: u64,
     last_gc_ms: i64,
     /// Set by the background fill of a paged activation.
@@ -454,6 +457,7 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
         },
         fenced: false,
         untiered: false,
+        fleet_misses: 0,
         frames_since_snapshot: 0,
         last_gc_ms: now_ms(),
         hydrated,
@@ -487,18 +491,20 @@ fn hydrate(name: &str, path: &std::path::Path, done: &AtomicBool) {
 }
 
 /// Capture committed writes and prove them durable (the output gate).
-async fn make_durable(env: &HostEnv, proto: &mut protocol::Cell, frames: &mut u64, untiered: &mut bool) -> Result<()> {
+async fn make_durable(env: &HostEnv, proto: &mut protocol::Cell, frames: &mut u64, untiered: &mut bool) -> Result<Proof> {
     let captured = env.capture()?;
-    for _ in captured.clone() {
+    let wrote = !captured.is_empty();
+    for _ in captured {
         proto.wrote(env);
         *frames += 1;
     }
     let r = proto.make_durable(env).await;
     env.unorder();
-    if r? == Proof::Fleet {
+    let proof = r?;
+    if proof == Proof::Fleet {
         *untiered = true;
     }
-    Ok(())
+    Ok(if wrote { proof } else { Proof::Fleet })
 }
 
 impl ActiveCell {
@@ -513,7 +519,11 @@ impl ActiveCell {
 
     /// Capture, then prove durability (the output gate).
     async fn make_durable(&mut self, _node: &Node) -> Result<()> {
-        make_durable(&self.env, &mut self.proto, &mut self.frames_since_snapshot, &mut self.untiered).await
+        let proof = make_durable(&self.env, &mut self.proto, &mut self.frames_since_snapshot, &mut self.untiered).await?;
+        if !self.proto.ensemble.followers.is_empty() {
+            self.fleet_misses = if proof == Proof::Bucket { self.fleet_misses + 1 } else { 0 };
+        }
+        Ok(())
     }
 
     /// Between events: tier fleet-acknowledged frames into the bucket, note
@@ -540,6 +550,18 @@ impl ActiveCell {
             self.env
                 .forget(&self.proto.ensemble.followers, self.epoch, self.proto.proven)
                 .await;
+        }
+        if self.fleet_misses >= 3 {
+            // A follower stopped answering: replace the dead ones (after
+            // every frame is proven in the bucket; Cell::reconfigure).
+            self.fleet_misses = 0;
+            let live = self.env.live_nodes().await.unwrap_or_default();
+            let dead: Vec<String> =
+                self.proto.ensemble.followers.iter().filter(|f| !live.contains(f)).cloned().collect();
+            if !dead.is_empty() {
+                tracing::info!(scope = %self.scope.display(), ?dead, "replacing followers that stopped answering");
+                self.proto.reconfigure(&self.env, &dead, node.cfg.followers).await?;
+            }
         }
         if self.hydrated.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
             self.proto.hydrated(&self.env);
@@ -806,7 +828,7 @@ impl ActiveCell {
                     r = &mut fut => break r,
                     // A commit point: a streamed response, or an outbound call.
                     Some(ack) = drx.recv() => {
-                        let res = make_durable(env, proto, frames_since_snapshot, untiered).await;
+                        let res = make_durable(env, proto, frames_since_snapshot, untiered).await.map(|_| ());
                         if res.is_err() {
                             *fenced = true;
                         }
@@ -982,7 +1004,7 @@ fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pi
                     tokio::select! {
                         r = &mut fut => break r,
                         Some(ack) = drx.recv() => {
-                            let res = make_durable(ctx.env, ctx.proto, ctx.frames, ctx.untiered).await;
+                            let res = make_durable(ctx.env, ctx.proto, ctx.frames, ctx.untiered).await.map(|_| ());
                             if res.is_err() {
                                 *ctx.fenced = true;
                             }

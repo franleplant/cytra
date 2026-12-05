@@ -359,21 +359,24 @@ async fn workflow_survives_owner_failover_without_rerunning_steps() {
         wf_status(&a, "f1").await["status"] == "waiting"
     })
     .await;
-    assert_eq!(fleet.owner(&scope).await.unwrap().node, "a");
-    assert_eq!(counter(&a, "f1:create-user").await, 1);
+    // Placement chose the owner; crash it and resume on the other node.
+    let owner = fleet.owner(&scope).await.unwrap().node;
+    let (dead, alive) = if owner == "a" { (&a, &b) } else { (&b, &a) };
+    assert_eq!(counter(alive, "f1:create-user").await, 1);
 
-    // a crashes mid-run. b picks the wake hint up, takes the instance over
-    // after a's lease expires, and resumes it from the stored results.
-    a.node.fence("test crash");
-    eventually("complete on b", Duration::from_secs(40), async || {
-        wf_status(&b, "f1").await["status"] == "complete"
+    // The owner crashes mid-run. The other node picks the wake hint up,
+    // takes the instance over after the lease expires, and resumes it from
+    // the stored results.
+    dead.node.fence("test crash");
+    eventually("complete on the other node", Duration::from_secs(40), async || {
+        wf_status(alive, "f1").await["status"] == "complete"
     })
     .await;
-    assert_eq!(fleet.owner(&scope).await.unwrap().node, "b");
-    assert_eq!(counter(&b, "f1:create-user").await, 1, "a finished step ran again");
-    assert_eq!(counter(&b, "f1:send-email").await, 1);
-    assert_eq!(wf_status(&b, "f1").await["output"]["user"], "user-fay");
-    b.node.shutdown().await;
+    assert_eq!(fleet.owner(&scope).await.unwrap().node, alive.node.cfg.node_id);
+    assert_eq!(counter(alive, "f1:create-user").await, 1, "a finished step ran again");
+    assert_eq!(counter(alive, "f1:send-email").await, 1);
+    assert_eq!(wf_status(alive, "f1").await["output"]["user"], "user-fay");
+    alive.node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

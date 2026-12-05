@@ -23,7 +23,8 @@ check() { # name spec flags...
   "$SIM" --seeds "$SEEDS" --steps 800 --trace-dir "$OUT/$name" "$@" >/dev/null
   local ok=0 bad=0
   for t in "$OUT/$name"/*."$ext".jsonl; do
-    if "$ES" conform -trace "$t" -config "specs/conform/$spec.cfg" "specs/$spec.tla" >"$t.out" 2>&1; then
+    # -stutter: a re-upload of a frame that already landed changes nothing.
+    if "$ES" conform -stutter -trace "$t" -config "specs/conform/$spec.cfg" "specs/$spec.tla" >"$t.out" 2>&1; then
       ok=$((ok + 1))
     else
       bad=$((bad + 1)); fail=1

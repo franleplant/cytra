@@ -274,3 +274,34 @@ async fn rebalancing_moves_idle_cells_to_a_less_loaded_node() {
     }
     assert!(!b.node.resident().is_empty(), "b took over some cells");
 }
+
+/// When a follower dies, writes fall back to the bucket proof, and the
+/// owner names a live replacement (after proving every frame in the bucket).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_follower_is_replaced() {
+    let fleet = Fleet::new(&[]).await;
+    let nodes = [
+        fleet.node("a", |_| {}).await,
+        fleet.node("b", |_| {}).await,
+        fleet.node("c", |_| {}).await,
+    ];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let scope = Scope::actor("Counter", "f");
+    assert_eq!(post(&nodes[0], "/counter/f/inc").await.1, "1");
+    let rec = fleet.owner(&scope).await.unwrap();
+    let dead = rec.fol[0].clone();
+    let by_name = |n: &str| nodes.iter().find(|r| r.node.cfg.node_id == n).unwrap();
+    by_name(&dead).node.fence("test: the follower dies");
+    let owner = by_name(&rec.node);
+    let mut n = 1;
+    eventually("a live follower replaces the dead one", Duration::from_secs(30), async || {
+        n += 1;
+        assert_eq!(post(owner, "/counter/f/inc").await.1, n.to_string());
+        let now = fleet.owner(&scope).await.unwrap();
+        !now.fol.is_empty() && !now.fol.contains(&dead)
+    })
+    .await;
+    let rec = fleet.owner(&scope).await.unwrap();
+    assert_eq!(rec.node, owner.node.cfg.node_id);
+    assert_eq!(value(&get(owner, "/counter/f").await.1), n);
+}

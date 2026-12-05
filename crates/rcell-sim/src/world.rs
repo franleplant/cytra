@@ -359,6 +359,8 @@ struct SimEnv {
     i: usize,
     me: Me,
     epoch: RefCell<Epoch>,
+    /// The last upload re-sent a frame that had already landed.
+    reupload: std::cell::Cell<bool>,
 }
 
 impl SimEnv {
@@ -375,6 +377,7 @@ impl SimEnv {
             i,
             me,
             epoch: RefCell::new(0),
+            reupload: std::cell::Cell::new(false),
         }
     }
 
@@ -431,7 +434,10 @@ impl Env for SimEnv {
     fn now_ms(&self) -> u64 {
         now()
     }
-    fn trace(&self, step: Step) {
+    fn trace(&self, mut step: Step) {
+        if step.action == Action::Upload && self.reupload.replace(false) {
+            step.stutter = true;
+        }
         self.w.borrow_mut().emit(step, true, true);
     }
 
@@ -548,7 +554,8 @@ impl Env for SimEnv {
         {
             let mut w = self.w.borrow_mut();
             let o = w.epochs.entry(epoch).or_default();
-            o.l0.insert(txid);
+            // A frame whose earlier upload landed (its answer was lost).
+            self.reupload.set(!o.l0.insert(txid));
             o.newest_ms = now();
         }
         self.lost(Some(Action::Upload))

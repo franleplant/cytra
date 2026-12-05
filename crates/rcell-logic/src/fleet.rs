@@ -64,6 +64,12 @@ impl FollowerCell {
             return Err(Refusal::Sealed { sealed_to: self.sealed_to });
         }
         let f = self.fragments.entry(epoch).or_insert(Fragment { base, end: base });
+        // A base above what this follower holds restarts the fragment there:
+        // the owner proved everything up to it in the bucket (it reconfigured
+        // its followers), so nothing below needs resending.
+        if base > f.end {
+            *f = Fragment { base, end: base };
+        }
         if txid <= f.end {
             return Ok(Accepted { end: f.end, appended: false });
         }
@@ -155,6 +161,15 @@ mod tests {
         assert_eq!(f.accept(3, 10, 12), Err(Refusal::Sealed { sealed_to: 3 }));
         assert_eq!(f.accept(2, 0, 1), Err(Refusal::Sealed { sealed_to: 3 }));
         assert_eq!(f.accept(4, 20, 21).map(|a| a.end), Ok(21));
+    }
+
+    #[test]
+    fn a_higher_base_restarts_the_fragment() {
+        let mut f = FollowerCell::default();
+        assert!(f.accept(3, 9, 10).is_ok());
+        // The owner reconfigured: everything through 15 is in the bucket.
+        assert_eq!(f.accept(3, 15, 16), Ok(Accepted { end: 16, appended: true }));
+        assert_eq!(f.fragments[&3], Fragment { base: 15, end: 16 });
     }
 
     #[test]

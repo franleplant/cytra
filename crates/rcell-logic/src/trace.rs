@@ -116,6 +116,10 @@ pub struct Step {
     /// Durable prefix length per epoch (FleetDurability's `bucket`;
     /// simulator only).
     pub bucket: Option<Vec<(Epoch, Txid)>>,
+    /// The step changed nothing a spec tracks (an idempotent re-upload of a
+    /// frame that already landed): rendered as a state snapshot without an
+    /// action, for `everystate conform -stutter`.
+    pub stutter: bool,
 }
 
 impl Step {
@@ -128,6 +132,7 @@ impl Step {
             acked: None,
             prefixes: None,
             bucket: None,
+            stutter: false,
         }
     }
 
@@ -183,6 +188,9 @@ impl Step {
                     state.insert("bucket".into(), Value::Object(m));
                 }
             }
+        }
+        if self.stutter {
+            return Some(json!({ "state": state }));
         }
         let mut line = json!({ "action": self.action.name(), "params": params });
         if !state.is_empty() {

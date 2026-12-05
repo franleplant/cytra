@@ -82,9 +82,9 @@ engine-independent and hard to get right: LTX replication.
 | V8 isolate per cell, 128 MB heap | wasmtime instance per resident actor, 128 MB memory limit, epoch deadline |
 | Durable Object class | `impl Actor` + `app!` (`crates/rcell-sdk`) |
 | `ctx.storage.sql`, KV API, alarms | `storage::sql`, `storage::get/put/...`, `storage::set_alarm` |
-| Input/output gates | one SQLite transaction per event; reply gated on a bucket proof (`cell.rs`) |
+| Input/output gates | one SQLite transaction per event, split at outbound calls; reply gated on the fleet or bucket proof (`cell.rs`, `engine.rs`) |
 | `cells/<cell>/own.json`, epochs | same key, same CAS/epoch rules (`cell.rs::activate`) |
-| `cells/<cell>/ltx/e<epoch>/` | same, via vendored `celld-ltx` (`Replica`, `restore`) |
+| `cells/<cell>/ltx/e<epoch>/` | same, via vendored `celld-ltx` (`EpochChain`, paged VFS, continuation markers) |
 | node lease + `SELF-FENCE`, exit 3 | same (`node.rs::lease_loop`, `Node::fence`) |
 | storage self-test | same four writes + ranged read (`bucket.rs::self_test`), on start and in `rcell diagnose` |
 | `fleet/peer-auth.json` HMAC | same file, HMAC-SHA256 over ts + path + body (`node.rs::sign`) |
@@ -128,27 +128,35 @@ same storage self-test every node runs. `rcell dev` embeds it, `rcell s3` runs
 it standalone for multi-process fleets, and production points `--endpoint` at
 R2, AWS S3, or any store that passes the self-test.
 
+## How rcell closes celld's protocol features
+
+| celld | rcell |
+| --- | --- |
+| fleet durability: follower ensemble, write-all, seal marks, recovery gate | per-cell followers named in own.json (`fol`), owed recoveries (`recs`), `FollowerCell` seal marks fsynced on the follower, fleet proof raced with the bucket proof (`rcell_logic::fleet`, `crates/rcell/src/follower.rs`) |
+| epoch chains, continuation markers, paged restore | celld-ltx's `EpochChain`, `seed_continuation` and paged VFS; pages fault in through a dedicated client, hydration in the background (`replica.rs`) |
+| epoch GC (`logic/epoch_gc.rs`) | adapted as `rcell_logic::gc`, run after compaction |
+| input and output gates | outbound calls are output points; re-entrant calls run inside the waiting event (`rcell_logic::reentry`) |
+| placement, pressure, rebalance | `rcell_logic::placement`: rendezvous with two choices, LRU shedding over resident and memory limits, idle-cell handoff |
+| TLA+, deterministic simulation, fault injection | TLA+ specs checked with everystate, `rcell-sim`, trace conformance of simulator and node runs, fuzzing ([verification.md](verification.md)) |
+
 ## What rcell does not do yet
 
 These are honest gaps relative to celld, roughly in order of importance:
 
-1. **Fleet durability mode.** rcell implements the bucket proof only. Every
-   write costs an LTX upload plus an ownership read before it is
-   acknowledged. celld's follower ensemble (fsync on 1-2 peers, node log,
-   takeover recovery gate) is not implemented.
-2. **Restore cost.** Each activation restores the newest epoch in full and
-   uploads a full snapshot into its new epoch. celld chains epochs and pages
-   large databases in on demand. rcell is fine for small or medium actors; a
-   multi-GB actor makes activation slow.
-3. **Epoch GC.** Old `e<epoch>/` prefixes are never deleted.
-4. **Input/output gate interleaving.** An event keeps its transaction open
-   across outbound calls (`actor_fetch`, KV, `http_fetch`), and re-entrant
-   call cycles are refused. Cloudflare and celld allow re-entrancy. The R2
-   mutation gate is also absent: an R2 write inside an event lands before the
-   event's SQLite commit is durable.
-5. **Placement.** No rebalancing, memory-pressure shedding, or resident-cell
-   limit. Ownership goes to whichever node first receives traffic for a cell.
-6. **Platform surface.** No containers, dynamic workers, or outbound
+1. **Fleet durability granularity.** celld streams one write-ahead log per
+   node to its followers; rcell keeps one ensemble per cell epoch. A
+   follower that stops answering makes writes fall back to the bucket proof
+   until the owner replaces it (after three such writes, once its lease has
+   lapsed). Fleet-acknowledged frames are tiered into the bucket between
+   events, so a cell's next event waits for that upload: the fleet proof
+   cuts the latency of an acknowledgement, not a cell's write throughput.
+2. **Re-entrancy fidelity.** A re-entrant call runs on a second instance of
+   the actor: it shares the database, not the first instance's in-memory
+   fields (a component instance cannot be re-entered). Nesting is limited
+   to four levels.
+3. **Placement inputs.** Memory pressure counts actors' linear memory, not
+   the process's resident set; placement does not yet weigh restore cost.
+4. **Platform surface.** No containers, dynamic workers, or outbound
    WebSocket client (a worker or actor cannot dial a WebSocket server).
    Static assets have no `_headers` / `_redirects` files, no `Range`
    requests, no route-pattern form of `run_worker_first`, and no asset-only
@@ -159,12 +167,12 @@ These are honest gaps relative to celld, roughly in order of importance:
    `waitForEvent`/`sendEvent`, `restart`, `createBatch`, per-step timeouts,
    retention, and instance deletion; a step that exhausts its retries errors
    the instance instead of returning the error to `run`.
-7. **Operations.** No OTLP telemetry, no waker lease (every node scans
+5. **Operations.** No OTLP telemetry, no waker lease (every node scans
    `wake/`), no GC of `cron/` claims, no GCS or Azure backends, and no replay
    protection on peer requests beyond the 60 s clock window.
-
-The WIT contract and the cell model were designed so these can be added
-without changing how actors are written.
+6. **Verification scope.** No long-running fleet lab against real S3 (celld
+   qualifies releases on one); see [verification.md](verification.md) for
+   what the model and the simulator abstract.
 
 ## WebSockets and streamed bodies: semantics and limits
 

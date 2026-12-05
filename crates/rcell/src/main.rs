@@ -65,6 +65,8 @@ enum Cmd {
         idle_evict_s: u64,
         #[arg(long, env = "RCELL_TICK_MS", default_value_t = 1000)]
         tick_ms: u64,
+        #[command(flatten)]
+        protocol: ProtocolArgs,
     },
     /// Run an application locally: an embedded S3 server, one node, and a
     /// rebuild + redeploy on every source change. No cloud, no Docker.
@@ -188,6 +190,48 @@ enum WorkflowsOp {
     },
 }
 
+/// The coordination protocol's knobs (see docs/verification.md).
+#[derive(clap::Args)]
+struct ProtocolArgs {
+    /// Followers per cell epoch for fleet durability (0: bucket proof only).
+    #[arg(long, env = "RCELL_FOLLOWERS", default_value_t = 1)]
+    followers: usize,
+    /// Restore paged (pages fault in on demand) above this many MiB.
+    #[arg(long, env = "RCELL_PAGED_RESTORE_MB", default_value_t = 64)]
+    paged_restore_mb: u64,
+    /// Snapshot a cell after this many frames.
+    #[arg(long, env = "RCELL_COMPACT_EVERY", default_value_t = 512)]
+    compact_every: u64,
+    /// Epoch GC leaves epochs younger than this many seconds.
+    #[arg(long, env = "RCELL_GC_GRACE_S", default_value_t = 60)]
+    gc_grace_s: u64,
+    /// Most resident cells (0: unlimited); the least recently used are shed.
+    #[arg(long, env = "RCELL_MAX_RESIDENT", default_value_t = 0)]
+    max_resident: usize,
+    /// Most MiB of actor memory (0: unlimited).
+    #[arg(long, env = "RCELL_MAX_MEMORY_MB", default_value_t = 0)]
+    max_memory_mb: u64,
+    /// Do not hand idle cells to less loaded nodes.
+    #[arg(long)]
+    no_rebalance: bool,
+    /// Write spec traces of every protocol step here (everystate conform).
+    #[arg(long, env = "RCELL_TRACE_DIR")]
+    trace_dir: Option<PathBuf>,
+}
+
+impl ProtocolArgs {
+    fn apply(&self, cfg: &mut NodeConfig) {
+        cfg.followers = self.followers;
+        cfg.paged_restore_bytes = self.paged_restore_mb << 20;
+        cfg.compact_every = self.compact_every;
+        cfg.gc_grace = Duration::from_secs(self.gc_grace_s);
+        cfg.max_resident = self.max_resident;
+        cfg.max_memory = self.max_memory_mb << 20;
+        cfg.rebalance = !self.no_rebalance;
+        cfg.trace_dir = self.trace_dir.clone();
+    }
+}
+
 #[derive(Subcommand)]
 enum R2Op {
     Put {
@@ -232,6 +276,7 @@ async fn main() -> Result<()> {
             ttl_ms,
             idle_evict_s,
             tick_ms,
+            protocol,
         } => {
             let node_id = node_id.unwrap_or_else(default_node_id);
             let mut cfg = NodeConfig::new(node_id, data_dir);
@@ -239,6 +284,7 @@ async fn main() -> Result<()> {
             cfg.ttl = Duration::from_millis(ttl_ms);
             cfg.idle_evict = Duration::from_secs(idle_evict_s);
             cfg.tick = Duration::from_millis(tick_ms);
+            protocol.apply(&mut cfg);
             let running = rcell::start_node(cfg, bucket.open()?, Engine::new()?, listen, internal_listen).await?;
             eprintln!(
                 "rcell node {} serving http://{} (internal {})",
