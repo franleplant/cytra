@@ -361,13 +361,16 @@ pub(crate) struct ActiveCell {
     fenced: bool,
     /// The fleet acknowledged frames the bucket does not hold yet.
     untiered: bool,
+    /// A wake hint that failed to publish: the alarm to publish (retried in
+    /// `background`; activation sets it to reconcile the hints).
+    wake_dirty: Option<Option<i64>>,
     /// Writes in a row the fleet could not prove (a follower stopped
     /// answering): past a few, the cell replaces dead followers.
     fleet_misses: u32,
     frames_since_snapshot: u64,
     last_gc_ms: i64,
-    /// Set by the background fill of a paged activation.
-    hydrated: Option<Arc<AtomicBool>>,
+    /// The background fill of a paged activation.
+    hydrated: Option<Hydration>,
     reentry_rx: mpsc::Receiver<CellMsg>,
 }
 
@@ -450,13 +453,19 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
             let rec = node.bucket.get_json::<OwnRecord>(&own_key(scope)).await?;
             let Some((rec, _)) = rec else { bail!("ownership record vanished") };
             let lease = node.bucket.get_json::<NodeLease>(&crate::node::lease_key(&rec.node)).await?;
+            // The protocol judged the owner live (within the lease guard
+            // band). Forward there; if it is gone, the forward fails and the
+            // dispatch retries until a takeover is allowed.
             return match lease {
-                Some((l, _)) if l.session == rec.session && l.expires_ms > now_ms() => Ok(Activation::Remote(l.advertise)),
+                Some((l, _)) if l.session == rec.session => Ok(Activation::Remote(l.advertise)),
                 _ => bail!("owner {} is no longer live; retry", rec.node),
             };
         }
         Err(e) => {
             report_failed_activation(&env, &e);
+            if let Some(name) = env.local.borrow_mut().paged_vfs.take() {
+                let _ = celld_ltx::paged_vfs::unregister_paged_vfs(&name);
+            }
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
@@ -468,12 +477,18 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
         proto.wrote(&env);
     }
     let conn = env.local.borrow_mut().conn.take().ok_or_else(|| anyhow!("no connection after open"))?;
-    let hydrated = env.local.borrow().paged_vfs.clone().map(|name| {
-        let flag = Arc::new(AtomicBool::new(false));
-        let (f, path) = (flag.clone(), env.local.borrow().db_path.clone());
-        tokio::task::spawn_blocking(move || hydrate(&name, &path, &f));
-        flag
-    });
+    // Reconcile the wake hints with the stored alarm (a hint that failed to
+    // publish before a crash is published now).
+    let wake_dirty = match scope {
+        Scope::Kv { .. } | Scope::D1 { .. } => None,
+        _ => Some(engine::read_alarm(&conn)?.map(|a| a.0)),
+    };
+    let hydrated = env
+        .local
+        .borrow()
+        .paged_vfs
+        .clone()
+        .map(|name| Hydration::start(name, env.local.borrow().db_path.clone()));
     let epoch = proto.epoch;
     Ok(Activation::Local(Box::new(ActiveCell {
         scope: scope.clone(),
@@ -495,6 +510,7 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
         fenced: false,
         untiered: false,
         fleet_misses: 0,
+        wake_dirty,
         frames_since_snapshot: 0,
         last_gc_ms: now_ms(),
         hydrated,
@@ -503,28 +519,53 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
     })))
 }
 
-/// A paged activation's background fill: fault in every page, then report.
-fn hydrate(name: &str, path: &std::path::Path, done: &AtomicBool) {
+/// The background fill of a paged activation.
+pub(crate) struct Hydration {
+    /// 0 running, 1 complete, 2 failed (restarted by `background`).
+    state: Arc<std::sync::atomic::AtomicU8>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Hydration {
+    fn start(name: String, path: std::path::PathBuf) -> Self {
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (st, c) = (state.clone(), cancel.clone());
+        tokio::task::spawn_blocking(move || {
+            let r = hydrate(&name, &path, &c);
+            st.store(if r { 1 } else { 2 }, Ordering::SeqCst);
+        });
+        Hydration { state, cancel }
+    }
+}
+
+impl Drop for Hydration {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Fault in every page; true when complete. Stops when cancelled (the cell
+/// stopped) or on an error.
+fn hydrate(name: &str, path: &std::path::Path, cancel: &AtomicBool) -> bool {
     let mut h = match celld_ltx::paged_vfs::Hydrator::open(name, path) {
         Ok(h) => h,
         Err(e) => {
             tracing::warn!("paged hydration could not start: {e}");
-            return;
+            return false;
         }
     };
-    loop {
+    while !cancel.load(Ordering::SeqCst) {
         match h.step(256) {
-            Ok(p) if p.complete() => {
-                done.store(true, Ordering::SeqCst);
-                return;
-            }
+            Ok(p) if p.complete() => return true,
             Ok(_) => {}
             Err(e) => {
-                tracing::warn!("paged hydration failed: {e}");
-                return;
+                tracing::warn!("paged hydration failed (will retry): {e}");
+                return false;
             }
         }
     }
+    false
 }
 
 /// Capture committed writes and prove them durable (the output gate).
@@ -600,11 +641,28 @@ impl ActiveCell {
                 self.proto.reconfigure(&self.env, &dead, node.cfg.followers).await?;
             }
         }
-        if self.hydrated.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
-            self.proto.hydrated(&self.env);
-            self.hydrated = None;
+        match self.hydrated.as_ref().map(|h| h.state.load(Ordering::SeqCst)) {
+            Some(1) => {
+                self.proto.hydrated(&self.env);
+                self.hydrated = None;
+            }
+            Some(2) => {
+                // A failed fill (a fault that could not be read) restarts.
+                let (name, path) = {
+                    let l = self.env.local.borrow();
+                    (l.paged_vfs.clone(), l.db_path.clone())
+                };
+                self.hydrated = name.map(|n| Hydration::start(n, path));
+            }
+            _ => {}
         }
-        let long_chain = self.proto.first > 1 && self.proto.snapshot.is_none() && !self.proto.paged;
+        if let Some(alarm) = self.wake_dirty {
+            publish_wake(node.bucket.clone(), self.scope.clone(), self.epoch, alarm).await?;
+            self.wake_dirty = None;
+        }
+        // A snapshot after a long chain (restores read every span); a short
+        // chain is compacted by the ordinary frame count.
+        let long_chain = self.proto.chain_len > 4 && self.proto.snapshot.is_none() && !self.proto.paged;
         if self.frames_since_snapshot >= node.cfg.compact_every || (long_chain && self.frames_since_snapshot > 0) {
             self.proto.compact(&self.env).await?;
             self.frames_since_snapshot = 0;
@@ -646,6 +704,17 @@ impl ActiveCell {
         let is_actor = matches!(self.kind, Kind::Actor { .. });
         let is_alarm = matches!(event, Event::Alarm);
         let alarm_before = if has_alarm { engine::read_alarm(self.conn())? } else { None };
+        // A write that cannot be proven durable is never acknowledged: an
+        // HTTP request gets a 503, any other event (KV, D1, queue, workflow,
+        // RPC) an error its caller cannot mistake for success.
+        let is_fetch = matches!(event, Event::Fetch { .. });
+        let not_acked = |why: String| {
+            if is_fetch {
+                Reply::Http { resp: HttpResp::text(503, why) }
+            } else {
+                Reply::Error { message: why }
+            }
+        };
         let mut effects = Vec::new();
         let mut d1_wrote = false;
         let (reply, outbox) = match &mut self.kind {
@@ -675,9 +744,7 @@ impl ActiveCell {
         let _ = (d1_wrote, before);
         if self.fenced {
             // A commit point inside the event could not prove durability.
-            return Ok(Reply::Http {
-                resp: HttpResp::text(503, "write not acknowledged: durability was not proven"),
-            });
+            return Ok(not_acked("write not acknowledged: durability was not proven".into()));
         }
         // Whatever the event committed (including schema changes) shows up
         // as captured frames.
@@ -686,9 +753,7 @@ impl ActiveCell {
                 self.fenced = true;
                 // Never acknowledge (and start nothing): the write may not
                 // survive.
-                return Ok(Reply::Http {
-                    resp: HttpResp::text(503, format!("write not acknowledged: {e:#}")),
-                });
+                return Ok(not_acked(format!("write not acknowledged: {e:#}")));
             }
         }
         if has_alarm {
@@ -697,7 +762,14 @@ impl ActiveCell {
             // Service cells reconcile their hints on every alarm event, as an
             // actor does for a stale one.
             if changed || (is_alarm && !is_actor) {
-                self.publish_wake(node, alarm_after).await?;
+                // A failed hint must not lose the alarm: retried between
+                // events (the alarm itself is already durable).
+                if let Err(e) = self.publish_wake(node, alarm_after).await {
+                    tracing::warn!(scope = %self.scope.display(), "wake hint not published, will retry: {e:#}");
+                    self.wake_dirty = Some(alarm_after);
+                } else {
+                    self.wake_dirty = None;
+                }
             }
             if !is_actor && (changed || is_alarm) && alarm_after.is_some_and(|at| at <= now_ms()) {
                 effects.push(Effect::Kick);
@@ -805,6 +877,9 @@ impl ActiveCell {
         let c = instance.store.data().conn.as_ref().expect("conn");
         c.execute_batch("BEGIN IMMEDIATE")?;
         let txn_changes = engine::total_changes(c);
+        // The alarm being fired, kept so a failed handler can re-arm it even
+        // after an output point committed the clear below.
+        let fired = if is_alarm { engine::read_alarm(c)? } else { None };
         if is_alarm {
             // As on Cloudflare, the alarm is cleared before the handler runs;
             // the handler may set a new one.
@@ -930,7 +1005,7 @@ impl ActiveCell {
                 c.execute_batch("ROLLBACK")?;
             }
             if is_alarm {
-                retry_alarm(c)?;
+                retry_alarm(c, fired)?;
             }
             if let Event::WsClose { conn: id, .. } = &event {
                 c.execute("DELETE FROM _rcell_ws WHERE conn = ?", [id])?;
@@ -966,7 +1041,17 @@ impl ActiveCell {
             // activation reports them (`stale_clients`).
             node.ws.close_clients(&self.scope, 1001, "actor stopped");
         }
+        // Stop the background fill before the VFS goes away.
+        self.hydrated = None;
         if release && !self.fenced {
+            // Collect superseded epochs while the cell still owns its record
+            // (an intermittently active cell would otherwise never reach the
+            // GC period while resident).
+            let r = self.proto.collect(&self.env, node.cfg.gc_grace.as_millis() as u64).await;
+            self.env.unorder();
+            if let Err(e) = r {
+                tracing::debug!(scope = %self.scope.display(), "epoch GC before release: {e:#}");
+            }
             // Idle eviction: every frame into the bucket, then the release.
             let r = self.proto.release(&self.env).await;
             self.env.unorder();
@@ -1021,7 +1106,7 @@ struct Reentry<'a> {
 /// call out and be re-entered, up to the admission depth.
 fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'b>> {
     Box::pin(async move {
-        let CellMsg::Event { event, chain, reply, .. } = msg else { return };
+        let CellMsg::Event { event, chain, body, reply } = msg else { return };
         let out: Result<Reply> = async {
             let conn = ctx.env.open_connection()?;
             let mut inst = ctx.app.instantiate(engine::HostState::actor(ctx.node, conn)).await?;
@@ -1037,6 +1122,7 @@ fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pi
                 st.ev = EventCtx {
                     durability: Some(dtx),
                     txn_changes,
+                    request_body: body,
                     ..Default::default()
                 };
             }
@@ -1074,6 +1160,12 @@ fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pi
                 }
             }
             make_durable(ctx.env, ctx.proto, ctx.frames, ctx.untiered).await.inspect_err(|_| *ctx.fenced = true)?;
+            // The output gate is open: release the event's WebSocket output
+            // (a failed event's output is dropped, like its writes).
+            let ev = std::mem::take(&mut inst.store.data_mut().ev);
+            if ok {
+                ctx.node.ws_flush(&Scope::actor(ctx.class, ctx.name), ev.ws_outbox);
+            }
             Ok(match result {
                 Ok(r) => r,
                 Err(trap) => Reply::Error {
@@ -1091,15 +1183,24 @@ fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pi
 
 /// After a failed alarm handler: retry with exponential backoff, at most six
 /// times, as Cloudflare does.
-fn retry_alarm(c: &rusqlite::Connection) -> Result<()> {
-    let Some((_, retries)) = engine::read_alarm(c)? else { return Ok(()) };
+fn retry_alarm(c: &rusqlite::Connection, fired: Option<(i64, i64)>) -> Result<()> {
+    let Some((fired_at, fired_retries)) = fired else { return Ok(()) };
+    let retries = match engine::read_alarm(c)? {
+        // The rollback restored the fired alarm.
+        Some((at, retries)) if at == fired_at => retries,
+        // A committed segment of the handler set a new alarm: keep it.
+        Some(_) => return Ok(()),
+        // An output point committed the clear before the handler failed.
+        None => fired_retries,
+    };
     if retries >= 6 {
         c.execute("DELETE FROM _rcell_alarm WHERE id = 1", [])?;
     } else {
         let at = now_ms() + 1000 * (1i64 << retries);
         c.execute(
-            "UPDATE _rcell_alarm SET at_ms = ?, retries = retries + 1 WHERE id = 1",
-            [at],
+            "INSERT INTO _rcell_alarm(id, at_ms, retries) VALUES (1, ?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, retries = excluded.retries",
+            rusqlite::params![at, retries + 1],
         )?;
     }
     Ok(())

@@ -11,7 +11,7 @@ use crate::bucket::Bucket;
 use crate::node::Node;
 use crate::types::{now_ms, D1Meta, D1Op, D1Result, D1Statement, Event, NodeLease, Reply, Scope, SqlVal};
 use anyhow::{anyhow, bail, Context, Result};
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::hooks::{AuthContext, Authorization};
 use rusqlite::types::{Value as SqlV, ValueRef};
 use rusqlite::Connection;
 use std::path::Path;
@@ -96,42 +96,8 @@ fn in_transaction<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T,
     }
 }
 
-/// Statements application SQL may not contain: the host owns the
-/// transaction and the journal, and a database cannot reach other files.
-fn authorize(ctx: AuthContext<'_>) -> Authorization {
-    use AuthAction::*;
-    let reserved = |t: &str| t.starts_with("_litestream_");
-    let denied = match ctx.action {
-        Transaction { .. } | Savepoint { .. } | Attach { .. } | Detach { .. } => true,
-        CreateTempIndex { .. } | CreateTempTable { .. } | CreateTempTrigger { .. } | CreateTempView { .. } => true,
-        Function { function_name } => function_name.eq_ignore_ascii_case("load_extension"),
-        Pragma { pragma_name, .. } => matches!(
-            pragma_name.to_ascii_lowercase().as_str(),
-            "journal_mode" | "locking_mode" | "synchronous" | "wal_checkpoint" | "wal_autocheckpoint" | "writable_schema"
-        ),
-        Read { table_name, .. }
-        | Insert { table_name }
-        | Update { table_name, .. }
-        | Delete { table_name }
-        | CreateTable { table_name, .. }
-        | DropTable { table_name, .. }
-        | AlterTable { table_name, .. } => reserved(table_name),
-        _ => false,
-    };
-    if denied {
-        Authorization::Deny
-    } else {
-        Authorization::Allow
-    }
-}
-
 fn sql_error(e: rusqlite::Error) -> String {
-    let m = e.to_string();
-    if m.contains("not authorized") {
-        format!("{m}: D1 SQL cannot use BEGIN, COMMIT, ROLLBACK, SAVEPOINT, ATTACH, DETACH, load_extension(), temporary objects, journal pragmas, or _litestream_ tables")
-    } else {
-        m
-    }
+    crate::sqlguard::explain(e)
 }
 
 fn to_sqlite(v: &SqlVal) -> SqlV {
@@ -202,37 +168,26 @@ fn run_one(c: &Connection, sql: &str, params: &[SqlVal]) -> Result<D1Result, Str
     if sql.len() > MAX_SQL_BYTES {
         return Err(format!("the statement is longer than {MAX_SQL_BYTES} bytes"));
     }
-    c.authorizer(Some(authorize));
-    let mut batch = rusqlite::Batch::new(c, sql);
-    let mut stmt = batch
-        .next()
-        .map_err(sql_error)?
-        .ok_or_else(|| "the statement is empty".to_string())?;
-    if batch.next().map_err(sql_error)?.is_some() {
-        return Err("A prepared SQL statement must contain only one statement.".into());
-    }
-    let out = execute(c, &mut stmt, params);
-    c.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    out
+    crate::sqlguard::guarded(c, || {
+        let mut stmt = crate::sqlguard::single_statement(c, sql)
+            .map_err(|e| if e.contains("one statement") { "A prepared SQL statement must contain only one statement.".to_string() } else { e })?;
+        execute(c, &mut stmt, params)
+    })
 }
 
 /// Several statements without parameters, one result each.
 fn run_many(c: &Connection, sql: &str) -> Result<Vec<D1Result>, String> {
-    c.authorizer(Some(authorize));
-    let mut results = Vec::new();
-    let mut batch = rusqlite::Batch::new(c, sql);
-    let out = loop {
-        match batch.next() {
-            Ok(Some(mut stmt)) => match execute(c, &mut stmt, &[]) {
-                Ok(r) => results.push(r),
-                Err(e) => break Err(e),
-            },
-            Ok(None) => break Ok(results),
-            Err(e) => break Err(sql_error(e)),
+    crate::sqlguard::guarded(c, || {
+        let mut results = Vec::new();
+        let mut batch = rusqlite::Batch::new(c, sql);
+        loop {
+            match batch.next() {
+                Ok(Some(mut stmt)) => results.push(execute(c, &mut stmt, &[])?),
+                Ok(None) => return Ok(results),
+                Err(e) => return Err(sql_error(e)),
+            }
         }
-    };
-    c.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    out
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -324,12 +279,11 @@ pub async fn admin_dispatch(bucket: &Bucket, database: &str, op: D1Op) -> Result
         if lease.expires_ms <= now_ms() {
             continue;
         }
-        let ts = now_ms().to_string();
-        let sig = crate::node::sign(&secret, &ts, ADMIN_PATH, &body);
-        let sent = http
-            .post(format!("http://{}{ADMIN_PATH}", lease.advertise))
-            .header("x-rcell-ts", &ts)
-            .header("x-rcell-sig", sig)
+        let mut rb = http.post(format!("http://{}{ADMIN_PATH}", lease.advertise));
+        for (k, v) in crate::node::signed_headers(&secret, &lease.advertise, ADMIN_PATH, &body) {
+            rb = rb.header(k, v);
+        }
+        let sent = rb
             .header("content-type", "application/json")
             .body(body.clone())
             .send()

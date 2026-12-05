@@ -487,7 +487,8 @@ async fn workflows(op: WorkflowsOp) -> Result<()> {
                     percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC),
                     percent_encoding::utf8_percent_encode(&id, percent_encoding::NON_ALPHANUMERIC)
                 );
-                let Ok(r) = http.get(url).send().await else { continue };
+                let path = url.trim_start_matches("http://").split_once('/').map(|(_, p)| format!("/{p}")).unwrap_or_default();
+                let Ok(r) = signed_get(&http, &b, &lease.advertise, &path).await else { continue };
                 let status = r.status();
                 let body = r.text().await.unwrap_or_default();
                 if status.is_success() {
@@ -541,7 +542,7 @@ async fn diagnose(bucket: Bucket) -> Result<()> {
             println!("-- node {} lease expired {}ms ago", lease.node, now_ms() - lease.expires_ms);
             continue;
         }
-        match http.get(format!("http://{}/state", lease.advertise)).send().await {
+        match signed_get(&http, &bucket, &lease.advertise, "/state").await {
             Ok(r) if r.status().is_success() => {
                 let s: serde_json::Value = r.json().await.unwrap_or_default();
                 println!(
@@ -702,4 +703,19 @@ async fn dev(path: PathBuf, port: u16, host: std::net::IpAddr, s3_port: u16, cle
     }
     running.node.shutdown().await;
     Ok(())
+}
+
+/// A GET to a node's internal listener, signed with the fleet secret
+/// (`fleet/peer-auth.json`).
+async fn signed_get(http: &reqwest::Client, bucket: &Bucket, addr: &str, path: &str) -> Result<reqwest::Response> {
+    let (auth, _) = bucket
+        .get_json::<rcell::node::PeerAuth>("fleet/peer-auth.json")
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("fleet/peer-auth.json is missing (start a node first)"))?;
+    let secret = hex::decode(auth.secret)?;
+    let mut rb = http.get(format!("http://{addr}{path}"));
+    for (k, v) in rcell::node::signed_headers(&secret, addr, path, b"") {
+        rb = rb.header(k, v);
+    }
+    Ok(rb.send().await?)
 }

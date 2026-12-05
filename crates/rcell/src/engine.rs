@@ -243,9 +243,11 @@ impl LoadedApp {
             if idle >= timeout {
                 return Err(wasmtime::Error::msg(format!("event deadline of {timeout:?} exceeded")));
             }
-            Ok(UpdateDeadline::Continue(ticks(timeout - idle)))
+            // Yield to the executor regularly: a CPU-bound guest must not
+            // hold the thread the other cells on it share.
+            Ok(UpdateDeadline::Yield(ticks((timeout - idle).min(YIELD_EVERY))))
         });
-        store.set_epoch_deadline(ticks(timeout));
+        store.set_epoch_deadline(ticks(timeout.min(YIELD_EVERY)));
         let bindings = self.pre.instantiate_async(&mut store).await?;
         Ok(Instance { store, bindings })
     }
@@ -264,23 +266,30 @@ impl LoadedApp {
         let mut state = HostState::worker(node);
         state.ev.request_body = body;
         state.ev.ws_offer = ws_offer;
+        let claim_slot = Arc::new(std::sync::Mutex::new(None));
+        state.ev.ws_claim_slot = Some(claim_slot.clone());
         state.ev.responder = Some(Box::new(move |head, body| {
             let _ = tx.send((head, body));
         }));
         let mut inst = self.instantiate(state).await?;
         let wreq = to_wit_req(req);
+        let (progress, timeout) = (inst.store.data().progress_ms.clone(), self.limits.event_timeout);
         let mut task = tokio::spawn(async move {
-            let r = inst
-                .bindings
-                .rcell_app_handlers()
-                .call_worker_fetch(&mut inst.store, &wreq)
-                .await;
+            let r = with_deadline(progress, timeout, async {
+                inst.bindings
+                    .rcell_app_handlers()
+                    .call_worker_fetch(&mut inst.store, &wreq)
+                    .await
+                    .map_err(anyhow::Error::from)
+            })
+            .await;
             let claim = inst.store.data_mut().ev.ws_claim.take();
             (r, claim)
         });
         tokio::select! {
             biased;
-            Ok((resp, body)) = rx => Ok(WorkerOut { resp, body: Some(body), ws_claim: None }),
+            // A streamed response: the claim was made before the head left.
+            Ok((resp, body)) = rx => Ok(WorkerOut { resp, body: Some(body), ws_claim: claim_slot.lock().unwrap().clone() }),
             joined = &mut task => {
                 let (r, ws_claim) = joined?;
                 Ok(WorkerOut { resp: from_wit_resp(r?), body: None, ws_claim })
@@ -290,11 +299,15 @@ impl LoadedApp {
 
     pub async fn scheduled(&self, node: &Arc<Node>, cron: &str, at_ms: i64) -> Result<()> {
         let mut inst = self.instantiate(HostState::worker(node)).await?;
-        inst.bindings
-            .rcell_app_handlers()
-            .call_scheduled(&mut inst.store, cron, at_ms)
-            .await?
-            .map_err(|e| anyhow!(e))
+        let progress = inst.store.data().progress_ms.clone();
+        with_deadline(progress, self.limits.event_timeout, async {
+            inst.bindings
+                .rcell_app_handlers()
+                .call_scheduled(&mut inst.store, cron, at_ms)
+                .await?
+                .map_err(|e| anyhow!(e))
+        })
+        .await
     }
 
     /// Deliver a batch to the worker's `queue` export in a fresh instance.
@@ -320,11 +333,11 @@ impl LoadedApp {
                 })
                 .collect(),
         };
-        let out = inst
-            .bindings
-            .rcell_app_queue_consumer()
-            .call_queue(&mut inst.store, &batch)
-            .await?;
+        let progress = inst.store.data().progress_ms.clone();
+        let out = with_deadline(progress, self.limits.event_timeout, async {
+            Ok(inst.bindings.rcell_app_queue_consumer().call_queue(&mut inst.store, &batch).await?)
+        })
+        .await?;
         let settlements = out
             .settlements
             .into_iter()
@@ -356,11 +369,15 @@ impl LoadedApp {
         let mut state = HostState::worker(node);
         state.chain = chain;
         let mut inst = self.instantiate(state).await?;
-        let outcome = inst
-            .bindings
-            .rcell_app_workflow_runner()
-            .call_run(&mut inst.store, class, event, completed)
-            .await?;
+        let progress = inst.store.data().progress_ms.clone();
+        let outcome = with_deadline(progress, self.limits.event_timeout, async {
+            Ok(inst
+                .bindings
+                .rcell_app_workflow_runner()
+                .call_run(&mut inst.store, class, event, completed)
+                .await?)
+        })
+        .await?;
         let wait = inst.store.data_mut().ev.wf_wait.take();
         Ok((outcome, wait))
     }
@@ -375,6 +392,32 @@ pub struct WorkerOut {
     pub ws_claim: Option<Scope>,
 }
 
+/// How often a running guest yields to the executor.
+const YIELD_EVERY: Duration = Duration::from_millis(50);
+
+/// Bound a whole guest call by the event deadline, measured from the last
+/// progress: the epoch deadline only fires while wasm runs, and a guest
+/// blocked in a host call (a slow peer, a stalled stream) would otherwise
+/// wait forever.
+pub async fn with_deadline<T>(
+    progress: Arc<std::sync::atomic::AtomicI64>,
+    timeout: Duration,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(fut);
+    loop {
+        let last = progress.load(std::sync::atomic::Ordering::Relaxed);
+        let left = (last + timeout.as_millis() as i64) - now_ms();
+        if left <= 0 {
+            anyhow::bail!("event deadline of {timeout:?} exceeded (waiting in a host call)");
+        }
+        tokio::select! {
+            r = &mut fut => return r,
+            _ = tokio::time::sleep(Duration::from_millis(left as u64)) => {}
+        }
+    }
+}
+
 fn ticks(d: Duration) -> u64 {
     (d.as_millis() as u64 * TICKS_PER_SEC / 1000).max(1)
 }
@@ -384,43 +427,46 @@ impl Instance {
     /// memory limit, panic) and must be discarded; a handler error is an
     /// `Ok(Reply::Error)`.
     pub async fn actor_event(&mut self, id: &ActorId, event: &Event, timeout: Duration) -> Result<Reply> {
-        self.store.data_mut().progress = Instant::now();
-        self.store.set_epoch_deadline(ticks(timeout));
+        self.store.data_mut().touch();
+        self.store.set_epoch_deadline(ticks(timeout.min(YIELD_EVERY)));
+        let progress = self.store.data().progress_ms.clone();
         let h = self.bindings.rcell_app_handlers();
+        let store = &mut self.store;
         let unit = |r: Result<(), String>| match r {
             Ok(()) => Reply::Unit,
             Err(message) => Reply::Error { message },
         };
-        Ok(match event {
+        with_deadline(progress, timeout, async move { Ok(match event {
             Event::WsMessage { conn, msg } => {
-                unit(h.call_actor_websocket_message(&mut self.store, id, conn, &to_wit_msg(msg.clone())).await?)
+                unit(h.call_actor_websocket_message(&mut *store, id, conn, &to_wit_msg(msg.clone())).await?)
             }
             Event::WsClose { conn, code, reason, was_clean } => {
-                unit(h.call_actor_websocket_close(&mut self.store, id, conn, *code, reason, *was_clean).await?)
+                unit(h.call_actor_websocket_close(&mut *store, id, conn, *code, reason, *was_clean).await?)
             }
             Event::WsError { conn, error } => {
-                unit(h.call_actor_websocket_error(&mut self.store, id, conn, error).await?)
+                unit(h.call_actor_websocket_error(&mut *store, id, conn, error).await?)
             }
             Event::Fetch { req, .. } => {
-                match h.call_actor_fetch(&mut self.store, id, &to_wit_req(req.clone())).await? {
+                match h.call_actor_fetch(&mut *store, id, &to_wit_req(req.clone())).await? {
                     Ok(resp) => Reply::Http { resp: from_wit_resp(resp) },
                     Err(message) => Reply::Error { message },
                 }
             }
             Event::Call { method, payload } => {
-                match h.call_actor_call(&mut self.store, id, method, payload).await? {
+                match h.call_actor_call(&mut *store, id, method, payload).await? {
                     Ok(data) => Reply::Bytes { data },
                     Err(message) => Reply::Error { message },
                 }
             }
-            Event::Alarm => match h.call_actor_alarm(&mut self.store, id).await? {
+            Event::Alarm => match h.call_actor_alarm(&mut *store, id).await? {
                 Ok(()) => Reply::Unit,
                 Err(message) => Reply::Error { message },
             },
             Event::Kv { .. } | Event::D1 { .. } | Event::Queue { .. } | Event::Workflow { .. } => {
                 return Err(anyhow!("a service event was sent to an actor"))
             }
-        })
+        }) })
+        .await
     }
 }
 
@@ -487,6 +533,9 @@ pub struct HostState {
     pub chain: Vec<String>,
     /// Start of the event, or the last progress of a streamed body.
     pub progress: Instant,
+    /// `progress` as Unix ms, readable while the guest runs: the host-side
+    /// deadline on a whole guest call watches it.
+    pub progress_ms: Arc<std::sync::atomic::AtomicI64>,
     /// State of the event being handled.
     pub ev: EventCtx,
 }
@@ -505,10 +554,16 @@ pub struct EventCtx {
     /// A streamed response started: the transaction committed and storage
     /// is read-only for the rest of the event.
     pub committed: bool,
+    /// A durability proof failed: every later storage access, output point
+    /// or response fails.
+    pub poisoned: Option<String>,
     /// A WebSocket upgrade this request may accept.
     pub ws_offer: Option<WsOffer>,
     /// Workers: the actor the offer was passed to.
     pub ws_claim: Option<Scope>,
+    /// Workers: the claim, readable while the guest still runs (a streamed
+    /// response returns before the guest does).
+    pub ws_claim_slot: Option<Arc<std::sync::Mutex<Option<Scope>>>>,
     /// Actors: the connection accepted in this event.
     pub ws_accepted: Option<String>,
     /// Actors: WebSocket output, released after the event is durable.
@@ -541,6 +596,7 @@ impl HostState {
             conn: None,
             chain: Vec::new(),
             progress: Instant::now(),
+            progress_ms: Arc::new(std::sync::atomic::AtomicI64::new(now_ms())),
             ev: EventCtx::default(),
         }
     }
@@ -559,11 +615,40 @@ impl HostState {
         s
     }
 
+    /// The guest made progress (an event started, a stream moved).
+    pub fn touch(&mut self) {
+        self.progress = Instant::now();
+        self.progress_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Ask the cell to prove everything committed so far durable. A failure
+    /// poisons the event: nothing it does afterwards may leave the node.
+    async fn prove(&mut self) -> Result<(), String> {
+        let d = self.ev.durability.clone().ok_or("no durability channel")?;
+        let (tx, rx) = oneshot::channel();
+        let r = match d.send(tx) {
+            Ok(()) => rx.await.unwrap_or_else(|_| Err("the cell stopped".to_string())),
+            Err(_) => Err("the cell stopped".to_string()),
+        };
+        if let Err(e) = &r {
+            self.ev.poisoned = Some(e.clone());
+        }
+        r
+    }
+
+    fn check_poison(&self) -> Result<(), String> {
+        match &self.ev.poisoned {
+            Some(e) => Err(format!("an earlier write of this event was not acknowledged: {e}")),
+            None => Ok(()),
+        }
+    }
+
     fn node(&self) -> Result<Arc<Node>, String> {
         self.node.upgrade().ok_or_else(|| "node is shutting down".to_string())
     }
 
     fn conn(&self) -> Result<&rusqlite::Connection, String> {
+        self.check_poison()?;
         let c = self
             .conn
             .as_ref()
@@ -581,22 +666,19 @@ impl HostState {
     /// leaves. The event goes on in a new transaction, so a call that comes
     /// back into this actor (re-entrancy) can run its own.
     async fn output_point(&mut self) -> Result<(), String> {
+        self.check_poison()?;
         if self.ev.committed || self.ev.durability.is_none() {
             return Ok(());
         }
         let Some(conn) = self.conn.as_ref() else { return Ok(()) };
-        let wrote = total_changes(conn) != self.ev.txn_changes;
         if !conn.is_autocommit() {
             conn.execute_batch("COMMIT").map_err(sqlerr)?;
         }
         self.ev.txn_changes = total_changes(conn);
-        if wrote {
-            let d = self.ev.durability.clone().ok_or("no durability channel")?;
-            let (tx, rx) = oneshot::channel();
-            d.send(tx).map_err(|_| "the cell stopped")?;
-            rx.await.map_err(|_| "the cell stopped".to_string())??;
-        }
-        Ok(())
+        // Always ask: the cell's capture sees every change, including
+        // schema changes that do not move total_changes; nothing new costs
+        // one capture check.
+        self.prove().await
     }
 
     /// The connection, for a write.
@@ -635,6 +717,9 @@ impl HostState {
         }
         let offer = self.ev.ws_offer.clone()?;
         self.ev.ws_claim = Some(scope.clone());
+        if let Some(slot) = &self.ev.ws_claim_slot {
+            *slot.lock().unwrap() = Some(scope.clone());
+        }
         Some(offer)
     }
 
@@ -656,19 +741,17 @@ impl HostState {
     }
 
     async fn commit_point(&mut self) -> Result<(), String> {
-        let wrote = {
+        self.check_poison()?;
+        {
             let conn = self.conn()?;
-            let wrote = total_changes(conn) != self.ev.txn_changes;
-            conn.execute_batch("COMMIT").map_err(sqlerr)?;
-            wrote
-        };
-        self.ev.committed = true;
-        if wrote {
-            let d = self.ev.durability.clone().ok_or("no durability channel")?;
-            let (tx, rx) = oneshot::channel();
-            d.send(tx).map_err(|_| "the cell stopped")?;
-            rx.await.map_err(|_| "the cell stopped".to_string())??;
+            if !conn.is_autocommit() {
+                conn.execute_batch("COMMIT").map_err(sqlerr)?;
+            }
         }
+        self.prove().await?;
+        // Only a proven commit point makes the rest of the event read-only
+        // and lets the response head go.
+        self.ev.committed = true;
         Ok(())
     }
 
@@ -746,28 +829,25 @@ const READ_ONLY: &str = "storage is read-only after a streamed response started 
 
 /// Statements an actor may not run: the host owns the transaction and the
 /// journal, and an actor database cannot reach other files.
-fn forbidden(query: &str) -> Option<&'static str> {
-    let q = query.trim_start().to_ascii_uppercase();
-    let first = q.split_whitespace().next().unwrap_or("");
-    match first {
-        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" => Some("the host owns the transaction: each event is one transaction"),
-        "ATTACH" | "DETACH" => Some("ATTACH is not allowed"),
-        "VACUUM" => Some("VACUUM is not allowed inside an event"),
-        "PRAGMA" if q.contains("JOURNAL_MODE") || q.contains("WAL_") || q.contains("LOCKING_MODE") || q.contains("SYNCHRONOUS") => {
-            Some("this PRAGMA would break replication")
-        }
-        _ if q.contains("_LITESTREAM_") => Some("_litestream_ tables are reserved"),
-        _ => None,
-    }
+/// One application statement (`storage::sql`), under the SQL guard
+/// (`sqlguard`): no transaction control, ATTACH, reserved tables, or
+/// pragmas outside the allowlist; a time limit; bounded results.
+pub fn sql_exec(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], read_only: bool) -> Result<SqlResult, String> {
+    crate::sqlguard::guarded(conn, || sql_exec_guarded(conn, query, params, read_only))
 }
 
-pub fn sql_exec(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], read_only: bool) -> Result<SqlResult, String> {
-    if let Some(why) = forbidden(query) {
-        return Err(why.to_string());
-    }
-    let mut stmt = conn.prepare(query).map_err(|e| e.to_string())?;
+fn sql_exec_guarded(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], read_only: bool) -> Result<SqlResult, String> {
+    use crate::sqlguard::{explain, MAX_RESULT_BYTES, MAX_ROWS};
+    let mut stmt = crate::sqlguard::single_statement(conn, query)?;
     if read_only && !stmt.readonly() {
         return Err(READ_ONLY.into());
+    }
+    if stmt.parameter_count() != params.len() {
+        return Err(format!(
+            "the statement takes {} parameters, {} were given",
+            stmt.parameter_count(),
+            params.len()
+        ));
     }
     for (i, p) in params.iter().enumerate() {
         let v = match p {
@@ -777,17 +857,29 @@ pub fn sql_exec(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], r
             SqlValue::Text(s) => SqlV::Text(s.clone()),
             SqlValue::Blob(b) => SqlV::Blob(b.clone()),
         };
-        stmt.raw_bind_parameter(i + 1, v).map_err(|e| e.to_string())?;
+        stmt.raw_bind_parameter(i + 1, v).map_err(explain)?;
     }
     let columns: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
     let before = total_changes(conn);
     let mut rows_out = Vec::new();
+    let mut bytes = 0usize;
     {
         let mut rows = stmt.raw_query();
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        while let Some(row) = rows.next().map_err(explain)? {
+            if rows_out.len() >= MAX_ROWS {
+                return Err(format!("the result has more than {MAX_ROWS} rows"));
+            }
             let mut out = Vec::with_capacity(columns.len());
             for i in 0..columns.len() {
-                out.push(match row.get_ref(i).map_err(|e| e.to_string())? {
+                let v = row.get_ref(i).map_err(explain)?;
+                bytes += match v {
+                    ValueRef::Text(t) | ValueRef::Blob(t) => t.len(),
+                    _ => 8,
+                };
+                if bytes > MAX_RESULT_BYTES {
+                    return Err(format!("the result is larger than {MAX_RESULT_BYTES} bytes"));
+                }
+                out.push(match v {
                     ValueRef::Null => SqlValue::Null,
                     ValueRef::Integer(i) => SqlValue::Integer(i),
                     ValueRef::Real(f) => SqlValue::Real(f),
@@ -933,12 +1025,18 @@ impl rcell::app::env::Host for HostState {
 
     async fn kv_put(&mut self, namespace: String, key: String, value: Vec<u8>) -> Result<(), String> {
         self.output_point().await?;
-        self.kv(&namespace, KvOp::Put { key, value }).await.map(|_| ())
+        match self.kv(&namespace, KvOp::Put { key, value }).await? {
+            Reply::Unit => Ok(()),
+            other => Err(format!("unexpected reply {other:?}")),
+        }
     }
 
     async fn kv_delete(&mut self, namespace: String, key: String) -> Result<(), String> {
         self.output_point().await?;
-        self.kv(&namespace, KvOp::Delete { key }).await.map(|_| ())
+        match self.kv(&namespace, KvOp::Delete { key }).await? {
+            Reply::Unit => Ok(()),
+            other => Err(format!("unexpected reply {other:?}")),
+        }
     }
 
     async fn kv_list(&mut self, namespace: String, prefix: String, limit: u32) -> Result<Vec<String>, String> {
@@ -1356,7 +1454,7 @@ impl rcell::app::streams::HostIncomingBody for HostState {
         }
         let n = max.min(b.buf.len());
         let out = b.buf.split_to(n).to_vec();
-        self.progress = Instant::now();
+        self.touch();
         Ok(Some(out))
     }
 
@@ -1371,7 +1469,7 @@ impl rcell::app::streams::HostBodyWriter for HostState {
         let w = self.table.get(&self_).map_err(table_err)?;
         let tx = w.tx.as_ref().ok_or("the body is already finished")?;
         tx.send(Bytes::from(chunk)).await?;
-        self.progress = Instant::now();
+        self.touch();
         Ok(())
     }
 
@@ -1565,7 +1663,7 @@ impl rcell::app::websocket_client::Host for HostState {
         }
         let node = self.node()?;
         let socket = crate::ws_client::dial(&node, &url, &headers).await?;
-        self.progress = Instant::now();
+        self.touch();
         let s = crate::ws_client::ClientSocket::new(socket, node.rt.clone());
         self.table.push(s).map_err(table_err)
     }
@@ -1578,7 +1676,7 @@ impl rcell::app::websocket_client::HostClientSocket for HostState {
         }
         let s = self.table.get_mut(&self_).map_err(table_err)?;
         s.send(from_wit_msg(msg)).await?;
-        self.progress = Instant::now();
+        self.touch();
         Ok(())
     }
 
@@ -1589,8 +1687,11 @@ impl rcell::app::websocket_client::HostClientSocket for HostState {
     ) -> Result<Option<rcell::app::websocket_client::ClientEvent>, String> {
         use rcell::app::websocket_client::ClientEvent;
         let s = self.table.get_mut(&self_).map_err(table_err)?;
-        let got = s.receive(Duration::from_millis(timeout_ms as u64)).await?;
-        self.progress = Instant::now();
+        // Never past the event deadline (the host-side deadline would cut
+        // the call off anyway).
+        let wait = Duration::from_millis(timeout_ms as u64).min(Duration::from_secs(30));
+        let got = s.receive(wait).await?;
+        self.touch();
         Ok(got.map(|r| match r {
             crate::ws_client::Received::Message(m) => ClientEvent::Message(to_wit_msg(m)),
             crate::ws_client::Received::Close(code, reason) => ClientEvent::Close((code, reason)),

@@ -111,6 +111,8 @@ pub struct Node {
     /// Frames this node holds for other owners (fleet durability).
     pub follower: crate::follower::FollowerStore,
     pub spec_trace: Option<Arc<crate::spectrace::Sink>>,
+    /// Nonces of signed requests seen in the last two minutes.
+    seen_nonces: Mutex<HashMap<String, i64>>,
     /// Live nodes, their load and internal address (refreshed every tick).
     peers: RwLock<Vec<(rcell_logic::placement::NodeLoad, String)>>,
     app: RwLock<Option<Arc<LoadedApp>>>,
@@ -131,6 +133,18 @@ pub struct Node {
 #[derive(Serialize, Deserialize)]
 pub struct PeerAuth {
     pub secret: String,
+}
+
+/// Headers that sign a request to the internal listener at `to` (its
+/// advertised address): HMAC-SHA256 over timestamp, a fresh nonce, the
+/// destination, the path and the body. The receiver checks all of them and
+/// refuses a nonce it has seen, so a captured request cannot be replayed,
+/// against this node or any other.
+pub fn signed_headers(secret: &[u8], to: &str, path: &str, body: &[u8]) -> [(&'static str, String); 4] {
+    let ts = now_ms().to_string();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let sig = sign(secret, &format!("{ts}\n{nonce}\n{to}"), path, body);
+    [("x-rcell-ts", ts), ("x-rcell-nonce", nonce), ("x-rcell-to", to.to_string()), ("x-rcell-sig", sig)]
 }
 
 /// HMAC-SHA256 over `ts \n path \n body`, hex encoded.
@@ -200,6 +214,7 @@ impl Node {
             follower: crate::follower::FollowerStore::new(cfg.data_dir.join("follower"))?,
             spec_trace: cfg.trace_dir.as_deref().map(crate::spectrace::sink),
             peers: RwLock::new(Vec::new()),
+            seen_nonces: Mutex::new(HashMap::new()),
             app: RwLock::new(None),
             cells: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
@@ -416,6 +431,14 @@ impl Node {
         // A call from inside this cell's own call chain re-enters it: it
         // runs inside the waiting event (rcell_logic::reentry), not behind it.
         let reentrant = chain.contains(&scope.key());
+        if reentrant && !matches!(scope, Scope::Actor { .. }) {
+            // Only actor events serve calls from inside their own chain; a
+            // workflow, queue, KV or D1 cell would wait on itself forever.
+            return CellOutcome::Failed(format!(
+                "{} is already handling this call chain and cannot be called back into",
+                scope.display()
+            ));
+        }
         let queue = if reentrant { &handle.reentry } else { &handle.tx };
         if queue.send(CellMsg::Event { event, chain, body, reply: tx }).await.is_err() {
             return CellOutcome::Retry;
@@ -461,14 +484,13 @@ impl Node {
             stream: body.is_some(),
         })
         .map_err(|e| ForwardError::BeforeSend(e.into()))?;
-        let ts = now_ms().to_string();
-        let sig = self.sign(&ts, "/peer/dispatch", &head);
+        let signed = self.signed(addr, "/peer/dispatch", &head);
         let framed = body::frame(head, body.map(|b| b.lazy()));
-        let resp = self
-            .http_stream
-            .post(format!("http://{addr}/peer/dispatch"))
-            .header("x-rcell-ts", &ts)
-            .header("x-rcell-sig", sig)
+        let mut rb = self.http_stream.post(format!("http://{addr}/peer/dispatch"));
+        for (k, v) in signed {
+            rb = rb.header(k, v);
+        }
+        let resp = rb
             .header("content-type", "application/octet-stream")
             .body(reqwest::Body::wrap_stream(framed))
             .send()
@@ -504,13 +526,11 @@ impl Node {
     /// A signed JSON request to a peer's internal listener.
     pub async fn peer_call<Q: Serialize, R: serde::de::DeserializeOwned>(&self, addr: &str, path: &str, req: &Q) -> Result<R> {
         let body = serde_json::to_vec(req)?;
-        let ts = now_ms().to_string();
-        let sig = self.sign(&ts, path, &body);
-        let resp = self
-            .http
-            .post(format!("http://{addr}{path}"))
-            .header("x-rcell-ts", &ts)
-            .header("x-rcell-sig", sig)
+        let mut rb = self.http.post(format!("http://{addr}{path}"));
+        for (k, v) in self.signed(addr, path, &body) {
+            rb = rb.header(k, v);
+        }
+        let resp = rb
             .header("content-type", "application/json")
             .timeout(Duration::from_secs(10))
             .body(body)
@@ -531,20 +551,35 @@ impl Node {
     }
 
 
-    /// Verify a peer request's HMAC and clock window.
-    pub fn verify(&self, ts: &str, sig: &str, path: &str, body: &[u8]) -> bool {
+    /// The signing headers for a request to the peer at `to`.
+    pub fn signed(&self, to: &str, path: &str, body: &[u8]) -> [(&'static str, String); 4] {
+        signed_headers(&self.peer_secret, to, path, body)
+    }
+
+    /// Verify a signed request (see [`signed_headers`]): the HMAC, a 60 s
+    /// clock window, this node as the destination, and a nonce not seen
+    /// within the window.
+    pub fn verify_headers(&self, headers: &axum::http::HeaderMap, path: &str, body: &[u8]) -> bool {
+        let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let (ts, nonce, to, sig) = (h("x-rcell-ts"), h("x-rcell-nonce"), h("x-rcell-to"), h("x-rcell-sig"));
         let Ok(t) = ts.parse::<i64>() else { return false };
-        if (now_ms() - t).abs() > 60_000 {
+        let now = now_ms();
+        if (now - t).abs() > 60_000 || nonce.is_empty() || to != self.cfg.advertise {
             return false;
         }
         let Ok(sig) = hex::decode(sig) else { return false };
         let mut mac = HmacSha256::new_from_slice(&self.peer_secret).expect("hmac key");
-        mac.update(ts.as_bytes());
+        mac.update(format!("{ts}\n{nonce}\n{to}").as_bytes());
         mac.update(b"\n");
         mac.update(path.as_bytes());
         mac.update(b"\n");
         mac.update(body);
-        mac.verify_slice(&sig).is_ok()
+        if mac.verify_slice(&sig).is_err() {
+            return false;
+        }
+        let mut seen = self.seen_nonces.lock().unwrap();
+        seen.retain(|_, at| now - *at <= 120_000);
+        seen.insert(nonce, now).is_none()
     }
 
     // -----------------------------------------------------------------------
@@ -574,6 +609,12 @@ impl Node {
         }
         *self.peers.write().unwrap() = peers;
         Ok(())
+    }
+
+    /// A live peer's internal address, from the view refreshed every tick
+    /// (no bucket request: peer calls must work while the bucket does not).
+    pub fn peer_addr(&self, node: &str) -> Option<String> {
+        self.peers.read().unwrap().iter().find(|(l, _)| l.node == node).map(|(_, a)| a.clone())
     }
 
     /// Where an unowned cell should activate, when that is another node.

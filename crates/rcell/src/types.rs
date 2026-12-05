@@ -18,13 +18,18 @@ pub fn enc(s: &str) -> String {
     out
 }
 
+/// Decodes [`enc`]. Never panics, whatever the input (it reads keys other
+/// tools may have written).
 pub fn dec(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        // Bytes, not `&str` slices: a foreign key may put a multi-byte
+        // character right after `=`.
         if b[i] == b'=' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -470,4 +475,15 @@ pub enum PeerOutcome {
     /// The receiver does not own the cell (anymore); re-resolve.
     NotOwner,
     Failed { message: String },
+}
+
+#[cfg(test)]
+mod dec_tests {
+    #[test]
+    fn foreign_keys_do_not_panic() {
+        for s in ["=é@1", "=", "==", "=1", "=zz", "abc=4", "é=é"] {
+            let _ = super::dec(s);
+        }
+        assert_eq!(super::dec(&super::enc("a/b é=c")), "a/b é=c");
+    }
 }

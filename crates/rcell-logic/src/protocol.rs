@@ -96,6 +96,8 @@ pub struct Cell {
     pub paged: bool,
     /// The last snapshot this epoch took.
     pub snapshot: Option<Txid>,
+    /// Spans of the chain this activation restored from (0: a fresh cell).
+    pub chain_len: usize,
 }
 
 fn fenced<T>(stage: Stage, why: impl Into<String>) -> Result<T> {
@@ -147,27 +149,37 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
     let (own, etag) = acquired.ok_or_else(|| anyhow!("ownership record contended"))?;
     let epoch = own.epoch;
 
-    // Recover every owed epoch from one sealed follower.
+    // Recover every owed epoch: seal every follower that answers and upload
+    // the longest fragment that continues the bucket. One sealed follower
+    // would suffice under write-all, but a follower can lose its disk; the
+    // longest answer is never shorter than an acknowledged frame unless
+    // every answering follower lost it.
     for owed in &own.recs {
-        let mut done = false;
+        let mut answers = Vec::new();
         for f in &owed.fol {
             let Ok(frag) = env.seal(f, owed.epoch, !m.recover_without_seal).await else { continue };
             env.trace(Step::new(Action::Seal { follower: f.clone() }, &me.node));
-            if let Some(frag) = frag {
-                let end = env.epoch_end(owed.epoch).await?;
-                env.recover(f, owed.epoch, frag, end).await?;
-            }
-            env.trace(Step::new(Action::Recover, &me.node));
-            done = true;
-            break;
+            answers.push((f.clone(), frag));
         }
-        if !done {
+        if answers.is_empty() {
             bail!(
                 "epoch {} may hold acknowledged writes only its followers have, and none of {:?} answers",
                 owed.epoch,
                 owed.fol
             );
         }
+        let end = env.epoch_end(owed.epoch).await?;
+        let held: Vec<(String, crate::fleet::Fragment)> =
+            answers.into_iter().filter_map(|(f, frag)| frag.map(|g| (f, g))).filter(|(_, g)| g.end > end).collect();
+        if !held.is_empty() {
+            // Fail closed: frames beyond the bucket that do not continue it
+            // mean bucket objects are missing.
+            let Some((f, frag)) = held.iter().filter(|(_, g)| g.base <= end).max_by_key(|(_, g)| g.end) else {
+                bail!("epoch {}: followers hold frames that do not continue the bucket (it ends at {end}): objects are missing", owed.epoch);
+            };
+            env.recover(f, owed.epoch, *frag, end).await?;
+        }
+        env.trace(Step::new(Action::Recover, &me.node));
     }
 
     // Settle: owed recoveries are in the bucket; name this epoch's followers.
@@ -194,16 +206,16 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
         bail!("refusing to serve: {why}");
     }
     env.trace(Step::new(Action::Restore, &me.node));
-    let (first, paged) = match view {
+    let (first, paged, chain_len) = match view {
         ChainView::Chain(chain) => {
             let paged = chain.bytes > opts.paged_restore_bytes;
             env.restore(&chain, paged).await?;
             env.open(epoch, Opening::Continue { cut: chain.cut }).await?;
-            (chain.cut + 1, paged)
+            (chain.cut + 1, paged, chain.spans.len())
         }
         _ => {
             env.open(epoch, Opening::Fresh).await?;
-            (1, false)
+            (1, false, 0)
         }
     };
 
@@ -219,6 +231,7 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
         acked: first - 1,
         paged,
         snapshot: None,
+        chain_len,
     };
     cell.upload_through(env, first).await?;
     match env.own_get().await? {
@@ -453,18 +466,21 @@ impl Cell {
             fol: fol.clone(),
             ..self.own.clone()
         };
-        match env.own_update(&self.etag, &next).await? {
-            Cas::Applied(etag) => {
+        match env.own_update(&self.etag, &next).await {
+            Ok(Cas::Applied(etag)) => {
                 self.etag = etag;
                 self.own = next;
                 self.ensemble = Ensemble::new(fol, self.proven);
                 env.trace(Step::new(Action::Reconfigure, &me.node).own(&self.own));
                 Ok(())
             }
-            Cas::Conflict => {
+            Ok(Cas::Conflict) => {
                 env.trace(Step::new(Action::Reconfigure, &me.node));
                 fenced(Stage::Reconfigure, "own.json moved before reconfiguring followers")
             }
+            // The write may have landed: own.json may name followers this
+            // cell no longer streams to. Never fleet-ack again; stop.
+            Err(e) => fenced(Stage::Reconfigure, format!("the follower change may or may not have applied: {e:#}")),
         }
     }
 

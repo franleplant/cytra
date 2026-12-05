@@ -28,6 +28,9 @@ pub struct FollowerCell {
     pub sealed_to: Epoch,
     /// Fragment per epoch: frames `(base, end]` held on disk.
     pub fragments: BTreeMap<Epoch, Fragment>,
+    /// Who wrote each epoch's fragment.
+    #[serde(default)]
+    pub owners: BTreeMap<Epoch, Owner>,
 }
 
 /// Frames `(base, end]` of one epoch.
@@ -35,6 +38,16 @@ pub struct FollowerCell {
 pub struct Fragment {
     pub base: Txid,
     pub end: Txid,
+}
+
+/// The owner a fragment's frames came from: its session, hashed. A frame of
+/// the same epoch from another session is another incarnation of the cell
+/// (a reset bucket, say) and restarts the fragment.
+pub type Owner = u64;
+
+/// The [`Owner`] of a node session.
+pub fn owner_of(session: &str) -> Owner {
+    crate::placement::rendezvous(session, "owner")
 }
 
 /// A frame the follower holds.
@@ -59,10 +72,14 @@ impl FollowerCell {
     /// txid the owner proved in the bucket when it named this follower).
     /// A repeated frame is accepted again without changing anything, so an
     /// owner may resend after a lost answer.
-    pub fn accept(&mut self, epoch: Epoch, base: Txid, txid: Txid) -> Result<Accepted, Refusal> {
+    pub fn accept(&mut self, epoch: Epoch, owner: Owner, base: Txid, txid: Txid) -> Result<Accepted, Refusal> {
         if epoch <= self.sealed_to {
             return Err(Refusal::Sealed { sealed_to: self.sealed_to });
         }
+        if self.owners.get(&epoch).is_some_and(|o| *o != owner) {
+            self.fragments.remove(&epoch);
+        }
+        self.owners.insert(epoch, owner);
         let f = self.fragments.entry(epoch).or_insert(Fragment { base, end: base });
         // A base above what this follower holds restarts the fragment there:
         // the owner proved everything up to it in the bucket (it reconfigured
@@ -92,6 +109,20 @@ impl FollowerCell {
     /// Drop fragments the bucket covers: epochs at or below `through`.
     pub fn forget_through(&mut self, through: Epoch) {
         self.fragments.retain(|e, _| *e > through);
+        self.owners.retain(|e, _| *e > through);
+    }
+
+    /// The bucket holds `epoch` through `txid`: the fragment now starts
+    /// there. Returns the frames that may be deleted, `(old base, txid]`.
+    pub fn advance(&mut self, epoch: Epoch, txid: Txid) -> Option<(Txid, Txid)> {
+        let f = self.fragments.get_mut(&epoch)?;
+        let to = txid.min(f.end);
+        if to <= f.base {
+            return None;
+        }
+        let freed = (f.base, to);
+        f.base = to;
+        Some(freed)
     }
 }
 
@@ -154,21 +185,32 @@ mod tests {
     #[test]
     fn follower_refuses_sealed_epochs_and_gaps() {
         let mut f = FollowerCell::default();
-        assert_eq!(f.accept(3, 10, 11), Ok(Accepted { end: 11, appended: true }));
-        assert_eq!(f.accept(3, 10, 13), Err(Refusal::Gap { end: 11 }));
-        assert_eq!(f.accept(3, 10, 11), Ok(Accepted { end: 11, appended: false }), "a resend is idempotent");
+        assert_eq!(f.accept(3, 1, 10, 11), Ok(Accepted { end: 11, appended: true }));
+        assert_eq!(f.accept(3, 1, 10, 13), Err(Refusal::Gap { end: 11 }));
+        assert_eq!(f.accept(3, 1, 10, 11), Ok(Accepted { end: 11, appended: false }), "a resend is idempotent");
         assert_eq!(f.seal(3), Some(Fragment { base: 10, end: 11 }));
-        assert_eq!(f.accept(3, 10, 12), Err(Refusal::Sealed { sealed_to: 3 }));
-        assert_eq!(f.accept(2, 0, 1), Err(Refusal::Sealed { sealed_to: 3 }));
-        assert_eq!(f.accept(4, 20, 21).map(|a| a.end), Ok(21));
+        assert_eq!(f.accept(3, 1, 10, 12), Err(Refusal::Sealed { sealed_to: 3 }));
+        assert_eq!(f.accept(2, 1, 0, 1), Err(Refusal::Sealed { sealed_to: 3 }));
+        assert_eq!(f.accept(4, 1, 20, 21).map(|a| a.end), Ok(21));
+    }
+
+    #[test]
+    fn another_owner_session_restarts_the_fragment() {
+        let mut f = FollowerCell::default();
+        assert_eq!(f.accept(1, 7, 0, 1).map(|a| a.end), Ok(1));
+        assert_eq!(f.accept(1, 7, 0, 2).map(|a| a.end), Ok(2));
+        // The bucket was reset: a new incarnation of epoch 1 starts over
+        // instead of being told this follower already holds frame 2.
+        assert_eq!(f.accept(1, 9, 0, 2), Err(Refusal::Gap { end: 0 }));
+        assert_eq!(f.accept(1, 9, 0, 1), Ok(Accepted { end: 1, appended: true }));
     }
 
     #[test]
     fn a_higher_base_restarts_the_fragment() {
         let mut f = FollowerCell::default();
-        assert!(f.accept(3, 9, 10).is_ok());
+        assert!(f.accept(3, 1, 9, 10).is_ok());
         // The owner reconfigured: everything through 15 is in the bucket.
-        assert_eq!(f.accept(3, 15, 16), Ok(Accepted { end: 16, appended: true }));
+        assert_eq!(f.accept(3, 1, 15, 16), Ok(Accepted { end: 16, appended: true }));
         assert_eq!(f.fragments[&3], Fragment { base: 15, end: 16 });
     }
 
@@ -193,7 +235,7 @@ mod tests {
             for (op, epoch, txid) in ops {
                 match op {
                     0 | 1 => {
-                        let r = f.accept(epoch, 0, txid);
+                        let r = f.accept(epoch, 1, 0, txid);
                         if let Some(frag) = sealed.iter().filter(|(e, _)| **e >= epoch).map(|(_, v)| v).next() {
                             prop_assert!(r.is_err(), "accepted after a seal");
                             let _ = frag;

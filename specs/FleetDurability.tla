@@ -113,20 +113,23 @@ Seal(n, f) ==
   /\ st[n] = "recovering" /\ up[n] /\ up[f]
   /\ \E r \in owed[n] :
        /\ f \in r.fol
-       /\ r.epoch \notin {g.epoch : g \in got[n]}
+       \* Every follower that answers may be sealed and read.
        /\ sealed' = IF BreakNoSeal THEN sealed ELSE [sealed EXCEPT ![f] = Max(@, r.epoch)]
        /\ got' = [got EXCEPT ![n] = @ \cup {[epoch |-> r.epoch, base |-> flb[f][r.epoch], end |-> flog[f][r.epoch]]}]
   /\ UNCHANGED <<own, bucket, wlog, flog, flb, acked, st, ep, upl, first, fbase, conf, owed, up, crashes, writers, folOf>>
 
-\* Upload the fragment read: it extends the bucket only if it is contiguous
-\* with what the bucket already holds. The follower need not be up.
+\* Upload one fragment read (the code takes the longest): only a fragment
+\* that continues what the bucket holds; otherwise recovery fails closed
+\* (objects are missing) and the node can only give up. The follower need
+\* not be up.
 RecoverUpload(n) ==
   /\ st[n] = "recovering" /\ up[n]
   /\ \E g \in got[n], r \in owed[n] :
        /\ r.epoch = g.epoch
-       /\ bucket' = [bucket EXCEPT ![g.epoch] = IF g.base <= @ THEN Max(@, g.end) ELSE @]
+       /\ g.base <= bucket[g.epoch] \/ g.end <= bucket[g.epoch]
+       /\ bucket' = [bucket EXCEPT ![g.epoch] = Max(@, g.end)]
        /\ owed' = [owed EXCEPT ![n] = @ \ {r}]
-       /\ got' = [got EXCEPT ![n] = @ \ {g}]
+       /\ got' = [got EXCEPT ![n] = {x \in @ : x.epoch # g.epoch}]
   /\ UNCHANGED <<own, wlog, flog, flb, sealed, acked, st, ep, upl, first, fbase, conf, up, crashes, writers, folOf>>
 
 \* Every owed recovery is in the bucket: clear `rec` and name this epoch's

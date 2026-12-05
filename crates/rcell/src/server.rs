@@ -184,8 +184,13 @@ pub fn internal_router(node: Arc<Node>) -> Router {
 async fn workflow_status(
     State(node): State<Arc<Node>>,
     axum::extract::Path((name, id)): axum::extract::Path<(String, String)>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     use crate::types::{Event, Reply, Scope, WorkflowOp};
+    if !node.verify_headers(&headers, uri.path(), b"") {
+        return (StatusCode::UNAUTHORIZED, "bad signature").into_response();
+    }
     let scope = Scope::Workflow { name, id };
     let key = format!("cells/{}/own.json", scope.key());
     match node.bucket.get(&key).await {
@@ -207,11 +212,10 @@ async fn signed_json<T: serde::de::DeserializeOwned>(node: &Node, path: &str, re
         return Err((StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response());
     }
     let (parts, body) = req.into_parts();
-    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let Ok(body) = axum::body::to_bytes(body, MAX_PEER_JSON).await else {
         return Err(StatusCode::BAD_REQUEST.into_response());
     };
-    if !node.verify(&header("x-rcell-ts"), &header("x-rcell-sig"), path, &body) {
+    if !node.verify_headers(&parts.headers, path, &body) {
         return Err((StatusCode::UNAUTHORIZED, "bad peer signature").into_response());
     }
     serde_json::from_slice(&body).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())
@@ -269,7 +273,7 @@ async fn peer_fetch(State(node): State<Arc<Node>>, req: Request<Body>) -> Respon
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    json_or_500(node.follower.fetch(&r).map(|o| o.map(crate::types::Bytes64)))
+    json_or_500(tokio::task::block_in_place(|| node.follower.fetch(&r)).map(|o| o.map(crate::types::Bytes64)))
 }
 
 async fn peer_forget(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
@@ -277,7 +281,7 @@ async fn peer_forget(State(node): State<Arc<Node>>, req: Request<Body>) -> Respo
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    json_or_500(node.follower.forget(&r))
+    json_or_500(tokio::task::block_in_place(|| node.follower.forget(&r)))
 }
 
 async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
@@ -285,12 +289,11 @@ async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Res
         return (StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response();
     }
     let (parts, body) = req.into_parts();
-    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let (head, rest) = match body::read_frame(stream_of(body), MAX_FRAME_HEAD).await {
         Ok(f) => f,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    if !node.verify(&header("x-rcell-ts"), &header("x-rcell-sig"), "/peer/dispatch", &head) {
+    if !node.verify_headers(&parts.headers, "/peer/dispatch", &head) {
         return (StatusCode::UNAUTHORIZED, "bad peer signature").into_response();
     }
     let d: PeerDispatch = match serde_json::from_slice(&head) {
@@ -318,11 +321,10 @@ async fn peer_ws(State(node): State<Arc<Node>>, req: Request<Body>) -> Response 
         return (StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response();
     }
     let (parts, body) = req.into_parts();
-    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let Ok(body) = axum::body::to_bytes(body, MAX_PEER_JSON).await else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if !node.verify(&header("x-rcell-ts"), &header("x-rcell-sig"), "/peer/ws", &body) {
+    if !node.verify_headers(&parts.headers, "/peer/ws", &body) {
         return (StatusCode::UNAUTHORIZED, "bad peer signature").into_response();
     }
     let send: PeerWsSend = match serde_json::from_slice(&body) {
@@ -339,11 +341,10 @@ async fn admin_d1(State(node): State<Arc<Node>>, req: Request<Body>) -> Response
         return (StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response();
     }
     let (parts, body) = req.into_parts();
-    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let Ok(body) = axum::body::to_bytes(body, MAX_PEER_JSON).await else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if !node.verify(&header("x-rcell-ts"), &header("x-rcell-sig"), crate::d1::ADMIN_PATH, &body) {
+    if !node.verify_headers(&parts.headers, crate::d1::ADMIN_PATH, &body) {
         return (StatusCode::UNAUTHORIZED, "bad signature").into_response();
     }
     let r: crate::d1::AdminRequest = match serde_json::from_slice(&body) {
@@ -357,7 +358,10 @@ async fn admin_d1(State(node): State<Arc<Node>>, req: Request<Body>) -> Response
     }
 }
 
-async fn state(State(node): State<Arc<Node>>) -> Response {
+async fn state(State(node): State<Arc<Node>>, headers: axum::http::HeaderMap) -> Response {
+    if !node.verify_headers(&headers, "/state", b"") {
+        return (StatusCode::UNAUTHORIZED, "bad signature").into_response();
+    }
     axum::Json(serde_json::json!({
         "node": node.cfg.node_id,
         "session": node.session,

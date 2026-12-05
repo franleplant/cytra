@@ -321,13 +321,11 @@ impl Node {
             session: edge.session.clone(),
             frames,
         })?;
-        let ts = crate::types::now_ms().to_string();
-        let sig = self.sign(&ts, "/peer/ws", &body);
-        let resp = self
-            .http
-            .post(format!("http://{}/peer/ws", edge.addr))
-            .header("x-rcell-ts", &ts)
-            .header("x-rcell-sig", sig)
+        let mut rb = self.http.post(format!("http://{}/peer/ws", edge.addr));
+        for (k, v) in self.signed(&edge.addr, "/peer/ws", &body) {
+            rb = rb.header(k, v);
+        }
+        let resp = rb
             .header("content-type", "application/json")
             .body(body)
             .send()

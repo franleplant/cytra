@@ -635,7 +635,8 @@ impl Env for SimEnv {
         if !w.nodes[f].up {
             bail!("follower {follower} is down");
         }
-        match w.nodes[f].follower.accept(epoch, base, txid) {
+        let owner = rcell_logic::fleet::owner_of(&self.me.session);
+        match w.nodes[f].follower.accept(epoch, owner, base, txid) {
             Ok(a) => {
                 if a.appended {
                     let s = Step::new(
@@ -673,7 +674,7 @@ impl Env for SimEnv {
         let mut w = self.w.borrow_mut();
         let _ = follower;
         if frag.base > bucket_end {
-            return Ok(bucket_end);
+            bail!("the fragment does not continue the bucket");
         }
         let o = w.epochs.entry(epoch).or_default();
         for t in bucket_end + 1..=frag.end {
