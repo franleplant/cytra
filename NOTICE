@@ -21,4 +21,19 @@ crates/ltx/README.md and crates/ltx/LICENSE*:
   - LTX format and reference implementation (Copyright (c) Superfly, Inc.), Apache-2.0
   - pierrec/lz4 block compressor (Copyright (c) 2015 Pierre Curto), BSD-3-Clause
 
+Adapted code
+------------
+
+crates/rcell-logic/src/gc.rs adapts the epoch GC plan from celld's
+crates/logic/epoch_gc.rs (Copyright 2026 Deno Land Inc., Apache-2.0). The
+fleet durability rules in crates/rcell-logic/src/fleet.rs follow the safety
+rules documented in celld's crates/logic/log_tier.rs; the code is rcell's.
+
+Tools
+-----
+
+The TLA+ specifications are checked with everystate
+(https://github.com/mattzcarey/everystate, MIT), which the Nix flake builds
+from source; it is not vendored.
+
 All other dependencies are under permissive licenses; Cargo.lock lists them.

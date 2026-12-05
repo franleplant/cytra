@@ -154,18 +154,17 @@ impl Fleet {
         let s3 = local_s3::LocalS3::new(dir.path().join("s3")).unwrap();
         s3.create_bucket("fleet").unwrap();
         let addr = s3.spawn("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let store = AmazonS3Builder::new()
+        let builder = AmazonS3Builder::new()
             .with_endpoint(format!("http://{addr}"))
             .with_allow_http(true)
             .with_bucket_name("fleet")
             .with_region("us-east-1")
             .with_access_key_id("k")
             .with_secret_access_key("s")
-            .with_conditional_put(S3ConditionalPut::ETagMatch)
-            .build()
-            .unwrap();
+            .with_conditional_put(S3ConditionalPut::ETagMatch);
         let bucket = Bucket {
-            store: Arc::new(store),
+            store: Arc::new(builder.clone().build().unwrap()),
+            fault_store: Arc::new(builder.build().unwrap()),
             prefix: String::new(),
             name: "fleet".into(),
         };
@@ -209,6 +208,7 @@ impl Fleet {
             node: "ghost".into(),
             session: "s".into(),
             epoch: rec.epoch + 1,
+            ..Default::default()
         };
         self.bucket.update_json(&key, &etag, &stolen).await.unwrap();
     }

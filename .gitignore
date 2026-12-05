@@ -4,3 +4,7 @@
 .local-s3/
 result
 .claude/
+/fuzz/target
+/fuzz/artifacts
+/fuzz/corpus
+/fuzz/coverage

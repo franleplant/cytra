@@ -169,6 +169,10 @@ pub fn internal_router(node: Arc<Node>) -> Router {
         .route("/peer/dispatch", post(peer_dispatch))
         .route(crate::d1::ADMIN_PATH, post(admin_d1))
         .route("/peer/ws", post(peer_ws))
+        .route("/peer/frame", post(peer_frame))
+        .route("/peer/seal", post(peer_seal))
+        .route("/peer/fetch", post(peer_fetch))
+        .route("/peer/forget", post(peer_forget))
         .route("/healthz", get(|| async { "ok" }))
         .route("/state", get(state))
         .route("/workflow/:name/:id", get(workflow_status))
@@ -195,6 +199,85 @@ async fn workflow_status(
         Ok(other) => (StatusCode::INTERNAL_SERVER_ERROR, format!("unexpected reply {other:?}")).into_response(),
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response(),
     }
+}
+
+/// Read and verify a signed JSON peer request.
+async fn signed_json<T: serde::de::DeserializeOwned>(node: &Node, path: &str, req: Request<Body>) -> Result<T, Response> {
+    if node.is_fenced() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response());
+    }
+    let (parts, body) = req.into_parts();
+    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let Ok(body) = axum::body::to_bytes(body, MAX_PEER_JSON).await else {
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    };
+    if !node.verify(&header("x-rcell-ts"), &header("x-rcell-sig"), path, &body) {
+        return Err((StatusCode::UNAUTHORIZED, "bad peer signature").into_response());
+    }
+    serde_json::from_slice(&body).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())
+}
+
+fn json_or_500<T: serde::Serialize>(r: anyhow::Result<T>) -> Response {
+    match r {
+        Ok(v) => axum::Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    }
+}
+
+/// Fleet durability: hold one frame for its owner (fsynced before the answer).
+async fn peer_frame(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+    use crate::follower::{FrameReq, FrameResp};
+    use rcell_logic::fleet::Refusal;
+    let r: FrameReq = match signed_json(&node, "/peer/frame", req).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    // Trace mode: the append and its step are one ordered event.
+    let _order = match &node.spec_trace {
+        Some(s) => Some(s.order.clone().lock_owned().await),
+        None => None,
+    };
+    let res = tokio::task::block_in_place(|| node.follower.append(&r));
+    json_or_500(res.map(|a| match a {
+        Ok(a) => {
+            if a.appended {
+                if let Some(scope) = crate::types::Scope::from_key(&r.cell) {
+                    let step = rcell_logic::trace::Step::new(
+                        rcell_logic::trace::Action::StreamFrame { follower: node.cfg.node_id.clone() },
+                        &r.owner,
+                    );
+                    node.trace(&scope, step);
+                }
+            }
+            FrameResp::Held(a.end)
+        }
+        Err(Refusal::Sealed { .. }) => FrameResp::Sealed,
+        Err(Refusal::Gap { end }) => FrameResp::Gap(end),
+    }))
+}
+
+async fn peer_seal(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+    let r: crate::follower::SealReq = match signed_json(&node, "/peer/seal", req).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    json_or_500(tokio::task::block_in_place(|| node.follower.seal(&r)))
+}
+
+async fn peer_fetch(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+    let r: crate::follower::FetchReq = match signed_json(&node, "/peer/fetch", req).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    json_or_500(node.follower.fetch(&r).map(|o| o.map(crate::types::Bytes64)))
+}
+
+async fn peer_forget(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+    let r: crate::follower::ForgetReq = match signed_json(&node, "/peer/forget", req).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    json_or_500(node.follower.forget(&r))
 }
 
 async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {

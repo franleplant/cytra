@@ -47,7 +47,7 @@ CellPersistence CellPersistence_BreakReread           sim:300000:40     NoLostAc
 CellPersistence CellPersistence_BreakLink4            sim:2000000:60    NoFault
 CellPersistence CellPersistence_BreakGCReread         sim:300000:40     NoFault
 CellPersistence CellPersistence_BreakGCPinned         sim:300000:40     NoFault
-CellPersistence CellPersistence_BreakPruneReread      sim:300000:40     NoFault
+CellPersistence CellPersistence_BreakPruneReread      sim:1000000:50    NoFault
 # Redundant guards: with atomic listings the own.json re-read alone keeps GC
 # safe, so removing both the marker and the own-top guard passes (README).
 CellPersistence CellPersistence_BreakNoMarkerGCOwnTop sim:300000:40     pass

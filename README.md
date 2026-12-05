@@ -6,7 +6,20 @@ rcell runs Durable-Object-style actors on your own machines, with celld's fleet
 model: nodes share nothing but an S3-compatible bucket, a conditional write gives
 one node ownership of an actor under a fencing epoch, every actor is a SQLite
 database replicated to the bucket, and a write is acknowledged only after it is
-durable in the bucket and the ownership record still names the writer.
+proven durable: on disk at every follower node named in the ownership record
+(the fleet proof), or in the bucket with the ownership record re-read (the
+bucket proof), whichever comes first.
+
+Like celld, epochs chain (a new owner continues the database instead of
+re-uploading it), large actors restore paged (pages fault in on demand),
+superseded epochs are garbage collected, outbound calls are output points
+and calls back into a busy actor run inside the waiting event, and cells
+are placed, shed and rebalanced across the fleet.
+
+The protocol is specified in TLA+ and model-checked with everystate, run in
+a deterministic simulator under adversarial schedules, tied to the specs by
+trace conformance of both simulator and real-node runs, and fuzzed. See
+[docs/verification.md](docs/verification.md).
 
 The difference from [celld](https://github.com/denoland/celld): an application
 is a **WebAssembly component compiled from Rust**, run by wasmtime, instead of a
@@ -268,11 +281,29 @@ Keep the internal listener on a private network: peer requests carry an HMAC
 bundled S3 server, then `kill -9`s the owner of an actor and shows the other
 node take it over with every acknowledged write intact.
 
+Node options for the protocol (`rcell node --help`): followers per cell
+epoch (`--followers`, default 1; 0 is the bucket proof only), the chain size
+above which a restore is paged, how often a cell snapshots itself, the epoch
+GC grace period, and resident-cell and memory limits for shedding.
+
 ## Testing locally
 
 ```sh
-just test     # = cargo test --workspace
+just test     # = cargo test --workspace (includes the simulator and trace conformance)
+just verify   # specs, tests, a simulation soak, simulator trace conformance, fuzz smoke
 ```
+
+- `specs/`: the TLA+ specifications, each configuration with a pinned
+  verdict (`just specs`); see [docs/verification.md](docs/verification.md).
+- `crates/rcell-sim`: deterministic simulation of the protocol code over
+  thousands of seeded adversarial schedules, with every deliberately broken
+  variant required to be caught.
+- `crates/rcell/tests/protocol.rs`: fleet durability through a bucket outage
+  and an owner crash, a dead follower replaced, epoch GC, paged restore,
+  placement, shedding, rebalancing, and spec traces of a fleet run checked
+  with `everystate conform`.
+- `fuzz/`: local-s3 against a model, follower seals, simulation schedules,
+  LTX decoding (`just fuzz <target>`).
 
 - `crates/local-s3/tests/conformance.rs`: the four conditional writes celld's
   storage probe requires, ranged reads, listing with pagination, bulk delete,
@@ -280,7 +311,8 @@ just test     # = cargo test --workspace
 - `crates/rcell/tests/ltx_spike.rs`: the replication contract rcell relies on
   (every epoch prefix is self-contained after its first sync).
 - `crates/rcell/tests/fleet.rs`: real wasm components on in-process fleets:
-  storage, rollback, RPC, KV, R2, alarms, re-entrancy, two-node single
+  storage, rollback, RPC, KV, R2, alarms, re-entrant calls on one node and
+  across nodes, two-node single
   ownership under 40 concurrent writes, failover after a crash, idle
   eviction and restore, a fenced owner never acknowledging, cron exactly once
   per occurrence across two nodes, and redeploys that keep state.
@@ -315,6 +347,10 @@ and refuses a store that ignores conditions.
 | `wit/rcell.wit` | the host/guest contract |
 | `crates/rcell-sdk` | the guest SDK actors are written with |
 | `crates/rcell` | the node, CLI, and `rcell dev` |
+| `crates/rcell-logic` | the coordination protocol: decisions and the per-cell orchestration |
+| `crates/rcell-sim` | deterministic simulation of the protocol |
+| `specs` | TLA+ specifications, pinned verdicts, conformance configs |
+| `fuzz` | cargo-fuzz targets |
 | `crates/local-s3` | local S3-compatible server (library + binary) |
 | `crates/ltx` | celld's LTX replication crate, vendored unchanged (Apache-2.0) |
 | `examples/counter` | an example application |
