@@ -10,6 +10,7 @@
 //! | `cells/<scope>/ltx/e<epoch>/…` | LTX replication of the cell's SQLite |
 //! | `deploy/current.json` | the active deployment |
 //! | `deploy-blobs/<sha256>.wasm` | component binaries, content addressed |
+//! | `deploy-assets/<sha256>` | static asset bodies, content addressed |
 //! | `wake/<scope>@<at_ms>` | alarm hints (SQLite holds the truth) |
 //! | `cron/<hash>/<occurrence>` | once-per-occurrence cron claims |
 //! | `probe/…` | storage self-test objects |

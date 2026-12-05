@@ -33,6 +33,8 @@ pub struct NodeConfig {
     /// in-process test fleets set this false.
     pub exit_on_fence: bool,
     pub limits: Limits,
+    /// Bound on the in-memory static asset cache.
+    pub asset_cache_bytes: usize,
 }
 
 impl NodeConfig {
@@ -46,6 +48,7 @@ impl NodeConfig {
             tick: Duration::from_secs(1),
             exit_on_fence: true,
             limits: Limits::default(),
+            asset_cache_bytes: 64 << 20,
         }
     }
 }
@@ -58,6 +61,9 @@ pub struct Deployment {
     pub wasm_sha256: String,
     pub config: crate::config::AppConfig,
     pub created_ms: i64,
+    /// Static assets: URL path → content-addressed body (`deploy-assets/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<crate::assets::AssetManifest>,
 }
 
 pub struct Node {
@@ -66,6 +72,7 @@ pub struct Node {
     pub bucket: Bucket,
     pub http: reqwest::Client,
     pub engine: Arc<Engine>,
+    pub asset_cache: crate::assets::AssetCache,
     app: RwLock<Option<Arc<LoadedApp>>>,
     cells: Mutex<HashMap<Scope, CellHandle>>,
     next_gen: AtomicU64,
@@ -77,9 +84,21 @@ pub struct Node {
     pub started_ms: i64,
 }
 
+/// `fleet/peer-auth.json`: the HMAC secret for peer and operator requests.
 #[derive(Serialize, Deserialize)]
-struct PeerAuth {
-    secret: String,
+pub struct PeerAuth {
+    pub secret: String,
+}
+
+/// HMAC-SHA256 over `ts \n path \n body`, hex encoded.
+pub fn sign(secret: &[u8], ts: &str, path: &str, body: &[u8]) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret).expect("hmac key");
+    mac.update(ts.as_bytes());
+    mac.update(b"\n");
+    mac.update(path.as_bytes());
+    mac.update(b"\n");
+    mac.update(body);
+    hex::encode(mac.finalize().into_bytes())
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -128,6 +147,7 @@ impl Node {
                 .timeout(Duration::from_secs(60))
                 .build()?,
             engine,
+            asset_cache: crate::assets::AssetCache::new(cfg.asset_cache_bytes),
             app: RwLock::new(None),
             cells: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
@@ -347,13 +367,7 @@ impl Node {
     }
 
     pub fn sign(&self, ts: &str, path: &str, body: &[u8]) -> String {
-        let mut mac = HmacSha256::new_from_slice(&self.peer_secret).expect("hmac key");
-        mac.update(ts.as_bytes());
-        mac.update(b"\n");
-        mac.update(path.as_bytes());
-        mac.update(b"\n");
-        mac.update(body);
-        hex::encode(mac.finalize().into_bytes())
+        sign(&self.peer_secret, ts, path, body)
     }
 
     /// Verify a peer request's HMAC and clock window.
@@ -464,6 +478,7 @@ impl Node {
         let mut app = self.engine.load(dep.version, &wasm, dep.config.clone()).await?;
         if let Some(a) = Arc::get_mut(&mut app) {
             a.limits = self.cfg.limits.clone();
+            a.assets = dep.assets.clone().map(Arc::new);
         }
         tracing::info!(version = dep.version, name = %dep.name, classes = ?app.classes, "deployment loaded");
         *self.app.write().unwrap() = Some(app);

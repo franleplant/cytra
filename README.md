@@ -77,6 +77,8 @@ The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 | Transactions | each event is one transaction: `Err` or a trap rolls back every write |
 | KV | `Kv::new("BINDING")`; each namespace is itself a replicated cell |
 | R2 | `Bucket::new("BINDING")`; objects stored directly in the fleet bucket |
+| D1 | `D1::new("DB").prepare(sql).bind(params![..]).all()/first()/run()`, `batch(..)` (one transaction), `exec(sql)`; each database is a replicated cell with one owner, reads never upload |
+| Static assets | `assets.directory` served by every node before the worker (ETag/304, `html_handling`, `not_found_handling`, `run_worker_first`); `Assets::new("ASSETS").fetch(req)` from the worker |
 | Cron | `triggers.crons`, run once per occurrence across the fleet (5 or 6 fields) |
 | Other | `var()`, outbound `fetch()`, `log::*`, `now_ms()` |
 | Limits | 128 MB memory per instance, 30 s per event, re-entrant call cycles refused |
@@ -91,6 +93,8 @@ Application config is `rcell.json`, the analogue of `wrangler.json`:
   "vars": { "GREETING_TARGET": "rust actors" },
   "kv_namespaces": [{ "binding": "CACHE", "id": "cache" }],
   "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
+  "d1_databases": [{ "binding": "DB", "database_name": "main", "migrations_dir": "migrations" }],
+  "assets": { "directory": "public", "binding": "ASSETS", "not_found_handling": "single-page-application" },
   "triggers": { "crons": ["*/5 * * * *"] }
 }
 ```
@@ -104,7 +108,27 @@ rcell node --node-id a --listen 0.0.0.0:8080 --internal-listen 10.0.0.12:8081
 rcell node --node-id b --listen 0.0.0.0:8080 --internal-listen 10.0.0.13:8081
 rcell diagnose      # storage self-test + probe of every live node
 rcell cells         # actor instances and their owners
+rcell d1 migrations apply DB --path examples/assets-d1
+rcell d1 execute DB --command "SELECT * FROM notes"
 ```
+
+`rcell deploy` uploads each asset once under `deploy-assets/<sha256>` and
+records a manifest (path, digest, size, content type, ETag) in the deployment
+record. A node keeps asset bodies in a bounded memory cache (64 MiB by
+default). Asset routing follows Cloudflare: only `GET` and `HEAD` are looked
+up, `auto-trailing-slash` maps `/about` to `about.html` and `/docs/` to
+`docs/index.html` and redirects (307) the other spellings, and
+`not_found_handling` applies to browser navigations (`Sec-Fetch-Mode:
+navigate`) while other misses go to the worker; through the binding it always
+applies.
+
+`rcell d1` finds a live node through the leases in the bucket and sends the
+SQL to its internal listener, signed with the fleet secret; the node routes it
+to the database's owner as it routes a worker's binding call. `rcell dev`
+applies pending migrations at start and after every redeploy, and redeploys
+when the sources, the asset directory or a migrations directory change.
+Migrations are recorded in `d1_migrations` (wrangler's table), each applied
+in one transaction with its record.
 
 A node finds its peers through the bucket; there is no membership service.
 Keep the internal listener on a private network: peer requests carry an HMAC
@@ -130,6 +154,12 @@ just test     # = cargo test --workspace
   ownership under 40 concurrent writes, failover after a crash, idle
   eviction and restore, a fenced owner never acknowledging, cron exactly once
   per occurrence across two nodes, and redeploys that keep state.
+- `crates/rcell/tests/assets_d1.rs`: the `examples/assets-d1` component:
+  asset serving, 304s, redirects, SPA fallback, nearest 404 page,
+  `run_worker_first`, the assets binding, the content-addressed upload; D1
+  CRUD from two nodes with one owner, batch rollback, read-only queries that
+  upload nothing, migrations applied once, D1 from an actor, the `rcell d1`
+  path, and failover with every acknowledged write intact.
 
 To run against another S3-compatible store instead, start nodes with
 `--endpoint`; every node runs the conditional-write self-test before serving
@@ -145,6 +175,7 @@ and refuses a store that ignores conditions.
 | `crates/local-s3` | local S3-compatible server (library + binary) |
 | `crates/ltx` | celld's LTX replication crate, vendored unchanged (Apache-2.0) |
 | `examples/counter` | an example application |
+| `examples/assets-d1` | static assets plus a D1 database |
 
 ## License
 

@@ -46,6 +46,8 @@ pub mod bindings {
 }
 
 use bindings::exports::rcell::app::handlers as wit_handlers;
+use bindings::rcell::app::assets as wit_assets;
+use bindings::rcell::app::d1 as wit_d1;
 use bindings::rcell::app::env as wit_env;
 use bindings::rcell::app::storage as wit_storage;
 use bindings::rcell::app::types as wit;
@@ -459,6 +461,34 @@ impl SqlValue {
             _ => None,
         }
     }
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            SqlValue::Real(f) => Some(*f),
+            SqlValue::Integer(i) => Some(*i as f64),
+            _ => None,
+        }
+    }
+    pub fn is_null(&self) -> bool {
+        matches!(self, SqlValue::Null)
+    }
+    /// The JSON rendering D1 uses: a blob is an array of byte numbers.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            SqlValue::Null => serde_json::Value::Null,
+            SqlValue::Integer(i) => (*i).into(),
+            SqlValue::Real(f) => serde_json::Number::from_f64(*f)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null),
+            SqlValue::Text(s) => s.clone().into(),
+            SqlValue::Blob(b) => b.iter().map(|x| serde_json::Value::from(*x)).collect(),
+        }
+    }
+}
+
+impl From<bool> for SqlValue {
+    fn from(v: bool) -> Self {
+        SqlValue::Integer(v as i64)
+    }
 }
 
 /// Build a parameter list: `params![1, "a", None::<i64>]`.
@@ -542,6 +572,199 @@ impl Bucket {
     }
     pub fn list(&self, prefix: &str, limit: u32) -> Result<Vec<String>> {
         Ok(wit_env::r2_list(&self.0, prefix, limit)?)
+    }
+}
+
+/// A static assets binding (`assets.binding` in the config).
+///
+/// `fetch` serves a `GET` or `HEAD` request from the deployment's assets with
+/// the config's `html_handling` and `not_found_handling`; other methods get
+/// 405. The URL may be a path (`/style.css`) or an absolute URL.
+pub struct Assets(String);
+
+impl Assets {
+    pub fn new(binding: &str) -> Self {
+        Assets(binding.to_string())
+    }
+    pub fn fetch(&self, req: Request) -> Result<Response> {
+        Ok(wit_assets::assets_fetch(&self.0, &req.into())?.into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D1
+// ---------------------------------------------------------------------------
+
+/// A D1 database binding (`d1_databases` in the config).
+///
+/// ```ignore
+/// let db = D1::new("DB");
+/// db.prepare("INSERT INTO notes(body) VALUES (?)").bind(params!["hi"]).run()?;
+/// let rows = db.prepare("SELECT * FROM notes").all()?.results();
+/// ```
+///
+/// Every call goes to the node that owns the database. A call that writes
+/// returns after the write is durable in the bucket; a read never uploads.
+#[derive(Debug, Clone)]
+pub struct D1(String);
+
+/// A statement with its bound parameters. Exactly one SQL statement.
+#[derive(Debug, Clone)]
+pub struct PreparedStatement {
+    binding: String,
+    sql: String,
+    params: Vec<SqlValue>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct D1Meta {
+    pub changes: u64,
+    pub last_row_id: i64,
+    pub duration_ms: f64,
+    pub rows_written: u64,
+    pub changed_db: bool,
+}
+
+/// One statement's result: typed rows plus meta.
+#[derive(Debug, Clone, Default)]
+pub struct D1Result {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<SqlValue>>,
+    pub meta: D1Meta,
+}
+
+/// The result of [`D1::exec`].
+#[derive(Debug, Clone, Default)]
+pub struct D1ExecResult {
+    pub count: u32,
+    pub duration_ms: f64,
+}
+
+impl D1Result {
+    /// Each row as a JSON object keyed by column name (D1's `results`).
+    pub fn results(&self) -> Vec<serde_json::Map<String, serde_json::Value>> {
+        self.rows
+            .iter()
+            .map(|r| self.columns.iter().cloned().zip(r.iter().map(SqlValue::to_json)).collect())
+            .collect()
+    }
+    /// Each row deserialized from its JSON object.
+    pub fn results_as<T: serde::de::DeserializeOwned>(&self) -> Result<Vec<T>> {
+        self.results()
+            .into_iter()
+            .map(|m| Ok(serde_json::from_value(serde_json::Value::Object(m))?))
+            .collect()
+    }
+    /// Each row as a column-name map of typed values.
+    pub fn maps(&self) -> Vec<HashMap<String, SqlValue>> {
+        self.rows
+            .iter()
+            .map(|r| self.columns.iter().cloned().zip(r.iter().cloned()).collect())
+            .collect()
+    }
+    pub fn first(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.results().into_iter().next()
+    }
+}
+
+impl From<wit_d1::D1Result> for D1Result {
+    fn from(r: wit_d1::D1Result) -> Self {
+        D1Result {
+            columns: r.columns,
+            rows: r.rows,
+            meta: D1Meta {
+                changes: r.meta.changes,
+                last_row_id: r.meta.last_row_id,
+                duration_ms: r.meta.duration_ms,
+                rows_written: r.meta.rows_written,
+                changed_db: r.meta.changed_db,
+            },
+        }
+    }
+}
+
+impl D1 {
+    pub fn new(binding: &str) -> Self {
+        D1(binding.to_string())
+    }
+
+    pub fn prepare(&self, sql: impl Into<String>) -> PreparedStatement {
+        PreparedStatement {
+            binding: self.0.clone(),
+            sql: sql.into(),
+            params: Vec::new(),
+        }
+    }
+
+    /// Run statements in one transaction: all of them, or none when any
+    /// fails. One result per statement.
+    pub fn batch(&self, statements: &[PreparedStatement]) -> Result<Vec<D1Result>> {
+        let stmts: Vec<wit_d1::D1Statement> = statements
+            .iter()
+            .map(|s| wit_d1::D1Statement {
+                sql: s.sql.clone(),
+                params: s.params.clone(),
+            })
+            .collect();
+        Ok(wit_d1::d1_batch(&self.0, &stmts)?.into_iter().map(Into::into).collect())
+    }
+
+    /// Run one or more statements without parameters (e.g. a schema) in one
+    /// transaction.
+    pub fn exec(&self, sql: &str) -> Result<D1ExecResult> {
+        let r = wit_d1::d1_exec(&self.0, sql)?;
+        Ok(D1ExecResult {
+            count: r.count,
+            duration_ms: r.duration_ms,
+        })
+    }
+}
+
+impl PreparedStatement {
+    /// Bind positional parameters (`?` / `?NNN`), replacing earlier ones.
+    pub fn bind(mut self, params: &[SqlValue]) -> Self {
+        self.params = params.to_vec();
+        self
+    }
+
+    /// Run the statement and return every row.
+    pub fn all(&self) -> Result<D1Result> {
+        let mut out = D1::new(&self.binding).batch(std::slice::from_ref(self))?;
+        out.pop().ok_or_else(|| err!("no result"))
+    }
+
+    /// Same as [`all`](Self::all), named for statements run for effect.
+    pub fn run(&self) -> Result<D1Result> {
+        self.all()
+    }
+
+    /// The first row as a JSON object, or `None`.
+    pub fn first(&self) -> Result<Option<serde_json::Map<String, serde_json::Value>>> {
+        Ok(self.all()?.first())
+    }
+
+    /// The first row deserialized, or `None`.
+    pub fn first_as<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>> {
+        self.first()?
+            .map(|m| Ok(serde_json::from_value(serde_json::Value::Object(m))?))
+            .transpose()
+    }
+
+    /// One column of the first row, or `None` when there is no row.
+    pub fn first_value(&self, column: &str) -> Result<Option<SqlValue>> {
+        let r = self.all()?;
+        let Some(row) = r.rows.into_iter().next() else { return Ok(None) };
+        let i = r
+            .columns
+            .iter()
+            .position(|c| c == column)
+            .ok_or_else(|| err!("D1_COLUMN_NOTFOUND: column {column} not in the result"))?;
+        Ok(row.into_iter().nth(i))
+    }
+
+    /// The rows as arrays of typed values.
+    pub fn raw(&self) -> Result<Vec<Vec<SqlValue>>> {
+        Ok(self.all()?.rows)
     }
 }
 
@@ -721,7 +944,7 @@ macro_rules! app {
 pub mod prelude {
     pub use crate::storage;
     pub use crate::{
-        actor, err, fetch, log, now_ms, params, var, Actor, ActorId, ActorStub, Bucket, Error,
-        Kv, Request, Response, Result, SqlValue, Worker,
+        actor, err, fetch, log, now_ms, params, var, Actor, ActorId, ActorStub, Assets, Bucket,
+        D1Result, Error, Kv, PreparedStatement, Request, Response, Result, SqlValue, Worker, D1,
     };
 }

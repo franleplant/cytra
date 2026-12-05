@@ -94,6 +94,60 @@ interface env {
   log: func(level: u8, message: string);
 }
 
+// Static assets binding (`assets.binding` in the config).
+interface assets {
+  use types.{http-request, http-response};
+
+  // Serve a GET or HEAD request from the deployment's static assets, with
+  // the config's html_handling and not_found_handling. `req.url` may be a
+  // path or an absolute URL; only its path and query are used. Any other
+  // method answers 405; a miss answers 404 unless not_found_handling
+  // supplies a page.
+  assets-fetch: func(binding: string, req: http-request) -> result<http-response, string>;
+}
+
+// D1 database bindings (`d1_databases` in the config). Each database is a
+// replicated cell with one owner fleet-wide; a call that writes returns only
+// after the write is durable in the bucket.
+interface d1 {
+  use types.{sql-value};
+
+  record d1-statement {
+    sql: string,
+    params: list<sql-value>,
+  }
+
+  record d1-meta {
+    // Rows changed by the statement (INSERT, UPDATE, DELETE).
+    changes: u64,
+    // Rowid of the last inserted row; 0 when the statement inserted nothing.
+    last-row-id: s64,
+    duration-ms: f64,
+    rows-written: u64,
+    // False for a read-only statement.
+    changed-db: bool,
+  }
+
+  record d1-result {
+    columns: list<string>,
+    rows: list<list<sql-value>>,
+    meta: d1-meta,
+  }
+
+  record d1-exec-result {
+    count: u32,
+    duration-ms: f64,
+  }
+
+  // Prepared statements (one statement each) in one transaction: every
+  // result, or an error and nothing written.
+  d1-batch: func(binding: string, statements: list<d1-statement>) -> result<list<d1-result>, string>;
+
+  // One or more statements without parameters (e.g. a schema), in one
+  // transaction.
+  d1-exec: func(binding: string, sql: string) -> result<d1-exec-result, string>;
+}
+
 interface handlers {
   use types.{http-request, http-response, actor-id};
 
@@ -117,5 +171,7 @@ interface handlers {
 world app {
   import storage;
   import env;
+  import assets;
+  import d1;
   export handlers;
 }

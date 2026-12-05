@@ -51,13 +51,14 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// One cell: an actor instance or a KV namespace. Each cell has its own
-/// SQLite database, ownership record and replication prefix.
+/// One cell: an actor instance, a KV namespace or a D1 database. Each cell
+/// has its own SQLite database, ownership record and replication prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Scope {
     Actor { class: String, name: String },
     Kv { namespace: String },
+    D1 { database: String },
 }
 
 impl Scope {
@@ -73,6 +74,7 @@ impl Scope {
         match self {
             Scope::Actor { class, name } => format!("actor/{}/{}", enc(class), enc(name)),
             Scope::Kv { namespace } => format!("kv/{}", enc(namespace)),
+            Scope::D1 { database } => format!("d1/{}", enc(database)),
         }
     }
 
@@ -81,6 +83,7 @@ impl Scope {
         match (it.next()?, it.next(), it.next(), it.next()) {
             ("actor", Some(c), Some(n), None) => Some(Scope::actor(&dec(c), &dec(n))),
             ("kv", Some(ns), None, None) => Some(Scope::Kv { namespace: dec(ns) }),
+            ("d1", Some(db), None, None) => Some(Scope::D1 { database: dec(db) }),
             _ => None,
         }
     }
@@ -89,6 +92,7 @@ impl Scope {
         match self {
             Scope::Actor { class, name } => format!("{class}:{name}"),
             Scope::Kv { namespace } => format!("kv:{namespace}"),
+            Scope::D1 { database } => format!("d1:{database}"),
         }
     }
 }
@@ -146,6 +150,70 @@ pub enum KvOp {
     List { prefix: String, limit: u32 },
 }
 
+/// A SQL value on the wire (peer dispatch, the internal API).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum SqlVal {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(#[serde(with = "b64")] Vec<u8>),
+}
+
+impl SqlVal {
+    /// The JSON rendering D1 uses for a row value (a blob is an array of
+    /// byte numbers).
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            SqlVal::Null => serde_json::Value::Null,
+            SqlVal::Integer(i) => (*i).into(),
+            SqlVal::Real(f) => serde_json::Number::from_f64(*f)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null),
+            SqlVal::Text(s) => s.clone().into(),
+            SqlVal::Blob(b) => b.iter().map(|x| serde_json::Value::from(*x)).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct D1Statement {
+    pub sql: String,
+    #[serde(default)]
+    pub params: Vec<SqlVal>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct D1Meta {
+    /// Rows changed by this statement (INSERT, UPDATE, DELETE).
+    pub changes: u64,
+    /// The rowid of the last inserted row, or 0 when nothing was inserted.
+    pub last_row_id: i64,
+    pub duration_ms: f64,
+    pub rows_written: u64,
+    /// The statement could modify the database (it is not read-only).
+    pub changed_db: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct D1Result {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<SqlVal>>,
+    pub meta: D1Meta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum D1Op {
+    /// Prepared statements in one transaction; any failure rolls back all.
+    Batch { statements: Vec<D1Statement> },
+    /// One or more statements without parameters, in one transaction.
+    Exec { sql: String },
+    /// Run `sql` and record `name` in `d1_migrations`, once.
+    Migrate { name: String, sql: String },
+}
+
 /// An event delivered to a cell. At most one runs at a time per cell.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -158,6 +226,7 @@ pub enum Event {
     },
     Alarm,
     Kv { op: KvOp },
+    D1 { op: D1Op },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +243,10 @@ pub enum Reply {
         value: Option<Vec<u8>>,
     },
     KvKeys { keys: Vec<String> },
+    /// One result per statement of a D1 batch or exec.
+    D1Results { results: Vec<D1Result> },
+    /// A D1 migration: `applied` is false when it was already recorded.
+    D1Migrated { applied: bool },
     /// The handler failed; its writes were rolled back.
     Error { message: String },
 }

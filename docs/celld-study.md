@@ -93,6 +93,8 @@ engine-independent and hard to get right: LTX replication.
 | Cron: one run per occurrence | conditional create of `cron/<hash>/<occurrence>` (`node.rs::run_crons`) |
 | KV namespace = a cell | same: a host-implemented cell with its own SQLite (`cell.rs::kv_event`) |
 | R2 binding in the fleet bucket | `r2/<bucket>/<key>` in the fleet bucket |
+| D1 database = a cell | same: `cells/d1/<db>/`, a host-implemented cell (`d1.rs`); `rcell d1` goes through a node's signed internal route |
+| Static assets, uploaded with the deployment | `deploy-assets/<sha256>` plus a manifest in `deploy/current.json`; memory cache instead of celld's disk cache (`assets.rs`) |
 | `celld dev` with a local store | `rcell dev` with an embedded S3 server (`crates/local-s3`) |
 | `celld diagnose`, `cell list` | `rcell diagnose`, `rcell cells` |
 
@@ -142,8 +144,11 @@ These are honest gaps relative to celld, roughly in order of importance:
 5. **Placement.** No rebalancing, memory-pressure shedding, or resident-cell
    limit. Ownership goes to whichever node first receives traffic for a cell.
 6. **Platform surface.** No WebSockets (hibernatable or otherwise), streaming
-   bodies (requests and responses are buffered, 100 MB cap), Queues, D1 as a
-   separate binding, Workflows, static assets, containers, or dynamic workers.
+   bodies (requests and responses are buffered, 100 MB cap), Queues,
+   Workflows, containers, or dynamic workers. Static assets have no
+   `_headers` / `_redirects` files, no `Range` requests, no route-pattern form
+   of `run_worker_first`, and no asset-only deployments (a component is
+   required). D1 has no `withSession()`, `dump()`, or `migrations list`.
 7. **Operations.** No OTLP telemetry, no waker lease (every node scans
    `wake/`), no GC of `cron/` claims, no GCS or Azure backends, and no replay
    protection on peer requests beyond the 60 s clock window.
