@@ -323,14 +323,8 @@ impl Node {
         body: Option<SharedBody>,
     ) -> Result<(Reply, Option<BodyStream>)> {
         let key = scope.key();
-        if chain.contains(&key) {
-            bail!(
-                "re-entrant call: {} is already handling an event in this call chain",
-                scope.display()
-            );
-        }
-        if chain.len() >= 16 {
-            bail!("call chain too deep");
+        if let rcell_logic::reentry::Admit::Refuse(why) = rcell_logic::reentry::admit(&chain, &key) {
+            bail!("{why}");
         }
         // Long enough to outlive a dead owner's lease, after which we take over.
         let deadline = tokio::time::Instant::now() + self.cfg.ttl + Duration::from_secs(5);
@@ -401,12 +395,11 @@ impl Node {
                 .clone()
         };
         let (tx, rx) = oneshot::channel();
-        if handle
-            .tx
-            .send(CellMsg::Event { event, chain, body, reply: tx })
-            .await
-            .is_err()
-        {
+        // A call from inside this cell's own call chain re-enters it: it
+        // runs inside the waiting event (rcell_logic::reentry), not behind it.
+        let reentrant = chain.contains(&scope.key());
+        let queue = if reentrant { &handle.reentry } else { &handle.tx };
+        if queue.send(CellMsg::Event { event, chain, body, reply: tx }).await.is_err() {
             return CellOutcome::Retry;
         }
         rx.await.unwrap_or(CellOutcome::Retry)

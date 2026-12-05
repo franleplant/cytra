@@ -513,9 +513,39 @@ impl HostState {
     }
 
     fn conn(&self) -> Result<&rusqlite::Connection, String> {
-        self.conn
+        let c = self
+            .conn
             .as_ref()
-            .ok_or_else(|| "storage is only available inside an actor".to_string())
+            .ok_or_else(|| "storage is only available inside an actor".to_string())?;
+        // After an output point the event continues in a new transaction,
+        // opened by its next storage access.
+        if self.ev.durability.is_some() && !self.ev.committed && c.is_autocommit() {
+            c.execute_batch("BEGIN IMMEDIATE").map_err(sqlerr)?;
+        }
+        Ok(c)
+    }
+
+    /// An outbound call from an actor event is output (Cloudflare's output
+    /// gate): the writes made so far commit and are made durable before it
+    /// leaves. The event goes on in a new transaction, so a call that comes
+    /// back into this actor (re-entrancy) can run its own.
+    async fn output_point(&mut self) -> Result<(), String> {
+        if self.ev.committed || self.ev.durability.is_none() {
+            return Ok(());
+        }
+        let Some(conn) = self.conn.as_ref() else { return Ok(()) };
+        let wrote = total_changes(conn) != self.ev.txn_changes;
+        if !conn.is_autocommit() {
+            conn.execute_batch("COMMIT").map_err(sqlerr)?;
+        }
+        self.ev.txn_changes = total_changes(conn);
+        if wrote {
+            let d = self.ev.durability.clone().ok_or("no durability channel")?;
+            let (tx, rx) = oneshot::channel();
+            d.send(tx).map_err(|_| "the cell stopped")?;
+            rx.await.map_err(|_| "the cell stopped".to_string())??;
+        }
+        Ok(())
     }
 
     /// The connection, for a write.
@@ -815,6 +845,7 @@ impl rcell::app::env::Host for HostState {
     }
 
     async fn actor_fetch(&mut self, id: ActorId, req: HttpRequest) -> Result<HttpResponse, String> {
+        self.output_point().await?;
         let scope = Scope::actor(&id.class, &id.name);
         let ws = self.claim_offer(&scope, &req.headers);
         let event = Event::Fetch { req: from_wit_req(req), ws };
@@ -831,6 +862,7 @@ impl rcell::app::env::Host for HostState {
     }
 
     async fn actor_call(&mut self, id: ActorId, method: String, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+        self.output_point().await?;
         match self.dispatcher(Scope::actor(&id.class, &id.name), Event::Call { method, payload }).await? {
             Reply::Bytes { data } => Ok(data),
             Reply::Error { message } => Err(message),
@@ -839,6 +871,7 @@ impl rcell::app::env::Host for HostState {
     }
 
     async fn kv_get(&mut self, namespace: String, key: String) -> Result<Option<Vec<u8>>, String> {
+        self.output_point().await?;
         match self.kv(&namespace, KvOp::Get { key }).await? {
             Reply::KvValue { value } => Ok(value),
             other => Err(format!("unexpected reply {other:?}")),
@@ -846,14 +879,17 @@ impl rcell::app::env::Host for HostState {
     }
 
     async fn kv_put(&mut self, namespace: String, key: String, value: Vec<u8>) -> Result<(), String> {
+        self.output_point().await?;
         self.kv(&namespace, KvOp::Put { key, value }).await.map(|_| ())
     }
 
     async fn kv_delete(&mut self, namespace: String, key: String) -> Result<(), String> {
+        self.output_point().await?;
         self.kv(&namespace, KvOp::Delete { key }).await.map(|_| ())
     }
 
     async fn kv_list(&mut self, namespace: String, prefix: String, limit: u32) -> Result<Vec<String>, String> {
+        self.output_point().await?;
         match self.kv(&namespace, KvOp::List { prefix, limit }).await? {
             Reply::KvKeys { keys } => Ok(keys),
             other => Err(format!("unexpected reply {other:?}")),
@@ -861,6 +897,7 @@ impl rcell::app::env::Host for HostState {
     }
 
     async fn r2_get(&mut self, bucket: String, key: String) -> Result<Option<Vec<u8>>, String> {
+        self.output_point().await?;
         let (node, k) = self.r2_key(&bucket, &key)?;
         node.bucket
             .get(&k)
@@ -870,16 +907,19 @@ impl rcell::app::env::Host for HostState {
     }
 
     async fn r2_put(&mut self, bucket: String, key: String, value: Vec<u8>) -> Result<(), String> {
+        self.output_point().await?;
         let (node, k) = self.r2_key(&bucket, &key)?;
         node.bucket.put(&k, value).await.map(|_| ()).map_err(|e| format!("{e:#}"))
     }
 
     async fn r2_delete(&mut self, bucket: String, key: String) -> Result<(), String> {
+        self.output_point().await?;
         let (node, k) = self.r2_key(&bucket, &key)?;
         node.bucket.delete(&k).await.map_err(|e| format!("{e:#}"))
     }
 
     async fn r2_list(&mut self, bucket: String, prefix: String, limit: u32) -> Result<Vec<String>, String> {
+        self.output_point().await?;
         let (node, base) = self.r2_key(&bucket, "")?;
         let all = node
             .bucket
@@ -894,6 +934,7 @@ impl rcell::app::env::Host for HostState {
     }
 
     async fn http_fetch(&mut self, req: HttpRequest) -> Result<HttpResponse, String> {
+        self.output_point().await?;
         let node = self.node()?;
         let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
         let mut rb = node.http.request(method, &req.url);
@@ -972,6 +1013,7 @@ impl rcell::app::d1::Host for HostState {
         binding: String,
         statements: Vec<rcell::app::d1::D1Statement>,
     ) -> Result<Vec<rcell::app::d1::D1Result>, String> {
+        self.output_point().await?;
         let statements = statements
             .into_iter()
             .map(|s| types::D1Statement {
@@ -999,6 +1041,7 @@ impl rcell::app::d1::Host for HostState {
     }
 
     async fn d1_exec(&mut self, binding: String, sql: String) -> Result<rcell::app::d1::D1ExecResult, String> {
+        self.output_point().await?;
         match self.d1(&binding, types::D1Op::Exec { sql }).await? {
             Reply::D1Results { results } => Ok(rcell::app::d1::D1ExecResult {
                 count: results.len() as u32,
@@ -1103,6 +1146,7 @@ impl rcell::app::workflow_types::Host for HostState {}
 
 impl rcell::app::queues::Host for HostState {
     async fn send(&mut self, binding: String, messages: Vec<OutgoingMessage>) -> Result<(), String> {
+        self.output_point().await?;
         use crate::queue::{MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, MAX_MESSAGE_BYTES};
         let node = self.node()?;
         let app = node.app().ok_or("no deployment loaded")?;
@@ -1158,6 +1202,7 @@ fn instance_status(s: &str) -> InstanceStatus {
 
 impl rcell::app::workflows::Host for HostState {
     async fn create(&mut self, binding: String, id: Option<String>, params: Vec<u8>) -> Result<String, String> {
+        self.output_point().await?;
         let (_, name) = self.workflow_name(&binding)?;
         let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         if !crate::workflow::valid_id(&id) {
@@ -1174,6 +1219,7 @@ impl rcell::app::workflows::Host for HostState {
     }
 
     async fn status(&mut self, binding: String, id: String) -> Result<InstanceInfo, String> {
+        self.output_point().await?;
         let scope = self.existing_instance(&binding, &id).await?;
         match self.service(scope, Event::Workflow { op: types::WorkflowOp::Status }).await? {
             Reply::Bytes { data } => {
@@ -1189,6 +1235,7 @@ impl rcell::app::workflows::Host for HostState {
     }
 
     async fn control(&mut self, binding: String, id: String, action: InstanceAction) -> Result<(), String> {
+        self.output_point().await?;
         let scope = self.existing_instance(&binding, &id).await?;
         let op = match action {
             InstanceAction::Pause => types::WorkflowOp::Pause,
@@ -1299,6 +1346,7 @@ impl rcell::app::streams::Host for HostState {
         req: HttpRequest,
         body: Option<Resource<IncomingBody>>,
     ) -> Result<(ResponseHead, Resource<IncomingBody>), String> {
+        self.output_point().await?;
         let shared = match body {
             Some(r) => Some(SharedBody::new(self.take_incoming(r)?)),
             None => None,
@@ -1331,6 +1379,7 @@ impl rcell::app::streams::Host for HostState {
         req: HttpRequest,
         body: Option<Resource<IncomingBody>>,
     ) -> Result<(ResponseHead, Resource<IncomingBody>), String> {
+        self.output_point().await?;
         let node = self.node()?;
         let stream = match body {
             Some(r) => Some(self.take_incoming(r)?),

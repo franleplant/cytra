@@ -49,14 +49,23 @@ async fn single_node_platform_surface() {
     assert_eq!(req("DELETE", &n, "/files/docs/a.txt", "").await.0, 204);
     assert_eq!(get(&n, "/files/docs/a.txt").await.0, 404);
 
-    // Re-entrant self-call is refused, not deadlocked.
+    // A re-entrant self-call runs inside the waiting event and sees the
+    // write made before the outbound call (it committed at that point).
+    let before = value(&n, "x").await;
     let (s, body) = get(&n, "/selfcall/x").await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(body.trim(), (before + 1).to_string(), "{body}");
+    // Nested re-entrancy within the depth limit works; deeper is refused.
+    let (s, body) = get(&n, "/recurse/x/3").await;
+    assert_eq!((s, body.trim()), (200, (before + 1).to_string().as_str()));
+    let (s, body) = get(&n, "/recurse/x/9").await;
     assert_eq!(s, 409, "{body}");
-    assert!(body.contains("re-entrant"), "{body}");
+    assert!(body.contains("nested more than"), "{body}");
 
     // Alarms.
+    let before = value(&n, "x").await;
     assert_eq!(post(&n, "/counter/x/alarm?in=200").await.1, "scheduled");
-    eventually("alarm adds 100", Duration::from_secs(10), async || value(&n, "x").await == 102).await;
+    eventually("alarm adds 100", Duration::from_secs(10), async || value(&n, "x").await == before + 100).await;
     // The hint is gone once the alarm ran.
     eventually("wake hint removed", Duration::from_secs(5), async || {
         fleet.bucket.list("wake/").await.unwrap().is_empty()
@@ -90,6 +99,14 @@ async fn two_nodes_one_owner_and_serialized_events() {
     }
     assert_eq!(value(&a, "shared").await, 40);
     assert_eq!(value(&b, "shared").await, 40);
+
+    // Re-entrancy across nodes: X lives on a, Y on b; X calls Y and Y calls
+    // back into X while X's event waits (through the peer hop both ways).
+    assert_eq!(post(&a, "/counter/px/inc").await.1, "1");
+    assert_eq!(post(&b, "/counter/py/inc").await.1, "1");
+    let (s, body) = get(&a, "/pingpong/px/py").await;
+    assert_eq!((s, body.trim()), (200, "2"), "{body}");
+    assert_eq!(value(&b, "px").await, 2);
 
     // Exactly one node holds the cell, and the record names it.
     let scope = Scope::actor("Counter", "shared");

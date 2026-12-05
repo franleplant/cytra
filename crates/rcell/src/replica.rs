@@ -101,6 +101,21 @@ impl HostEnv {
         f().await
     }
 
+    /// Another connection to the cell's database (a re-entrant event runs
+    /// on its own instance and connection).
+    pub fn open_connection(&self) -> Result<rusqlite::Connection> {
+        let l = self.local.borrow();
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match &l.paged_vfs {
+            Some(name) => rusqlite::Connection::open_with_flags_and_vfs(&l.db_path, flags, name.as_str())?,
+            None => rusqlite::Connection::open_with_flags(&l.db_path, flags)?,
+        };
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(conn)
+    }
+
     /// Whether this activation acquired own.json (reported `Acquire`).
     pub fn acquired(&self) -> bool {
         self.acquired.get()

@@ -25,9 +25,19 @@ async fn qw_fleet() -> Fleet {
 }
 
 async fn sink(n: &Running) -> Value {
-    let (s, body) = get(n, "/sink").await;
-    assert_eq!(s, 200, "{body}");
-    serde_json::from_str(&body).unwrap()
+    // After an owner crash, the first reads may time out while the Sink
+    // actor waits out the dead owner's lease (longer than the event timeout
+    // some tests set); retry until the takeover completes.
+    let mut last = String::new();
+    for _ in 0..30 {
+        let (s, body) = get(n, "/sink").await;
+        if s == 200 {
+            return serde_json::from_str(&body).unwrap();
+        }
+        last = body;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    panic!("/sink never answered: {last}");
 }
 
 /// Deliveries recorded for `queue`, in order.

@@ -31,6 +31,8 @@ use tokio::sync::{mpsc, oneshot};
 #[derive(Clone)]
 pub struct CellHandle {
     pub tx: mpsc::Sender<CellMsg>,
+    /// Calls from inside the cell's own call chain (re-entrant calls).
+    pub reentry: mpsc::Sender<CellMsg>,
     pub gen: u64,
 }
 
@@ -77,8 +79,9 @@ impl SharedReply {
 
 pub fn spawn(node: Arc<Node>, scope: Scope, gen: u64) -> CellHandle {
     let (tx, rx) = cell_channel();
-    executors().spawn(gen, Box::new(move || Box::pin(run(node, scope, gen, rx))));
-    CellHandle { tx, gen }
+    let (reentry, reentry_rx) = cell_channel();
+    executors().spawn(gen, Box::new(move || Box::pin(run(node, scope, gen, rx, reentry_rx))));
+    CellHandle { tx, reentry, gen }
 }
 
 // ---------------------------------------------------------------------------
@@ -133,7 +136,7 @@ fn executors() -> &'static Executors {
 }
 
 /// Answer everything still queued, after removing this task from the node.
-async fn drain(node: &Node, scope: &Scope, gen: u64, mut rx: mpsc::Receiver<CellMsg>, outcome: impl Fn() -> CellOutcome) {
+async fn drain(node: &Node, scope: &Scope, gen: u64, mut rx: mpsc::Receiver<CellMsg>, outcome: impl Fn() -> CellOutcome + Copy) {
     node.remove_cell(scope, gen);
     rx.close();
     while let Some(msg) = rx.recv().await {
@@ -149,17 +152,31 @@ async fn drain(node: &Node, scope: &Scope, gen: u64, mut rx: mpsc::Receiver<Cell
     }
 }
 
-async fn run(node: Arc<Node>, scope: Scope, gen: u64, mut rx: mpsc::Receiver<CellMsg>) {
+/// Answer both of a stopping cell's queues.
+async fn drain_all(node: &Node, scope: &Scope, gen: u64, rx: mpsc::Receiver<CellMsg>, cell: &mut ActiveCell) {
+    let reentry = std::mem::replace(&mut cell.reentry_rx, mpsc::channel(1).1);
+    drain(node, scope, gen, reentry, || CellOutcome::Retry).await;
+    drain(node, scope, gen, rx, || CellOutcome::Retry).await;
+}
+
+async fn run(node: Arc<Node>, scope: Scope, gen: u64, mut rx: mpsc::Receiver<CellMsg>, reentry_rx: mpsc::Receiver<CellMsg>) {
     let mut cell = match activate(&node, &scope).await {
-        Ok(Activation::Local(cell)) => *cell,
+        Ok(Activation::Local(mut cell)) => {
+            cell.reentry_rx = reentry_rx;
+            *cell
+        }
         Ok(Activation::Remote(addr)) => {
-            drain(&node, &scope, gen, rx, || CellOutcome::Remote { addr: addr.clone() }).await;
+            let out = || CellOutcome::Remote { addr: addr.clone() };
+            drain(&node, &scope, gen, reentry_rx, out).await;
+            drain(&node, &scope, gen, rx, out).await;
             return;
         }
         Err(e) => {
             let msg = format!("activating {}: {e:#}", scope.display());
             tracing::warn!("{msg}");
-            drain(&node, &scope, gen, rx, || CellOutcome::Failed(msg.clone())).await;
+            let out = || CellOutcome::Failed(msg.clone());
+            drain(&node, &scope, gen, reentry_rx, out).await;
+            drain(&node, &scope, gen, rx, out).await;
             return;
         }
     };
@@ -173,10 +190,18 @@ async fn run(node: Arc<Node>, scope: Scope, gen: u64, mut rx: mpsc::Receiver<Cel
         if cell.fenced {
             node.remove_cell(&scope, gen);
             cell.stop(&node, false).await;
-            drain(&node, &scope, gen, rx, || CellOutcome::Retry).await;
+            drain_all(&node, &scope, gen, rx, &mut cell).await;
             return;
         }
-        let msg = match tokio::time::timeout(node.cfg.idle_evict, rx.recv()).await {
+        // Re-entrant calls normally arrive while an event waits (and are
+        // served inside it); one that arrives late is an ordinary event.
+        let next = async {
+            tokio::select! {
+                m = rx.recv() => m,
+                Some(m) = cell.reentry_rx.recv() => Some(m),
+            }
+        };
+        let msg = match tokio::time::timeout(node.cfg.idle_evict, next).await {
             Ok(Some(m)) => m,
             Ok(None) => break,
             Err(_) => {
@@ -208,19 +233,19 @@ async fn run(node: Arc<Node>, scope: Scope, gen: u64, mut rx: mpsc::Receiver<Cel
                 if cell.fenced {
                     tracing::error!(scope = %scope.display(), epoch = cell.epoch, "cell fenced: lost ownership or durability");
                     cell.stop(&node, false).await;
-                    drain(&node, &scope, gen, rx, || CellOutcome::Retry).await;
+                    drain_all(&node, &scope, gen, rx, &mut cell).await;
                     return;
                 }
             }
             CellMsg::Stop { release } => {
                 cell.stop(&node, release).await;
-                drain(&node, &scope, gen, rx, || CellOutcome::Retry).await;
+                drain_all(&node, &scope, gen, rx, &mut cell).await;
                 return;
             }
             CellMsg::StopAndAck { reply } => {
                 cell.stop(&node, true).await;
                 let _ = reply.send(());
-                drain(&node, &scope, gen, rx, || CellOutcome::Retry).await;
+                drain_all(&node, &scope, gen, rx, &mut cell).await;
                 return;
             }
         }
@@ -281,6 +306,7 @@ pub(crate) struct ActiveCell {
     last_gc_ms: i64,
     /// Set by the background fill of a paged activation.
     hydrated: Option<Arc<AtomicBool>>,
+    reentry_rx: mpsc::Receiver<CellMsg>,
 }
 
 const KV_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;";
@@ -409,6 +435,8 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
         frames_since_snapshot: 0,
         last_gc_ms: now_ms(),
         hydrated,
+        // Replaced by the cell task's own queue.
+        reentry_rx: mpsc::channel(1).1,
     })))
 }
 
@@ -687,9 +715,11 @@ impl ActiveCell {
             fenced,
             frames_since_snapshot,
             untiered,
+            reentry_rx,
             ..
         } = self;
         let Kind::Actor { class, name, inst, conn } = kind else { unreachable!() };
+        let (class_s, name_s) = (class.clone(), name.clone());
         let (instance, _) = inst.as_mut().expect("instance");
         let c = instance.store.data().conn.as_ref().expect("conn");
         c.execute_batch("BEGIN IMMEDIATE")?;
@@ -752,13 +782,19 @@ impl ActiveCell {
             loop {
                 tokio::select! {
                     r = &mut fut => break r,
-                    // A streamed response's commit point.
+                    // A commit point: a streamed response, or an outbound call.
                     Some(ack) = drx.recv() => {
                         let res = make_durable(env, proto, frames_since_snapshot, untiered).await;
                         if res.is_err() {
                             *fenced = true;
                         }
                         let _ = ack.send(res.map_err(|e| format!("write not acknowledged: {e:#}")));
+                    }
+                    // A call back into this actor from inside the outbound
+                    // call this event waits on.
+                    Some(m) = reentry_rx.recv() => {
+                        let mut ctx = Reentry { node, app: &app, env, proto, frames: frames_since_snapshot, untiered, fenced, rx: reentry_rx, class: &class_s, name: &name_s };
+                        run_reentrant(&mut ctx, m).await;
                     }
                 }
             }
@@ -804,9 +840,14 @@ impl ActiveCell {
                     None => {}
                 }
             }
-            c.execute_batch("COMMIT")?;
+            // After an output point the last segment may already be committed.
+            if !c.is_autocommit() {
+                c.execute_batch("COMMIT")?;
+            }
         } else {
-            c.execute_batch("ROLLBACK")?;
+            if !c.is_autocommit() {
+                c.execute_batch("ROLLBACK")?;
+            }
             if is_alarm {
                 retry_alarm(c)?;
             }
@@ -868,6 +909,88 @@ impl ActiveCell {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// What a re-entrant event needs from the cell whose event it re-enters.
+struct Reentry<'a> {
+    node: &'a Arc<Node>,
+    app: &'a Arc<LoadedApp>,
+    env: &'a HostEnv,
+    proto: &'a mut protocol::Cell,
+    frames: &'a mut u64,
+    untiered: &'a mut bool,
+    fenced: &'a mut bool,
+    rx: &'a mut mpsc::Receiver<CellMsg>,
+    class: &'a str,
+    name: &'a str,
+}
+
+/// Run a re-entrant event (rcell_logic::reentry): its own instance, its
+/// own connection and transaction, its own durability proof. It may itself
+/// call out and be re-entered, up to the admission depth.
+fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'b>> {
+    Box::pin(async move {
+        let CellMsg::Event { event, chain, reply, .. } = msg else { return };
+        let out: Result<Reply> = async {
+            let conn = ctx.env.open_connection()?;
+            let mut inst = ctx.app.instantiate(engine::HostState::actor(ctx.node, conn)).await?;
+            let (dtx, mut drx) = mpsc::unbounded_channel();
+            {
+                let st = inst.store.data_mut();
+                let mut chain = chain;
+                chain.push(Scope::actor(ctx.class, ctx.name).key());
+                st.chain = chain;
+                let c = st.conn.as_ref().expect("conn");
+                c.execute_batch("BEGIN IMMEDIATE")?;
+                let txn_changes = engine::total_changes(c);
+                st.ev = EventCtx {
+                    durability: Some(dtx),
+                    txn_changes,
+                    ..Default::default()
+                };
+            }
+            let id = engine::rcell::app::types::ActorId {
+                class: ctx.class.to_string(),
+                name: ctx.name.to_string(),
+            };
+            let result = {
+                let fut = inst.actor_event(&id, &event, ctx.app.limits.event_timeout);
+                tokio::pin!(fut);
+                loop {
+                    tokio::select! {
+                        r = &mut fut => break r,
+                        Some(ack) = drx.recv() => {
+                            let res = make_durable(ctx.env, ctx.proto, ctx.frames, ctx.untiered).await;
+                            if res.is_err() {
+                                *ctx.fenced = true;
+                            }
+                            let _ = ack.send(res.map_err(|e| format!("write not acknowledged: {e:#}")));
+                        }
+                        Some(m) = ctx.rx.recv() => run_reentrant(ctx, m).await,
+                    }
+                }
+            };
+            let ok = matches!(result, Ok(ref r) if !matches!(r, Reply::Error { .. }));
+            {
+                let c = inst.store.data().conn.as_ref().expect("conn");
+                if !c.is_autocommit() {
+                    c.execute_batch(if ok { "COMMIT" } else { "ROLLBACK" })?;
+                }
+            }
+            make_durable(ctx.env, ctx.proto, ctx.frames, ctx.untiered).await.inspect_err(|_| *ctx.fenced = true)?;
+            Ok(match result {
+                Ok(r) => r,
+                Err(trap) => Reply::Error {
+                    message: format!("actor trapped: {trap:#}"),
+                },
+            })
+        }
+        .await;
+        let _ = reply.send(match out {
+            Ok(r) => CellOutcome::Done(r, None),
+            Err(e) => CellOutcome::Failed(format!("re-entrant event: {e:#}")),
+        });
+    })
 }
 
 /// After a failed alarm handler: retry with exponential backoff, at most six
