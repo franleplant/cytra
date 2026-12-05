@@ -13,8 +13,13 @@
 //! - `_headers`: a pattern line, then indented `Name: value` lines that add
 //!   a header and `! Name` lines that remove one. Every matching rule
 //!   applies, in order; a header set by several rules is joined with `, `.
+//!
+//! Patterns match the percent-decoded path. Matching compiles each
+//! pattern to an anchored regular expression, which runs in time linear in
+//! the path, and paths longer than [`MAX_MATCH_PATH`] match no rule.
 
 use anyhow::{anyhow, bail, Context, Result};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -27,6 +32,9 @@ pub const MAX_HEADER_LINE: usize = 2_000;
 pub const MAX_STATIC_REDIRECTS: usize = 2_000;
 pub const MAX_DYNAMIC_REDIRECTS: usize = 100;
 pub const MAX_REDIRECT_LINE: usize = 1_000;
+/// Requests whose path (or host) is longer than this match no rule
+/// (Cloudflare's URL limit is 16 KiB).
+pub const MAX_MATCH_PATH: usize = 16 * 1024;
 
 /// Headers a rule may not touch: the transport owns them.
 const PROTECTED: &[&str] = &["connection", "content-length", "transfer-encoding"];
@@ -40,13 +48,23 @@ enum Token {
 
 /// A compiled URL pattern. It is stored as its source text and compiled
 /// again when a deployment record is read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Pattern {
     source: String,
     host: Option<Vec<Token>>,
     path: Vec<Token>,
+    host_re: Option<Regex>,
+    path_re: Regex,
 }
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl Eq for Pattern {}
 
 impl TryFrom<String> for Pattern {
     type Error = anyhow::Error;
@@ -88,7 +106,10 @@ impl Pattern {
         if path.contains(['?', '#']) {
             bail!("a pattern cannot hold a query or a fragment");
         }
-        Ok(Pattern { source: source.to_string(), host, path: tokens(path, &mut names)? })
+        let path = tokens(path, &mut names)?;
+        let host_re = host.as_deref().map(|h| compile(h, '.')).transpose()?;
+        let path_re = compile(&path, '/')?;
+        Ok(Pattern { source: source.to_string(), host, path, host_re, path_re })
     }
 
     pub fn source(&self) -> &str {
@@ -102,18 +123,49 @@ impl Pattern {
 
     /// The captures when `host` (lowercase, no port) and `path` (decoded)
     /// match.
+    /// Paths and hosts longer than [`MAX_MATCH_PATH`] never match.
     pub fn matches(&self, host: Option<&str>, path: &str) -> Option<Captures> {
-        let mut caps = Vec::new();
-        if let Some(h) = &self.host {
-            if !match_tokens(h, host?, '.', &mut caps) {
-                return None;
-            }
-        }
-        if !match_tokens(&self.path, path, '/', &mut caps) {
+        if path.len() > MAX_MATCH_PATH {
             return None;
         }
-        Some(caps.into_iter().collect())
+        let mut caps = Captures::new();
+        if let Some(re) = &self.host_re {
+            let host = host.filter(|h| h.len() <= MAX_MATCH_PATH)?;
+            collect(re, host, &mut caps)?;
+        }
+        collect(&self.path_re, path, &mut caps)?;
+        Some(caps)
     }
+}
+
+/// An anchored expression for `tokens`: a placeholder takes one or more
+/// characters other than `delim`, a splat takes any, both greedily (the
+/// longest capture the rest of the pattern allows, as a backtracking
+/// matcher would choose).
+fn compile(tokens: &[Token], delim: char) -> Result<Regex> {
+    let mut re = String::from("(?s)^");
+    let delim = regex::escape(&delim.to_string());
+    for t in tokens {
+        match t {
+            Token::Lit(l) => re.push_str(&regex::escape(l)),
+            Token::Param(n) => re.push_str(&format!("(?P<{n}>[^{delim}]+)")),
+            Token::Splat => re.push_str("(?P<splat>.*)"),
+        }
+    }
+    re.push('$');
+    Regex::new(&re).context("compiling the pattern")
+}
+
+/// Match `s` against `re` and add its named captures to `caps`. Only the
+/// captures of a successful match are copied.
+fn collect(re: &Regex, s: &str, caps: &mut Captures) -> Option<()> {
+    let m = re.captures(s)?;
+    for name in re.capture_names().flatten() {
+        if let Some(v) = m.name(name) {
+            caps.insert(name.to_string(), v.as_str().to_string());
+        }
+    }
+    Some(())
 }
 
 fn is_name_start(c: char) -> bool {
@@ -163,31 +215,8 @@ fn tokens(s: &str, names: &mut Vec<String>) -> Result<Vec<Token>> {
     Ok(out)
 }
 
-/// Backtracking match: a placeholder takes one or more characters other
-/// than `delim`, a splat takes any, both as many as the rest allows.
-fn match_tokens(tokens: &[Token], s: &str, delim: char, caps: &mut Vec<(String, String)>) -> bool {
-    let Some((first, rest)) = tokens.split_first() else { return s.is_empty() };
-    let (name, min, max) = match first {
-        Token::Lit(l) => {
-            return s.strip_prefix(l.as_str()).is_some_and(|r| match_tokens(rest, r, delim, caps));
-        }
-        Token::Param(n) => (n.as_str(), 1, s.find(delim).unwrap_or(s.len())),
-        Token::Splat => ("splat", 0, s.len()),
-    };
-    for end in (min..=max).rev() {
-        if !s.is_char_boundary(end) {
-            continue;
-        }
-        caps.push((name.to_string(), s[..end].to_string()));
-        if match_tokens(rest, &s[end..], delim, caps) {
-            return true;
-        }
-        caps.pop();
-    }
-    false
-}
-
-/// Replace each `:name` in `template` by its capture; unknown names stay.
+/// Replace each `:name` in `template` by its capture, percent-encoded with
+/// [`CAPTURE_ENCODE`]; unknown names stay.
 pub fn substitute(template: &str, caps: &Captures) -> String {
     let mut out = String::with_capacity(template.len());
     let mut chars = template.chars().peekable();
@@ -464,6 +493,31 @@ mod tests {
             assert!(Pattern::parse(bad, true).is_err(), "{bad}");
         }
         assert!(Pattern::parse("https://h/x", false).is_err());
+    }
+
+    #[test]
+    fn matching_a_long_path_is_linear() {
+        // The full set of dynamic rules against a path near the cap, five
+        // times. A backtracking matcher copying each candidate prefix
+        // spent about 1.4 s (10 GB of copies) on this.
+        let text: String = (0..MAX_DYNAMIC_REDIRECTS).map(|i| format!("/*/download{i} /x\n")).collect();
+        let rules = parse_redirects(&text).unwrap();
+        let long = format!("/{}", "a/".repeat(7 * 1024));
+        assert!(long.len() <= MAX_MATCH_PATH);
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            assert!(redirect(&rules, None, &long).is_none());
+        }
+        let p = Pattern::parse("/files/*/download", true).unwrap();
+        let multi = Pattern::parse("/:a-:b-:c-:d/*/x", true).unwrap();
+        let dashes = format!("/{}", "-".repeat(8 * 1024));
+        assert!(multi.matches(None, &dashes).is_none());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        // A match still captures, and over-long paths match nothing.
+        let ok = format!("/files/{}/download", "x".repeat(1000));
+        assert_eq!(p.matches(None, &ok).unwrap()["splat"].len(), 1000);
+        let over = format!("/files/{}/download", "x".repeat(MAX_MATCH_PATH));
+        assert!(p.matches(None, &over).is_none());
     }
 
     #[test]
