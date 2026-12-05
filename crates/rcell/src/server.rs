@@ -70,8 +70,31 @@ pub fn internal_router(node: Arc<Node>) -> Router {
         .route("/peer/dispatch", post(peer_dispatch))
         .route("/healthz", get(|| async { "ok" }))
         .route("/state", get(state))
+        .route("/workflow/:name/:id", get(workflow_status))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(node)
+}
+
+/// Operator route behind `rcell workflows status`: a workflow instance's
+/// status, read from its cell wherever it lives.
+async fn workflow_status(
+    State(node): State<Arc<Node>>,
+    axum::extract::Path((name, id)): axum::extract::Path<(String, String)>,
+) -> Response {
+    use crate::types::{Event, Reply, Scope, WorkflowOp};
+    let scope = Scope::Workflow { name, id };
+    let key = format!("cells/{}/own.json", scope.key());
+    match node.bucket.get(&key).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return (StatusCode::NOT_FOUND, "workflow instance not found").into_response(),
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
+    }
+    match node.dispatch(scope, Event::Workflow { op: WorkflowOp::Status }, vec![]).await {
+        Ok(Reply::Bytes { data }) => ([("content-type", "application/json")], data).into_response(),
+        Ok(Reply::Error { message }) => (StatusCode::NOT_FOUND, message).into_response(),
+        Ok(other) => (StatusCode::INTERNAL_SERVER_ERROR, format!("unexpected reply {other:?}")).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response(),
+    }
 }
 
 async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {

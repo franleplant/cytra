@@ -18,6 +18,7 @@ pub mod node;
 pub mod queue;
 pub mod server;
 pub mod types;
+pub mod workflow;
 
 use anyhow::{Context, Result};
 use std::net::SocketAddr;

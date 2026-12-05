@@ -47,10 +47,14 @@ pub mod bindings {
 
 use bindings::exports::rcell::app::handlers as wit_handlers;
 use bindings::exports::rcell::app::queue_consumer as wit_consumer;
+use bindings::exports::rcell::app::workflow_runner as wit_runner;
 use bindings::rcell::app::env as wit_env;
 use bindings::rcell::app::queue_types as wit_qt;
 use bindings::rcell::app::queues as wit_queues;
+use bindings::rcell::app::workflow_types as wit_wft;
+use bindings::rcell::app::workflows as wit_workflows;
 use std::rc::Rc;
+use std::time::Duration;
 
 pub use serde_json;
 use bindings::rcell::app::storage as wit_storage;
@@ -731,6 +735,283 @@ impl MessageBatch {
 }
 
 // ---------------------------------------------------------------------------
+// Workflows
+// ---------------------------------------------------------------------------
+
+/// The status of a workflow instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowStatus {
+    Queued,
+    Running,
+    Paused,
+    Waiting,
+    Complete,
+    Errored,
+    Terminated,
+}
+
+impl WorkflowStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WorkflowStatus::Queued => "queued",
+            WorkflowStatus::Running => "running",
+            WorkflowStatus::Paused => "paused",
+            WorkflowStatus::Waiting => "waiting",
+            WorkflowStatus::Complete => "complete",
+            WorkflowStatus::Errored => "errored",
+            WorkflowStatus::Terminated => "terminated",
+        }
+    }
+}
+
+impl From<wit_wft::InstanceStatus> for WorkflowStatus {
+    fn from(s: wit_wft::InstanceStatus) -> Self {
+        use wit_wft::InstanceStatus as S;
+        match s {
+            S::Queued => WorkflowStatus::Queued,
+            S::Running => WorkflowStatus::Running,
+            S::Paused => WorkflowStatus::Paused,
+            S::Waiting => WorkflowStatus::Waiting,
+            S::Complete => WorkflowStatus::Complete,
+            S::Errored => WorkflowStatus::Errored,
+            S::Terminated => WorkflowStatus::Terminated,
+        }
+    }
+}
+
+/// What [`WorkflowInstance::status`] reports.
+#[derive(Debug, Clone)]
+pub struct InstanceStatus {
+    pub status: WorkflowStatus,
+    /// The value `run` returned, once complete.
+    pub output: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+/// A workflow binding (`workflows` in the config).
+pub struct Workflow(String);
+
+impl Workflow {
+    pub fn new(binding: &str) -> Self {
+        Workflow(binding.to_string())
+    }
+    /// Create and queue a new instance. `id` defaults to a random id; an
+    /// existing id is an error.
+    pub fn create<P: serde::Serialize>(&self, id: Option<&str>, params: &P) -> Result<WorkflowInstance> {
+        let params = serde_json::to_vec(params)?;
+        let id = wit_workflows::create(&self.0, id, &params)?;
+        Ok(WorkflowInstance {
+            binding: self.0.clone(),
+            id,
+        })
+    }
+    /// A handle to an existing instance (an error when it does not exist).
+    pub fn get(&self, id: &str) -> Result<WorkflowInstance> {
+        let inst = WorkflowInstance {
+            binding: self.0.clone(),
+            id: id.to_string(),
+        };
+        inst.status()?;
+        Ok(inst)
+    }
+}
+
+/// A handle to one workflow instance.
+#[derive(Debug, Clone)]
+pub struct WorkflowInstance {
+    binding: String,
+    pub id: String,
+}
+
+impl WorkflowInstance {
+    pub fn status(&self) -> Result<InstanceStatus> {
+        let i = wit_workflows::status(&self.binding, &self.id)?;
+        Ok(InstanceStatus {
+            status: i.status.into(),
+            output: i.output.map(|b| serde_json::from_slice(&b)).transpose()?,
+            error: i.error,
+        })
+    }
+    pub fn pause(&self) -> Result<()> {
+        Ok(wit_workflows::control(&self.binding, &self.id, wit_wft::InstanceAction::Pause)?)
+    }
+    pub fn resume(&self) -> Result<()> {
+        Ok(wit_workflows::control(&self.binding, &self.id, wit_wft::InstanceAction::Resume)?)
+    }
+    pub fn terminate(&self) -> Result<()> {
+        Ok(wit_workflows::control(&self.binding, &self.id, wit_wft::InstanceAction::Terminate)?)
+    }
+}
+
+/// The input of [`WorkflowEntrypoint::run`].
+#[derive(Debug, Clone)]
+pub struct WorkflowEvent {
+    pub instance_id: String,
+    /// The params given to `create`, as JSON.
+    pub payload: Vec<u8>,
+    /// When the instance was created (Unix epoch milliseconds).
+    pub timestamp_ms: i64,
+}
+
+impl WorkflowEvent {
+    pub fn payload_json<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        Ok(serde_json::from_slice(&self.payload)?)
+    }
+}
+
+/// How the delay between step retries grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backoff {
+    Constant,
+    Linear,
+    Exponential,
+}
+
+/// Retries of a failed step (Cloudflare's defaults: 5 retries, 10 s,
+/// exponential).
+#[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    /// Retries after the first attempt.
+    pub limit: u32,
+    pub delay: Duration,
+    pub backoff: Backoff,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        RetryPolicy {
+            limit: 5,
+            delay: Duration::from_secs(10),
+            backoff: Backoff::Exponential,
+        }
+    }
+}
+
+/// Options for [`WorkflowStep::do_with`].
+#[derive(Debug, Clone, Default)]
+pub struct StepConfig {
+    pub retries: RetryPolicy,
+}
+
+const SUSPENDED: &str = "rcell: the workflow step suspended this replay";
+
+/// Durable steps of a workflow instance.
+///
+/// `run` is replayed from its first line every time the instance resumes.
+/// A finished step returns its stored result without running its closure
+/// again, so put every side effect and every value that must stay stable
+/// inside a step. A replay runs at most one new step: when a step's closure
+/// has run (or a sleep has begun), every later step call returns an error
+/// that `run` should propagate with `?`; the host stores the result durably
+/// and replays.
+pub struct WorkflowStep {
+    completed: HashMap<String, Vec<u8>>,
+    seen: HashMap<String, u32>,
+    outcome: Option<wit_wft::RunOutcome>,
+}
+
+impl WorkflowStep {
+    fn new(completed: Vec<(String, Vec<u8>)>) -> Self {
+        WorkflowStep {
+            completed: completed.into_iter().collect(),
+            seen: HashMap::new(),
+            outcome: None,
+        }
+    }
+
+    /// The storage key of the next step called `name`: repeated names get
+    /// a counter suffix, deterministic across replays.
+    fn key(&mut self, name: &str) -> String {
+        let n = self.seen.entry(name.to_string()).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            name.to_string()
+        } else {
+            format!("{name}#{n}")
+        }
+    }
+
+    fn suspend(&mut self, outcome: wit_wft::RunOutcome) -> Error {
+        self.outcome = Some(outcome);
+        Error(SUSPENDED.into())
+    }
+
+    /// Run a durable step with the default retry policy.
+    pub fn do_<T, F>(&mut self, name: &str, f: F) -> Result<T>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce() -> Result<T>,
+    {
+        self.do_with(name, StepConfig::default(), f)
+    }
+
+    /// Run a durable step. A failed closure is retried by the host per
+    /// `config.retries`; after the last retry the instance is errored.
+    pub fn do_with<T, F>(&mut self, name: &str, config: StepConfig, f: F) -> Result<T>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce() -> Result<T>,
+    {
+        if self.outcome.is_some() {
+            return Err(Error(SUSPENDED.into()));
+        }
+        let key = self.key(name);
+        if let Some(b) = self.completed.get(&key) {
+            return Ok(serde_json::from_slice(b)?);
+        }
+        let outcome = match f() {
+            Ok(v) => wit_wft::RunOutcome::StepDone((key, serde_json::to_vec(&v)?)),
+            Err(e) => wit_wft::RunOutcome::StepFailed(wit_wft::StepFailure {
+                name: key,
+                error: e.0,
+                retries: wit_wft::RetryPolicy {
+                    limit: config.retries.limit,
+                    delay_ms: config.retries.delay.as_millis() as u64,
+                    backoff: match config.retries.backoff {
+                        Backoff::Constant => wit_wft::Backoff::Constant,
+                        Backoff::Linear => wit_wft::Backoff::Linear,
+                        Backoff::Exponential => wit_wft::Backoff::Exponential,
+                    },
+                },
+            }),
+        };
+        Err(self.suspend(outcome))
+    }
+
+    /// Suspend the instance for `duration`. The deadline is fixed the first
+    /// time the sleep is reached; replays and failovers do not move it.
+    pub fn sleep(&mut self, name: &str, duration: Duration) -> Result<()> {
+        self.sleep_until(name, now_ms() + duration.as_millis() as i64)
+    }
+
+    /// Suspend the instance until `at_ms` (Unix epoch milliseconds).
+    pub fn sleep_until(&mut self, name: &str, at_ms: i64) -> Result<()> {
+        if self.outcome.is_some() {
+            return Err(Error(SUSPENDED.into()));
+        }
+        let key = self.key(name);
+        if self.completed.contains_key(&key) {
+            return Ok(());
+        }
+        Err(self.suspend(wit_wft::RunOutcome::Sleep((key, at_ms))))
+    }
+}
+
+/// A workflow class (`class_name` in a `workflows` config entry).
+pub trait WorkflowEntrypoint: 'static {
+    /// The class name. Defaults to the Rust type name.
+    const CLASS: &'static str = "";
+
+    fn new() -> Self
+    where
+        Self: Sized;
+
+    /// The workflow body, replayed from the start on every resume. The
+    /// returned value becomes the instance's `output`.
+    fn run(&mut self, event: WorkflowEvent, step: &mut WorkflowStep) -> Result<serde_json::Value>;
+}
+
+// ---------------------------------------------------------------------------
 // Glue: the component export, used through `app!`
 // ---------------------------------------------------------------------------
 
@@ -780,6 +1061,38 @@ pub trait AppDef: 'static {
     fn queue(batch: MessageBatch) -> Result<()> {
         Err(err!("no queue handler for {}", batch.queue))
     }
+    fn workflows() -> Vec<(&'static str, WorkflowCtor)> {
+        Vec::new()
+    }
+}
+
+#[doc(hidden)]
+pub trait DynWorkflow {
+    fn run(&mut self, event: WorkflowEvent, step: &mut WorkflowStep) -> Result<serde_json::Value>;
+}
+
+impl<W: WorkflowEntrypoint> DynWorkflow for W {
+    fn run(&mut self, event: WorkflowEvent, step: &mut WorkflowStep) -> Result<serde_json::Value> {
+        WorkflowEntrypoint::run(self, event, step)
+    }
+}
+
+#[doc(hidden)]
+pub type WorkflowCtor = fn() -> Box<dyn DynWorkflow>;
+
+#[doc(hidden)]
+pub fn workflow_ctor<W: WorkflowEntrypoint>() -> Box<dyn DynWorkflow> {
+    Box::new(W::new())
+}
+
+/// The class name of a workflow type: `W::CLASS` or the bare type name.
+#[doc(hidden)]
+pub fn workflow_class_name<W: WorkflowEntrypoint>() -> &'static str {
+    if !W::CLASS.is_empty() {
+        return W::CLASS;
+    }
+    let full = std::any::type_name::<W>();
+    full.rsplit("::").next().unwrap_or(full)
 }
 
 thread_local! {
@@ -902,6 +1215,41 @@ impl<T: AppDef> wit_consumer::Guest for Component<T> {
     }
 }
 
+impl<T: AppDef> wit_runner::Guest for Component<T> {
+    fn workflow_classes() -> Vec<String> {
+        T::workflows().into_iter().map(|(c, _)| c.to_string()).collect()
+    }
+
+    fn run(
+        class: String,
+        event: wit_wft::WorkflowEvent,
+        completed: Vec<(String, Vec<u8>)>,
+    ) -> wit_wft::RunOutcome {
+        let Some(ctor) = T::workflows().into_iter().find(|(c, _)| *c == class).map(|(_, c)| c) else {
+            return wit_wft::RunOutcome::Failed(format!("unknown workflow class {class}"));
+        };
+        let mut wf = ctor();
+        let mut step = WorkflowStep::new(completed);
+        let result = wf.run(
+            WorkflowEvent {
+                instance_id: event.instance_id,
+                payload: event.payload,
+                timestamp_ms: event.timestamp_ms,
+            },
+            &mut step,
+        );
+        // A step that ran (or a sleep that began) decides the outcome, even
+        // if `run` swallowed the suspension error.
+        if let Some(o) = step.outcome.take() {
+            return o;
+        }
+        match result.and_then(|v| Ok(serde_json::to_vec(&v)?)) {
+            Ok(out) => wit_wft::RunOutcome::Complete(out),
+            Err(e) => wit_wft::RunOutcome::Failed(e.0),
+        }
+    }
+}
+
 /// A worker for apps that only expose actors: `/<class>/<name>/<rest>` is
 /// routed to actor `class:name` with the url rewritten to `/<rest>`.
 pub struct DefaultRouter;
@@ -920,16 +1268,24 @@ impl Worker for DefaultRouter {
     }
 }
 
-/// Declare the application: its worker and its actor classes.
+/// Declare the application: its worker, its actor classes and its workflow
+/// classes.
 ///
 /// `rcell_sdk::app!(worker = MyWorker, actors = [Counter, Room]);`
 /// `rcell_sdk::app!(actors = [Counter]);` uses [`DefaultRouter`].
+/// `rcell_sdk::app!(worker = MyWorker, actors = [Sink], workflows = [Signup]);`
 #[macro_export]
 macro_rules! app {
     (actors = [$($actor:ty),* $(,)?] $(,)?) => {
-        $crate::app!(worker = $crate::DefaultRouter, actors = [$($actor),*]);
+        $crate::app!(worker = $crate::DefaultRouter, actors = [$($actor),*], workflows = []);
+    };
+    (actors = [$($actor:ty),* $(,)?], workflows = [$($wf:ty),* $(,)?] $(,)?) => {
+        $crate::app!(worker = $crate::DefaultRouter, actors = [$($actor),*], workflows = [$($wf),*]);
     };
     (worker = $worker:ty, actors = [$($actor:ty),* $(,)?] $(,)?) => {
+        $crate::app!(worker = $worker, actors = [$($actor),*], workflows = []);
+    };
+    (worker = $worker:ty, actors = [$($actor:ty),* $(,)?], workflows = [$($wf:ty),* $(,)?] $(,)?) => {
         #[doc(hidden)]
         pub struct __RcellApp;
         impl $crate::AppDef for __RcellApp {
@@ -945,6 +1301,9 @@ macro_rules! app {
             fn queue(batch: $crate::MessageBatch) -> $crate::Result<()> {
                 <$worker as $crate::Worker>::queue(batch)
             }
+            fn workflows() -> ::std::vec::Vec<(&'static str, $crate::WorkflowCtor)> {
+                ::std::vec![$(($crate::workflow_class_name::<$wf>(), $crate::workflow_ctor::<$wf> as $crate::WorkflowCtor)),*]
+            }
         }
         #[doc(hidden)]
         type __RcellComponent = $crate::Component<__RcellApp>;
@@ -955,8 +1314,9 @@ macro_rules! app {
 pub mod prelude {
     pub use crate::storage;
     pub use crate::{
-        actor, err, fetch, log, now_ms, params, var, Actor, ActorId, ActorStub, Bucket, Error,
-        Kv, Message, MessageBatch, Queue, Request, Response, Result, SendOptions, SendRequest,
-        SqlValue, Worker,
+        actor, err, fetch, log, now_ms, params, var, Actor, ActorId, ActorStub, Backoff, Bucket,
+        Error, InstanceStatus, Kv, Message, MessageBatch, Queue, Request, Response, Result,
+        RetryPolicy, SendOptions, SendRequest, SqlValue, StepConfig, Worker, Workflow,
+        WorkflowEntrypoint, WorkflowEvent, WorkflowInstance, WorkflowStatus, WorkflowStep,
     };
 }

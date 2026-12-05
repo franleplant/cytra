@@ -13,7 +13,8 @@
 //!     "producers": [{ "binding": "JOBS", "queue": "jobs" }],
 //!     "consumers": [{ "queue": "jobs", "max_batch_size": 10, "max_batch_timeout": 5,
 //!                     "max_retries": 3, "dead_letter_queue": "jobs-dlq", "retry_delay": 0 }]
-//!   }
+//!   },
+//!   "workflows": [{ "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" }]
 //! }
 //! ```
 
@@ -41,6 +42,8 @@ pub struct AppConfig {
     pub triggers: Triggers,
     #[serde(default)]
     pub queues: Queues,
+    #[serde(default)]
+    pub workflows: Vec<WorkflowBinding>,
     /// Source paths `rcell dev` watches (default: `src`, `Cargo.toml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch: Vec<String>,
@@ -110,6 +113,15 @@ fn default_max_retries() -> u32 {
     3
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowBinding {
+    pub binding: String,
+    /// The workflow's name; instances are cells `workflow/<name>/<id>`.
+    pub name: String,
+    /// The `WorkflowEntrypoint` class in the component.
+    pub class_name: String,
+}
+
 /// The longest message delay Cloudflare allows, enforced the same way.
 pub const MAX_DELAY_SECONDS: u32 = 86_400;
 
@@ -169,6 +181,19 @@ impl AppConfig {
                 _ => {}
             }
         }
+        let mut wf_bindings = HashSet::new();
+        let mut wf_names = HashSet::new();
+        for w in &self.workflows {
+            if w.binding.is_empty() || w.name.is_empty() || w.class_name.is_empty() {
+                bail!("a workflow needs a binding, a name and a class_name");
+            }
+            if !wf_bindings.insert(w.binding.as_str()) {
+                bail!("workflow binding {:?} is declared twice", w.binding);
+            }
+            if !wf_names.insert(w.name.as_str()) {
+                bail!("workflow name {:?} is declared twice", w.name);
+            }
+        }
         Ok(())
     }
 
@@ -200,6 +225,14 @@ impl AppConfig {
     pub fn queue_consumer(&self, queue: &str) -> Option<&QueueConsumer> {
         self.queues.consumers.iter().find(|c| c.queue == queue)
     }
+
+    pub fn workflow(&self, binding: &str) -> Option<&WorkflowBinding> {
+        self.workflows.iter().find(|w| w.binding == binding)
+    }
+
+    pub fn workflow_by_name(&self, name: &str) -> Option<&WorkflowBinding> {
+        self.workflows.iter().find(|w| w.name == name)
+    }
 }
 
 #[cfg(test)]
@@ -213,18 +246,20 @@ mod tests {
     }
 
     #[test]
-    fn queue_config() {
+    fn queue_and_workflow_config() {
         let c = parse(serde_json::json!({
             "name": "x",
             "queues": {
                 "producers": [{ "binding": "JOBS", "queue": "jobs" }],
                 "consumers": [{ "queue": "jobs", "dead_letter_queue": "dlq" }]
-            }
+            },
+            "workflows": [{ "binding": "W", "name": "w", "class_name": "Flow" }]
         }))
         .unwrap();
         let q = c.queue_consumer("jobs").unwrap();
         assert_eq!((q.max_batch_size, q.max_batch_timeout, q.max_retries, q.retry_delay), (10, 5, 3, 0));
         assert_eq!(c.queue_producer("JOBS").unwrap().queue, "jobs");
+        assert_eq!(c.workflow("W").unwrap().class_name, "Flow");
 
         for bad in [
             serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a" }, { "queue": "a" }] } }),
@@ -232,6 +267,7 @@ mod tests {
             serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "max_batch_timeout": 61 }] } }),
             serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "dead_letter_queue": "a" }] } }),
             serde_json::json!({ "name": "x", "queues": { "producers": [{ "binding": "A", "queue": "a" }, { "binding": "A", "queue": "b" }] } }),
+            serde_json::json!({ "name": "x", "workflows": [{ "binding": "A", "name": "a", "class_name": "C" }, { "binding": "B", "name": "a", "class_name": "C" }] }),
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
         }

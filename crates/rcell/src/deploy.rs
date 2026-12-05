@@ -34,6 +34,16 @@ pub async fn publish(bucket: &Bucket, engine: &std::sync::Arc<Engine>, config: A
         .load(0, wasm, config.clone())
         .await
         .context("the component failed validation")?;
+    for w in &config.workflows {
+        if !app.workflow_classes.contains(&w.class_name) {
+            bail!(
+                "workflow {} names class {:?}, which the component does not implement (it has {:?})",
+                w.binding,
+                w.class_name,
+                app.workflow_classes
+            );
+        }
+    }
     let sha = hex::encode(sha2::Sha256::digest(wasm));
     let wasm_key = format!("deploy-blobs/{sha}.wasm");
     if bucket.get(&wasm_key).await?.is_none() {

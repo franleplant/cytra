@@ -210,6 +210,10 @@ enum Kind {
         name: String,
         conn: rusqlite::Connection,
     },
+    Workflow {
+        name: String,
+        conn: rusqlite::Connection,
+    },
 }
 
 /// Work an event asks for once its writes are durable.
@@ -258,6 +262,12 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
             let app = node.app().ok_or_else(|| anyhow!("no deployment loaded"))?;
             if !app.classes.iter().any(|c| c == class) {
                 bail!("the deployment has no actor class {class:?}");
+            }
+        }
+        Scope::Workflow { name, .. } => {
+            let app = node.app().ok_or_else(|| anyhow!("no deployment loaded"))?;
+            if app.config.workflow_by_name(name).is_none() {
+                bail!("the deployment has no workflow {name:?}");
             }
         }
         Scope::Kv { .. } | Scope::Queue { .. } => {}
@@ -332,6 +342,10 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
             conn.execute_batch(engine::SYSTEM_SCHEMA)?;
             conn.execute_batch(crate::queue::SCHEMA)?;
         }
+        Scope::Workflow { .. } => {
+            conn.execute_batch(engine::SYSTEM_SCHEMA)?;
+            conn.execute_batch(crate::workflow::SCHEMA)?;
+        }
     }
     let mut replica = Replica::new(db, ltx_client(node, scope, epoch));
     replica.seed_pos(Pos::ZERO);
@@ -351,6 +365,7 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
             },
             Scope::Kv { .. } => Kind::Kv { conn },
             Scope::Queue { name } => Kind::Queue { name: name.clone(), conn },
+            Scope::Workflow { name, .. } => Kind::Workflow { name: name.clone(), conn },
         },
         fenced: false,
     };
@@ -390,7 +405,7 @@ async fn restore_latest(node: &Node, scope: &Scope, epoch: u64, out: &Path) -> R
 impl ActiveCell {
     fn conn(&mut self) -> &rusqlite::Connection {
         match &mut self.kind {
-            Kind::Kv { conn } | Kind::Queue { conn, .. } => conn,
+            Kind::Kv { conn } | Kind::Queue { conn, .. } | Kind::Workflow { conn, .. } => conn,
             Kind::Actor { inst: Some((i, _)), .. } => i.store.data().conn.as_ref().expect("actor conn"),
             Kind::Actor { conn: Some(c), .. } => c,
             Kind::Actor { .. } => unreachable!("actor connection lost"),
@@ -448,6 +463,7 @@ impl ActiveCell {
                 effects.extend(deliveries.into_iter().map(Effect::Deliver));
                 r
             }
+            Kind::Workflow { name, conn } => crate::workflow::event(conn, node, &self.scope, name, event, &chain).await?,
         };
         let wrote = engine::total_changes(self.conn()) != before;
         if wrote {

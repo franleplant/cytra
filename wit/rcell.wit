@@ -180,11 +180,109 @@ interface queue-consumer {
   queue: func(batch: queue-batch) -> queue-outcome;
 }
 
+// ---------------------------------------------------------------------------
+// Workflows (Cloudflare Workflows). Each instance is a cell holding its
+// params, status, step results and deadlines. `run` is replayed from the
+// start every time the instance resumes; completed steps return their
+// stored result.
+// ---------------------------------------------------------------------------
+
+interface workflow-types {
+  enum instance-status {
+    queued,
+    running,
+    paused,
+    waiting,
+    complete,
+    errored,
+    terminated,
+  }
+
+  record instance-info {
+    status: instance-status,
+    // The JSON value `run` returned, once complete.
+    output: option<list<u8>>,
+    error: option<string>,
+  }
+
+  enum instance-action {
+    pause,
+    resume,
+    terminate,
+  }
+
+  record workflow-event {
+    instance-id: string,
+    // The params given to `create` (JSON by convention).
+    payload: list<u8>,
+    // When the instance was created (Unix epoch milliseconds).
+    timestamp-ms: s64,
+  }
+
+  enum backoff {
+    constant,
+    linear,
+    exponential,
+  }
+
+  record retry-policy {
+    // Retries after the first attempt.
+    limit: u32,
+    delay-ms: u64,
+    backoff: backoff,
+  }
+
+  record step-failure {
+    name: string,
+    error: string,
+    retries: retry-policy,
+  }
+
+  // What one replay of `run` produced. A replay runs at most one new step:
+  // the host makes its result durable before replaying again.
+  variant run-outcome {
+    // `run` returned; the payload is its JSON output.
+    complete(list<u8>),
+    // A new step completed with this JSON result.
+    step-done(tuple<string, list<u8>>),
+    // A new step failed; the host retries it per its policy.
+    step-failed(step-failure),
+    // Suspend until the deadline (Unix epoch milliseconds).
+    sleep(tuple<string, s64>),
+    // `run` failed outside a step: the instance becomes errored.
+    failed(string),
+  }
+}
+
+// Workflow bindings (`workflows` in the config).
+interface workflows {
+  use workflow-types.{instance-info, instance-action};
+
+  // Create an instance (a random id when none is given). Fails when the
+  // id already exists.
+  create: func(binding: string, id: option<string>, params: list<u8>) -> result<string, string>;
+  status: func(binding: string, id: string) -> result<instance-info, string>;
+  control: func(binding: string, id: string, action: instance-action) -> result<_, string>;
+}
+
+interface workflow-runner {
+  use workflow-types.{workflow-event, run-outcome};
+
+  // Names of the workflow classes this component implements.
+  workflow-classes: func() -> list<string>;
+
+  // Replay `class` for one instance. `completed` holds the stored result of
+  // every finished step (an elapsed sleep has an empty result).
+  run: func(class: string, event: workflow-event, completed: list<tuple<string, list<u8>>>) -> run-outcome;
+}
+
 world app {
   import storage;
   import env;
   export handlers;
 
   import queues;
+  import workflows;
   export queue-consumer;
+  export workflow-runner;
 }

@@ -51,7 +51,8 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// One cell: an actor instance, a KV namespace, or a queue. Each cell has its own SQLite database, ownership record and
+/// One cell: an actor instance, a KV namespace, a queue, or a workflow
+/// instance. Each cell has its own SQLite database, ownership record and
 /// replication prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -59,6 +60,7 @@ pub enum Scope {
     Actor { class: String, name: String },
     Kv { namespace: String },
     Queue { name: String },
+    Workflow { name: String, id: String },
 }
 
 impl Scope {
@@ -75,6 +77,7 @@ impl Scope {
             Scope::Actor { class, name } => format!("actor/{}/{}", enc(class), enc(name)),
             Scope::Kv { namespace } => format!("kv/{}", enc(namespace)),
             Scope::Queue { name } => format!("queue/{}", enc(name)),
+            Scope::Workflow { name, id } => format!("workflow/{}/{}", enc(name), enc(id)),
         }
     }
 
@@ -84,6 +87,10 @@ impl Scope {
             ("actor", Some(c), Some(n), None) => Some(Scope::actor(&dec(c), &dec(n))),
             ("kv", Some(ns), None, None) => Some(Scope::Kv { namespace: dec(ns) }),
             ("queue", Some(q), None, None) => Some(Scope::Queue { name: dec(q) }),
+            ("workflow", Some(w), Some(id), None) => Some(Scope::Workflow {
+                name: dec(w),
+                id: dec(id),
+            }),
             _ => None,
         }
     }
@@ -93,6 +100,7 @@ impl Scope {
             Scope::Actor { class, name } => format!("{class}:{name}"),
             Scope::Kv { namespace } => format!("kv:{namespace}"),
             Scope::Queue { name } => format!("queue:{name}"),
+            Scope::Workflow { name, id } => format!("workflow:{name}/{id}"),
         }
     }
 }
@@ -107,6 +115,7 @@ mod scope_tests {
             Scope::actor("Counter", "a/b"),
             Scope::Kv { namespace: "cache".into() },
             Scope::Queue { name: "jobs-dlq".into() },
+            Scope::Workflow { name: "signup".into(), id: "x/y z".into() },
         ] {
             assert_eq!(Scope::from_key(&s.key()), Some(s));
         }
@@ -179,6 +188,7 @@ pub enum Event {
     Alarm,
     Kv { op: KvOp },
     Queue { op: QueueOp },
+    Workflow { op: WorkflowOp },
 }
 
 /// A message as stored by a queue cell's producer call.
@@ -208,6 +218,19 @@ pub enum QueueOp {
     Settle { lease: String, settlements: Vec<(String, Settle)> },
     /// Counts and message summaries, for operators and tests.
     Stats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WorkflowOp {
+    Create {
+        #[serde(with = "b64")]
+        params: Vec<u8>,
+    },
+    Status,
+    Pause,
+    Resume,
+    Terminate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
