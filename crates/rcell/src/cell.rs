@@ -1031,7 +1031,7 @@ struct Reentry<'a> {
 /// call out and be re-entered, up to the admission depth.
 fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'b>> {
     Box::pin(async move {
-        let CellMsg::Event { event, chain, reply, .. } = msg else { return };
+        let CellMsg::Event { event, chain, body, reply } = msg else { return };
         let out: Result<Reply> = async {
             let conn = ctx.env.open_connection()?;
             let mut inst = ctx.app.instantiate(engine::HostState::actor(ctx.node, conn)).await?;
@@ -1047,6 +1047,7 @@ fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pi
                 st.ev = EventCtx {
                     durability: Some(dtx),
                     txn_changes,
+                    request_body: body,
                     ..Default::default()
                 };
             }
@@ -1084,6 +1085,12 @@ fn run_reentrant<'a, 'b>(ctx: &'b mut Reentry<'a>, msg: CellMsg) -> std::pin::Pi
                 }
             }
             make_durable(ctx.env, ctx.proto, ctx.frames, ctx.untiered).await.inspect_err(|_| *ctx.fenced = true)?;
+            // The output gate is open: release the event's WebSocket output
+            // (a failed event's output is dropped, like its writes).
+            let ev = std::mem::take(&mut inst.store.data_mut().ev);
+            if ok {
+                ctx.node.ws_flush(&Scope::actor(ctx.class, ctx.name), ev.ws_outbox);
+            }
             Ok(match result {
                 Ok(r) => r,
                 Err(trap) => Reply::Error {

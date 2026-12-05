@@ -416,6 +416,14 @@ impl Node {
         // A call from inside this cell's own call chain re-enters it: it
         // runs inside the waiting event (rcell_logic::reentry), not behind it.
         let reentrant = chain.contains(&scope.key());
+        if reentrant && !matches!(scope, Scope::Actor { .. }) {
+            // Only actor events serve calls from inside their own chain; a
+            // workflow, queue, KV or D1 cell would wait on itself forever.
+            return CellOutcome::Failed(format!(
+                "{} is already handling this call chain and cannot be called back into",
+                scope.display()
+            ));
+        }
         let queue = if reentrant { &handle.reentry } else { &handle.tx };
         if queue.send(CellMsg::Event { event, chain, body, reply: tx }).await.is_err() {
             return CellOutcome::Retry;

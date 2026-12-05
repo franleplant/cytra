@@ -10,6 +10,9 @@
 //!                                      nested call sees the write
 //!   GET  /recurse/<name>/<depth>    -> nested re-entrant calls; too deep is refused
 //!   GET  /pingpong/<x>/<y>          -> x writes, calls y, y calls back into x
+//!   POST /counter/<name>/flaky-alarm -> an alarm that calls out, then fails once
+//!   POST /counter/<name>/sql        -> runs the body as SQL (to test the guard)
+//!   GET  /counter/<name>/fetch?url= -> outbound fetch from the actor
 //!   cron triggers add 1 to counter "cron"
 use rcell_sdk::prelude::*;
 
@@ -54,6 +57,23 @@ impl Actor for Counter {
                 // Writes inside a failed event roll back.
                 Self::add(1_000_000)?;
                 Err(err!("deliberate failure"))
+            }
+            ("POST", "/flaky-alarm") => {
+                storage::put_json("flaky", &true)?;
+                storage::set_alarm(now_ms() + 50)?;
+                Ok(Response::text("scheduled"))
+            }
+            ("POST", "/sql") => {
+                let q = String::from_utf8_lossy(&req.body).to_string();
+                match storage::sql(&q, &[]) {
+                    Ok(_) => Ok(Response::text("ok")),
+                    Err(e) => Ok(Response::new(400, e.0)),
+                }
+            }
+            ("GET", "/fetch") => {
+                let url = req.query("url").unwrap_or_default();
+                let r = fetch(Request::get(&url))?;
+                Ok(Response::text(format!("{}", r.status)))
             }
             ("POST", "/alarm") => {
                 let delay: i64 = req.query("in").and_then(|v| v.parse().ok()).unwrap_or(1000);
@@ -104,6 +124,17 @@ impl Actor for Counter {
 
     fn alarm(&mut self) -> Result<()> {
         log::info("alarm fired");
+        if storage::get_json::<bool>("flaky")?.unwrap_or(false) {
+            // Count the attempt, call out (an output point commits it),
+            // then fail the first time: the alarm must still be retried.
+            let attempts = storage::get_json::<i64>("flaky_attempts")?.unwrap_or(0) + 1;
+            storage::put_json("flaky_attempts", &attempts)?;
+            let _ = Kv::new("CACHE").get("probe")?;
+            if attempts < 2 {
+                return Err(err!("first attempt fails after an outbound call"));
+            }
+            storage::put_json("flaky", &false)?;
+        }
         Self::add(100)?;
         Ok(())
     }
