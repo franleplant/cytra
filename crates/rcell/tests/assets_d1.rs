@@ -104,6 +104,10 @@ async fn assets_served_before_the_worker() {
     assert_eq!(r.header("x-served-by"), Some("worker"));
     let r = send("POST", &n, "/style.css", &[], "").await;
     assert_eq!(r.body, "worker: /style.css");
+    // A URL in the query string leaves the route to the worker (it was
+    // once read as an absolute URL for path `/`, serving index.html).
+    let r = send("GET", &n, "/auth/callback?redirect_uri=https://example.com/", &[], "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "worker: /auth/callback"));
 
     // The worker reaches the assets through the binding.
     let r = send("GET", &n, "/api/asset?path=/style.css", &[], "").await;

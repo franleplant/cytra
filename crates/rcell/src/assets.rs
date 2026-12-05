@@ -304,14 +304,33 @@ pub fn not_found_fallback(m: &AssetManifest, handling: NotFoundHandling, path: &
     }
 }
 
+/// A request URL without its query and fragment: (target, query with its
+/// `?`, or empty). The query is split off first, so a `://` inside it never
+/// makes the URL look absolute.
+fn split_query(url: &str) -> (&str, &str) {
+    let url = url.split_once('#').map_or(url, |(u, _)| u);
+    match url.find('?') {
+        Some(i) => (&url[..i], &url[i..]),
+        None => (url, ""),
+    }
+}
+
+/// What follows `http://` or `https://` (any case) when `target` is an
+/// absolute URL; `None` for an origin-form target such as `/a?b`.
+fn strip_scheme(target: &str) -> Option<&str> {
+    ["http://", "https://"].into_iter().find_map(|scheme| {
+        target
+            .get(..scheme.len())
+            .filter(|p| p.eq_ignore_ascii_case(scheme))
+            .map(|_| &target[scheme.len()..])
+    })
+}
+
 /// The host a request names, lowercase and without a port: the URL's own
 /// when it is absolute, otherwise the `Host` header.
 fn request_host(req: &HttpReq) -> Option<String> {
-    let authority = match req.url.find("://") {
-        Some(i) => {
-            let after = &req.url[i + 3..];
-            &after[..after.find(['/', '?', '#']).unwrap_or(after.len())]
-        }
+    let authority = match strip_scheme(split_query(&req.url).0) {
+        Some(after) => &after[..after.find('/').unwrap_or(after.len())],
         None => header(req, "host")?,
     };
     let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
@@ -327,19 +346,15 @@ fn request_host(req: &HttpReq) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-/// The path and query of a request URL, which may be absolute.
+/// The decoded path and the raw query (with its `?`) of a request URL,
+/// which may be absolute (`http://` or `https://`).
 fn split_url(url: &str) -> (String, String) {
-    let rest = match url.find("://") {
-        Some(i) => {
-            let after = &url[i + 3..];
-            after.find('/').map(|j| &after[j..]).unwrap_or("/")
-        }
-        None => url,
+    let (target, query) = split_query(url);
+    let path = match strip_scheme(target) {
+        Some(after) => after.find('/').map(|j| &after[j..]).unwrap_or("/"),
+        None => target,
     };
-    let (path, query) = match rest.split_once('?') {
-        Some((p, q)) => (p, format!("?{q}")),
-        None => (rest, String::new()),
-    };
+    let query = query.to_string();
     let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy().into_owned();
     let path = if decoded.starts_with('/') { decoded } else { format!("/{decoded}") };
     (path, query)
@@ -640,6 +655,37 @@ mod tests {
         assert_eq!(request_host(&req("https://a.example/x", Some("b.example"))).as_deref(), Some("a.example"));
         assert_eq!(request_host(&req("http://[::1]:80/", None)).as_deref(), Some("::1"));
         assert_eq!(request_host(&req("/x", None)), None);
+        // A URL in the query does not make the request URL absolute.
+        let q = req("/auth/callback?redirect_uri=https://evil.example/", Some("app.example"));
+        assert_eq!(request_host(&q).as_deref(), Some("app.example"));
+        assert_eq!(request_host(&req("HTTPS://A.example/x", None)).as_deref(), Some("a.example"));
+        assert_eq!(request_host(&req("/x://y.example/", Some("h.example"))).as_deref(), Some("h.example"));
+    }
+
+    #[test]
+    fn a_url_in_the_query_keeps_the_worker_route() {
+        assert_eq!(
+            split_url("/auth/callback?redirect_uri=https://example.com/"),
+            ("/auth/callback".into(), "?redirect_uri=https://example.com/".into())
+        );
+        assert_eq!(split_url("/a://b/c"), ("/a://b/c".into(), String::new()));
+        assert_eq!(split_url("/p#frag://x"), ("/p".into(), String::new()));
+        // The request goes to the worker, not to index.html.
+        let m = manifest(&["/index.html"]);
+        let cfg = AssetsConfig {
+            directory: "public".into(),
+            binding: None,
+            not_found_handling: NotFoundHandling::SinglePageApplication,
+            html_handling: HtmlHandling::AutoTrailingSlash,
+            run_worker_first: false,
+        };
+        let req = HttpReq {
+            method: "GET".into(),
+            url: "/auth/callback?redirect_uri=https://example.com/".into(),
+            headers: vec![],
+            body: vec![],
+        };
+        assert_eq!(plan(&cfg, &m, &req, None, Caller::Public), Plan::Pass);
     }
 
     #[test]
