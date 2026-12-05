@@ -206,6 +206,10 @@ enum Kind {
     Kv {
         conn: rusqlite::Connection,
     },
+    /// A D1 database: the application's own schema, run by the host.
+    D1 {
+        conn: rusqlite::Connection,
+    },
 }
 
 struct ActiveCell {
@@ -313,6 +317,7 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
     match scope {
         Scope::Actor { .. } => conn.execute_batch(engine::SYSTEM_SCHEMA)?,
         Scope::Kv { .. } => conn.execute_batch(KV_SCHEMA)?,
+        Scope::D1 { .. } => {}
     }
     let mut replica = Replica::new(db, ltx_client(node, scope, epoch));
     replica.seed_pos(Pos::ZERO);
@@ -331,6 +336,7 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
                 conn: Some(conn),
             },
             Scope::Kv { .. } => Kind::Kv { conn },
+            Scope::D1 { .. } => Kind::D1 { conn },
         },
         fenced: false,
     };
@@ -370,7 +376,7 @@ async fn restore_latest(node: &Node, scope: &Scope, epoch: u64, out: &Path) -> R
 impl ActiveCell {
     fn conn(&mut self) -> &rusqlite::Connection {
         match &mut self.kind {
-            Kind::Kv { conn } => conn,
+            Kind::Kv { conn } | Kind::D1 { conn } => conn,
             Kind::Actor { inst: Some((i, _)), .. } => i.store.data().conn.as_ref().expect("actor conn"),
             Kind::Actor { conn: Some(c), .. } => c,
             Kind::Actor { .. } => unreachable!("actor connection lost"),
@@ -413,16 +419,25 @@ impl ActiveCell {
         let before = engine::total_changes(self.conn());
         let alarm_before = match self.kind {
             Kind::Actor { .. } => engine::read_alarm(self.conn())?,
-            Kind::Kv { .. } => None,
+            Kind::Kv { .. } | Kind::D1 { .. } => None,
         };
+        let mut d1_wrote = false;
         let reply = match &self.kind {
             Kind::Kv { .. } => {
                 let Event::Kv { op } = event else { bail!("non-kv event sent to a kv namespace") };
                 self.kv_event(op)?
             }
+            Kind::D1 { .. } => {
+                let Event::D1 { op } = event else { bail!("non-d1 event sent to a d1 database") };
+                // Schema changes do not move total_changes; the D1 runner
+                // reports them.
+                let (reply, wrote) = crate::d1::run(self.conn(), op);
+                d1_wrote = wrote;
+                reply
+            }
             Kind::Actor { .. } => self.actor_event(node, event, chain).await?,
         };
-        let wrote = engine::total_changes(self.conn()) != before;
+        let wrote = d1_wrote || engine::total_changes(self.conn()) != before;
         if wrote {
             if let Err(e) = self.make_durable(node).await {
                 self.fenced = true;

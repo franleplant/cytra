@@ -98,7 +98,7 @@ enum Cmd {
         #[command(flatten)]
         bucket: BucketArgs,
     },
-    /// List cells (actor instances and KV namespaces) in the bucket.
+    /// List cells (actor instances, KV namespaces, D1 databases) in the bucket.
     Cells {
         #[command(flatten)]
         bucket: BucketArgs,
@@ -110,6 +110,11 @@ enum Cmd {
         #[command(subcommand)]
         op: R2Op,
     },
+    /// Run SQL and migrations against a D1 database of a running fleet.
+    D1 {
+        #[command(subcommand)]
+        op: D1Cmd,
+    },
     /// Run the bundled local S3-compatible server.
     S3 {
         #[arg(long, default_value = ".local-s3")]
@@ -118,6 +123,46 @@ enum Cmd {
         listen: SocketAddr,
         #[arg(long = "create-bucket")]
         buckets: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum D1Cmd {
+    /// Run SQL (one or more statements, one transaction) through a live node.
+    Execute {
+        /// The binding name from `d1_databases` (e.g. DB).
+        binding: String,
+        #[arg(long, conflicts_with = "file")]
+        command: Option<String>,
+        /// Read the SQL from a file.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Print results as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Project directory (or rcell.json). Without one, the binding is
+        /// looked up in the fleet's current deployment.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        bucket: BucketArgs,
+    },
+    /// Apply or list migrations.
+    Migrations {
+        #[command(subcommand)]
+        op: MigrationsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum MigrationsCmd {
+    /// Apply every migration the database has not recorded, in order.
+    Apply {
+        binding: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        bucket: BucketArgs,
     },
 }
 
@@ -188,8 +233,14 @@ async fn main() -> Result<()> {
                 rcell::deploy::build(&cfg, &file)?;
             }
             let wasm = read_main(&cfg, &file)?;
-            let dep = rcell::deploy::publish(&bucket.open()?, &Engine::new()?, cfg, &wasm).await?;
-            println!("deployed {} version {} ({} bytes)", dep.name, dep.version, wasm.len());
+            let dep = rcell::deploy::publish_app(&bucket.open()?, &Engine::new()?, cfg, &file, &wasm).await?;
+            println!(
+                "deployed {} version {} ({} bytes, {} assets)",
+                dep.name,
+                dep.version,
+                wasm.len(),
+                dep.assets.as_ref().map(|a| a.files.len()).unwrap_or(0)
+            );
             Ok(())
         }
         Cmd::Diagnose { bucket } => diagnose(bucket.open()?).await,
@@ -235,6 +286,7 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Cmd::D1 { op } => d1_cli(op).await,
         Cmd::S3 { data, listen, buckets } => {
             let s3 = local_s3::LocalS3::new(&data)?;
             for b in &buckets {
@@ -242,6 +294,82 @@ async fn main() -> Result<()> {
             }
             eprintln!("local-s3 serving {} on http://{listen}", data.display());
             s3.serve(listen).await
+        }
+    }
+}
+
+/// The D1 binding from the project config, or from the fleet's current
+/// deployment when there is no project at `path`.
+async fn d1_binding(bucket: &Bucket, path: &Path, binding: &str) -> Result<(rcell::config::D1Binding, Option<PathBuf>)> {
+    let (cfg, file) = match rcell::deploy::find_config(path) {
+        Ok((c, f)) => (c, Some(f)),
+        Err(_) => match bucket.get_json::<Deployment>("deploy/current.json").await? {
+            Some((d, _)) => (d.config, None),
+            None => bail!("no rcell.json at {} and no deployment in the bucket", path.display()),
+        },
+    };
+    let b = cfg
+        .d1_binding(binding)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no d1 database bound as {binding}"))?;
+    Ok((b, file))
+}
+
+async fn d1_cli(op: D1Cmd) -> Result<()> {
+    use rcell::types::{D1Op, Reply};
+    match op {
+        D1Cmd::Execute { binding, command, file, json, path, bucket } => {
+            let b = bucket.open()?;
+            let (db, _) = d1_binding(&b, &path, &binding).await?;
+            let sql = match (command, file) {
+                (Some(c), _) => c,
+                (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?,
+                (None, None) => bail!("pass --command SQL or --file PATH"),
+            };
+            match rcell::d1::admin_dispatch(&b, db.identity(), D1Op::Exec { sql }).await? {
+                Reply::D1Results { results } => {
+                    if json {
+                        let sets: Vec<_> = results
+                            .iter()
+                            .map(|r| {
+                                let rows: Vec<serde_json::Map<String, serde_json::Value>> = r
+                                    .rows
+                                    .iter()
+                                    .map(|row| r.columns.iter().cloned().zip(row.iter().map(|v| v.to_json())).collect())
+                                    .collect();
+                                serde_json::json!({ "results": rows, "meta": r.meta })
+                            })
+                            .collect();
+                        println!("{}", serde_json::to_string_pretty(&sets)?);
+                    } else {
+                        print!("{}", rcell::d1::render(&results));
+                        let changes: u64 = results.iter().map(|r| r.meta.changes).sum();
+                        eprintln!("{} statement(s), {changes} row(s) changed", results.len());
+                    }
+                    Ok(())
+                }
+                Reply::Error { message } => bail!("{message}"),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        }
+        D1Cmd::Migrations { op: MigrationsCmd::Apply { binding, path, bucket } } => {
+            let b = bucket.open()?;
+            let (db, file) = d1_binding(&b, &path, &binding).await?;
+            let file = file.ok_or_else(|| anyhow::anyhow!("migrations need the project directory (rcell.json)"))?;
+            let dir = file.parent().unwrap_or(Path::new(".")).join(db.migrations_dir());
+            let identity = db.identity().to_string();
+            let applied = rcell::d1::apply_migrations(&dir, |op| {
+                let (b, identity) = (b.clone(), identity.clone());
+                async move { rcell::d1::admin_dispatch(&b, &identity, op).await }
+            })
+            .await?;
+            if applied.is_empty() {
+                println!("No migrations to apply.");
+            }
+            for name in applied {
+                println!("Applied {name}");
+            }
+            Ok(())
         }
     }
 }
@@ -335,6 +463,21 @@ fn newest_mtime(root: &Path, paths: &[String]) -> std::time::SystemTime {
     best
 }
 
+/// `rcell dev` applies every D1 binding's pending migrations.
+async fn dev_migrate(node: &std::sync::Arc<rcell::Node>, cfg: &rcell::config::AppConfig, file: &Path) {
+    for db in &cfg.d1_databases {
+        let dir = cfg.resolve(file, db.migrations_dir());
+        match rcell::d1::apply_migrations_local(node, db.identity(), &dir).await {
+            Ok(applied) => {
+                for name in applied {
+                    eprintln!("  d1 {}: applied migration {name}", db.binding);
+                }
+            }
+            Err(e) => eprintln!("  d1 {}: migrations failed: {e:#}", db.binding),
+        }
+    }
+}
+
 async fn dev(path: PathBuf, port: u16, host: std::net::IpAddr, s3_port: u16, clean: bool) -> Result<()> {
     let (cfg, file) = rcell::deploy::find_config(&path)?;
     let root = file.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -362,7 +505,7 @@ async fn dev(path: PathBuf, port: u16, host: std::net::IpAddr, s3_port: u16, cle
 
     // 2. Build and deploy.
     rcell::deploy::build(&cfg, &file)?;
-    rcell::deploy::publish(&bucket, &engine, cfg.clone(), &read_main(&cfg, &file)?).await?;
+    rcell::deploy::publish_app(&bucket, &engine, cfg.clone(), &file, &read_main(&cfg, &file)?).await?;
 
     // 3. One node.
     let mut ncfg = NodeConfig::new("dev", state.join("node"));
@@ -378,13 +521,20 @@ async fn dev(path: PathBuf, port: u16, host: std::net::IpAddr, s3_port: u16, cle
     eprintln!("\n  rcell dev: {}  ->  http://{}\n", cfg.name, running.public_addr);
     eprintln!("  local S3:  http://{s3_addr} (bucket rcell-dev, data in {})", state.join("s3").display());
     eprintln!("  internal:  http://{}/state\n", running.internal_addr);
+    dev_migrate(&running.node, &cfg, &file).await;
 
-    // 4. Rebuild and redeploy on change.
-    let watch = if cfg.watch.is_empty() {
-        vec!["src".to_string(), "Cargo.toml".to_string(), "rcell.json".to_string()]
-    } else {
-        cfg.watch.clone()
+    // 4. Rebuild and redeploy on change (sources, assets, migrations).
+    let watch_list = |cfg: &rcell::config::AppConfig| {
+        let mut w = if cfg.watch.is_empty() {
+            vec!["src".to_string(), "Cargo.toml".to_string(), "rcell.json".to_string()]
+        } else {
+            cfg.watch.clone()
+        };
+        w.extend(cfg.assets.iter().map(|a| a.directory.clone()));
+        w.extend(cfg.d1_databases.iter().map(|d| d.migrations_dir().to_string()));
+        w
     };
+    let mut watch = watch_list(&cfg);
     let mut seen = newest_mtime(&root, &watch);
     loop {
         tokio::select! {
@@ -401,11 +551,24 @@ async fn dev(path: PathBuf, port: u16, host: std::net::IpAddr, s3_port: u16, cle
             let (cfg, file) = rcell::deploy::find_config(&path)?;
             rcell::deploy::build(&cfg, &file)?;
             let wasm = read_main(&cfg, &file)?;
-            rcell::deploy::publish(&bucket, &engine, cfg, &wasm).await
+            let d = rcell::deploy::publish_app(&bucket, &engine, cfg.clone(), &file, &wasm).await?;
+            anyhow::Ok((d, cfg, file))
         }
         .await;
         match result {
-            Ok(d) => eprintln!("  deployed version {} (state kept)", d.version),
+            Ok((d, cfg, file)) => {
+                eprintln!("  deployed version {} (state kept)", d.version);
+                // Wait for the node to load it, then apply new migrations.
+                for _ in 0..100 {
+                    if running.node.app().map(|a| a.version) >= Some(d.version) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                dev_migrate(&running.node, &cfg, &file).await;
+                watch = watch_list(&cfg);
+                seen = newest_mtime(&root, &watch).max(seen);
+            }
             Err(e) => eprintln!("  build failed, still serving the previous version: {e:#}"),
         }
     }

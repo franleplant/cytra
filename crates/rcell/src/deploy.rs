@@ -25,10 +25,45 @@ pub fn build(config: &AppConfig, config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Publish an application from its project directory: upload the static
+/// assets the config names (relative to `config_path`), then the component.
+pub async fn publish_app(
+    bucket: &Bucket,
+    engine: &std::sync::Arc<Engine>,
+    config: AppConfig,
+    config_path: &Path,
+    wasm: &[u8],
+) -> Result<Deployment> {
+    let assets = match &config.assets {
+        Some(a) => Some(crate::assets::upload(bucket, &config.resolve(config_path, &a.directory)).await?),
+        None => None,
+    };
+    publish_with_assets(bucket, engine, config, wasm, assets).await
+}
+
 /// Publish `wasm` with `config` as the fleet's next deployment. The component
 /// is compiled and checked against the `rcell:app` world first, so a bad
-/// build never reaches the nodes.
+/// build never reaches the nodes. A config with `assets` needs
+/// [`publish_app`] or [`publish_with_assets`].
 pub async fn publish(bucket: &Bucket, engine: &std::sync::Arc<Engine>, config: AppConfig, wasm: &[u8]) -> Result<Deployment> {
+    if config.assets.is_some() {
+        bail!("the config declares assets: publish it with publish_app");
+    }
+    publish_with_assets(bucket, engine, config, wasm, None).await
+}
+
+/// Publish with an already uploaded asset manifest.
+pub async fn publish_with_assets(
+    bucket: &Bucket,
+    engine: &std::sync::Arc<Engine>,
+    config: AppConfig,
+    wasm: &[u8],
+    assets: Option<crate::assets::AssetManifest>,
+) -> Result<Deployment> {
+    config.validate()?;
+    if config.assets.is_some() != assets.is_some() {
+        bail!("an asset manifest must accompany exactly the configs that declare assets");
+    }
     let app = engine
         .load(0, wasm, config.clone())
         .await
@@ -47,6 +82,7 @@ pub async fn publish(bucket: &Bucket, engine: &std::sync::Arc<Engine>, config: A
             wasm_sha256: sha.clone(),
             config: config.clone(),
             created_ms: now_ms(),
+            assets: assets.clone(),
         };
         let cas = match &current {
             None => bucket.create_json("deploy/current.json", &dep).await?,
@@ -56,7 +92,12 @@ pub async fn publish(bucket: &Bucket, engine: &std::sync::Arc<Engine>, config: A
             bucket
                 .put_json(&format!("deploy/history/{:010}.json", dep.version), &dep)
                 .await?;
-            tracing::info!(version = dep.version, classes = ?app.classes, "deployed");
+            tracing::info!(
+                version = dep.version,
+                classes = ?app.classes,
+                assets = dep.assets.as_ref().map(|a| a.files.len()).unwrap_or(0),
+                "deployed"
+            );
             return Ok(dep);
         }
     }

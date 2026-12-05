@@ -49,15 +49,18 @@ async fn public(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
         headers,
         body: body.to_vec(),
     };
-    match app.worker_fetch(&node, req).await {
-        Ok(resp) => {
-            let mut b = Response::builder().status(resp.status);
-            for (k, v) in &resp.headers {
-                b = b.header(k, v);
+    if let (Some(cfg), Some(manifest)) = (&app.config.assets, &app.assets) {
+        if !cfg.run_worker_first {
+            match crate::assets::serve(&node.bucket, &node.asset_cache, cfg, manifest, &req, crate::assets::Caller::Public).await {
+                Ok(Some(resp)) => return to_response(resp),
+                Ok(None) => {}
+                // A body the bucket cannot supply never reaches the worker.
+                Err(e) => return (StatusCode::BAD_GATEWAY, format!("asset unavailable: {e:#}")).into_response(),
             }
-            b.body(Body::from(resp.body))
-                .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
         }
+    }
+    match app.worker_fetch(&node, req).await {
+        Ok(resp) => to_response(resp),
         Err(e) => {
             tracing::warn!("worker failed: {e:#}");
             (StatusCode::INTERNAL_SERVER_ERROR, format!("worker failed: {e:#}")).into_response()
@@ -65,9 +68,19 @@ async fn public(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
     }
 }
 
+fn to_response(resp: crate::types::HttpResp) -> Response {
+    let mut b = Response::builder().status(resp.status);
+    for (k, v) in &resp.headers {
+        b = b.header(k, v);
+    }
+    b.body(Body::from(resp.body))
+        .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
+}
+
 pub fn internal_router(node: Arc<Node>) -> Router {
     Router::new()
         .route("/peer/dispatch", post(peer_dispatch))
+        .route(crate::d1::ADMIN_PATH, post(admin_d1))
         .route("/healthz", get(|| async { "ok" }))
         .route("/state", get(state))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -91,6 +104,31 @@ async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Res
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
     axum::Json(node.handle_peer(d).await).into_response()
+}
+
+/// `rcell d1`: run a D1 operation, routed to the database's owner. Signed
+/// with the fleet secret like peer dispatch.
+async fn admin_d1(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+    if node.is_fenced() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response();
+    }
+    let (parts, body) = req.into_parts();
+    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !node.verify(&header("x-rcell-ts"), &header("x-rcell-sig"), crate::d1::ADMIN_PATH, &body) {
+        return (StatusCode::UNAUTHORIZED, "bad signature").into_response();
+    }
+    let r: crate::d1::AdminRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let scope = crate::types::Scope::D1 { database: r.database };
+    match node.dispatch(scope, crate::types::Event::D1 { op: r.op }, vec![]).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
+    }
 }
 
 async fn state(State(node): State<Arc<Node>>) -> Response {

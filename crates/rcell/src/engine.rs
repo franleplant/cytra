@@ -88,6 +88,7 @@ impl Engine {
             pre,
             classes: Vec::new(),
             limits: Limits::default(),
+            assets: None,
         };
         let mut inst = app.instantiate(HostState::detached()).await?;
         app.classes = inst
@@ -122,6 +123,8 @@ pub struct LoadedApp {
     pre: AppPre<HostState>,
     pub classes: Vec<String>,
     pub limits: Limits,
+    /// The deployment's static asset manifest.
+    pub assets: Option<Arc<crate::assets::AssetManifest>>,
 }
 
 pub struct Instance {
@@ -190,6 +193,7 @@ impl Instance {
                 Err(message) => Reply::Error { message },
             },
             Event::Kv { .. } => return Err(anyhow!("kv event sent to an actor")),
+            Event::D1 { .. } => return Err(anyhow!("d1 event sent to an actor")),
         })
     }
 }
@@ -565,7 +569,107 @@ impl rcell::app::env::Host for HostState {
     }
 }
 
+impl rcell::app::assets::Host for HostState {
+    async fn assets_fetch(&mut self, binding: String, req: HttpRequest) -> Result<HttpResponse, String> {
+        let node = self.node()?;
+        let app = node.app().ok_or("no deployment")?;
+        let cfg = app
+            .config
+            .assets
+            .as_ref()
+            .filter(|a| a.binding.as_deref() == Some(binding.as_str()))
+            .ok_or_else(|| format!("no assets bound as {binding}"))?;
+        let manifest = app.assets.as_ref().ok_or("the deployment has no asset manifest")?;
+        let req = from_wit_req(req);
+        match crate::assets::serve(&node.bucket, &node.asset_cache, cfg, manifest, &req, crate::assets::Caller::Binding).await {
+            Ok(Some(resp)) => Ok(to_wit_resp(resp)),
+            Ok(None) => Ok(to_wit_resp(HttpResp::text(404, "not found"))),
+            Err(e) => Err(format!("{e:#}")),
+        }
+    }
+}
+
+fn to_wire(v: SqlValue) -> types::SqlVal {
+    match v {
+        SqlValue::Null => types::SqlVal::Null,
+        SqlValue::Integer(i) => types::SqlVal::Integer(i),
+        SqlValue::Real(f) => types::SqlVal::Real(f),
+        SqlValue::Text(s) => types::SqlVal::Text(s),
+        SqlValue::Blob(b) => types::SqlVal::Blob(b),
+    }
+}
+
+fn from_wire(v: types::SqlVal) -> SqlValue {
+    match v {
+        types::SqlVal::Null => SqlValue::Null,
+        types::SqlVal::Integer(i) => SqlValue::Integer(i),
+        types::SqlVal::Real(f) => SqlValue::Real(f),
+        types::SqlVal::Text(s) => SqlValue::Text(s),
+        types::SqlVal::Blob(b) => SqlValue::Blob(b),
+    }
+}
+
+impl rcell::app::d1::Host for HostState {
+    async fn d1_batch(
+        &mut self,
+        binding: String,
+        statements: Vec<rcell::app::d1::D1Statement>,
+    ) -> Result<Vec<rcell::app::d1::D1Result>, String> {
+        let statements = statements
+            .into_iter()
+            .map(|s| types::D1Statement {
+                sql: s.sql,
+                params: s.params.into_iter().map(to_wire).collect(),
+            })
+            .collect();
+        match self.d1(&binding, types::D1Op::Batch { statements }).await? {
+            Reply::D1Results { results } => Ok(results
+                .into_iter()
+                .map(|r| rcell::app::d1::D1Result {
+                    columns: r.columns,
+                    rows: r.rows.into_iter().map(|row| row.into_iter().map(from_wire).collect()).collect(),
+                    meta: rcell::app::d1::D1Meta {
+                        changes: r.meta.changes,
+                        last_row_id: r.meta.last_row_id,
+                        duration_ms: r.meta.duration_ms,
+                        rows_written: r.meta.rows_written,
+                        changed_db: r.meta.changed_db,
+                    },
+                })
+                .collect()),
+            other => Err(format!("unexpected reply {other:?}")),
+        }
+    }
+
+    async fn d1_exec(&mut self, binding: String, sql: String) -> Result<rcell::app::d1::D1ExecResult, String> {
+        match self.d1(&binding, types::D1Op::Exec { sql }).await? {
+            Reply::D1Results { results } => Ok(rcell::app::d1::D1ExecResult {
+                count: results.len() as u32,
+                duration_ms: results.iter().map(|r| r.meta.duration_ms).sum(),
+            }),
+            other => Err(format!("unexpected reply {other:?}")),
+        }
+    }
+}
+
 impl HostState {
+    fn d1(&self, binding: &str, op: types::D1Op) -> impl std::future::Future<Output = Result<Reply, String>> + Send + 'static {
+        let db = self.node().and_then(|node| {
+            let app = node.app().ok_or("no deployment")?;
+            app.config
+                .d1_database(binding)
+                .map(String::from)
+                .ok_or_else(|| format!("no d1 database bound as {binding}"))
+        });
+        let fut = db.map(|database| self.dispatcher(Scope::D1 { database }, Event::D1 { op }));
+        async move {
+            match fut?.await? {
+                Reply::Error { message } => Err(message),
+                r => Ok(r),
+            }
+        }
+    }
+
     fn kv(&self, binding: &str, op: KvOp) -> impl std::future::Future<Output = Result<Reply, String>> + Send + 'static {
         let ns = self.node().and_then(|node| {
             let app = node.app().ok_or("no deployment")?;

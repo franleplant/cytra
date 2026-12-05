@@ -9,9 +9,11 @@
 //! vendored `celld-ltx` crate), and a write is acknowledged only once it is
 //! durable in the bucket and the ownership record still names the writer.
 
+pub mod assets;
 pub mod bucket;
 pub mod cell;
 pub mod config;
+pub mod d1;
 pub mod deploy;
 pub mod engine;
 pub mod node;
