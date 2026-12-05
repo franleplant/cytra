@@ -51,5 +51,14 @@ CellPersistence CellPersistence_BreakPruneReread      sim:300000:40     NoFault
 # Redundant guards: with atomic listings the own.json re-read alone keeps GC
 # safe, so removing both the marker and the own-top guard passes (README).
 CellPersistence CellPersistence_BreakNoMarkerGCOwnTop sim:300000:40     pass
+# Fleet durability: follower ensembles, seals, the recovery gate.
+FleetDurability FleetDurability_small                 exhaustive        pass
+FleetDurability FleetDurability                       sim:300000:50     pass
+FleetDurability FleetDurability_two                   sim:300000:60     pass
+FleetDurability FleetDurability_BreakAckOne           sim:1000000:60    NoLostAck
+FleetDurability FleetDurability_BreakNoSeal           sim:1000000:60    NoLostAck
+FleetDurability FleetDurability_BreakRecGate          sim:1000000:60    NoLostAck
+FleetDurability FleetDurability_BreakReconfTier       sim:1000000:60    NoLostAck
+FleetDurability FleetDurability_BreakSealCheck        sim:1000000:60    NoLostAck
 TABLE
 exit $fail
