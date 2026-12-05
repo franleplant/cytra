@@ -294,9 +294,12 @@ GCList(n) ==
      IN /\ Len(ch) > 0
         /\ BreakGCOwnTop \/ ch[1].epoch = ep[n]
         /\ LET base == ch[Len(ch)].epoch
-               del == {d \in Epochs : d < base /\ HasData(d)}
-           IN /\ del # {}
-              /\ gc' = [gc EXCEPT ![n] = [phase |-> "listed", del |-> del]]
+               eligible == {d \in Epochs : d < base /\ HasData(d)}
+           \* The code keeps some eligible epochs (a grace period, the epoch
+           \* right below its own); it deletes any non-empty subset.
+           IN \E del \in SUBSET eligible :
+                /\ del # {}
+                /\ gc' = [gc EXCEPT ![n] = [phase |-> "listed", del |-> del]]
   /\ UNCHANGED <<own, prefix, wlog, acked, st, ep, seen, upl, first, full, pinned, cpt, writers, crashes, faults>>
 GCCheck(n) ==
   /\ st[n] = "active" /\ gc[n].phase = "listed"

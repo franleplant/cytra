@@ -166,21 +166,25 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
     };
     env.trace(Step::new(Action::Settle, &me.node).own(&settled));
 
-    // Restore along the chain below our epoch, then open.
-    let (first, paged) = match env.chain(epoch - 1).await? {
-        ChainView::Empty => {
-            env.open(epoch, Opening::Fresh).await?;
-            (1, false)
-        }
+    // Restore along the chain below our epoch, then open. The spec's
+    // `Restore` reads the bucket at the listing, so it is reported there.
+    let view = env.chain(epoch - 1).await?;
+    if let ChainView::Unrestorable(why) = view {
+        bail!("refusing to serve: {why}");
+    }
+    env.trace(Step::new(Action::Restore, &me.node));
+    let (first, paged) = match view {
         ChainView::Chain(chain) => {
             let paged = chain.bytes > opts.paged_restore_bytes;
             env.restore(&chain, paged).await?;
             env.open(epoch, Opening::Continue { cut: chain.cut }).await?;
             (chain.cut + 1, paged)
         }
-        ChainView::Unrestorable(why) => bail!("refusing to serve: {why}"),
+        _ => {
+            env.open(epoch, Opening::Fresh).await?;
+            (1, false)
+        }
     };
-    env.trace(Step::new(Action::Restore, &me.node));
 
     // The opener (snapshot or marker), then the activation proof.
     let mut cell = Cell {
@@ -204,6 +208,7 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
         }
     }
     cell.proven = cell.uploaded;
+    cell.acked = cell.proven;
     env.trace(Step::new(Action::ProveOpen, &me.node));
     Ok(Activated::Local(Box::new(cell)))
 }
@@ -341,6 +346,8 @@ impl Cell {
         if self.paged {
             return Ok(());
         }
+        // The snapshot covers exactly what is uploaded.
+        self.tier(env).await?;
         let me = env.me().clone();
         let snap = env.snapshot(self.epoch).await?;
         env.trace(Step::new(Action::CompactUpload, &me.node));
