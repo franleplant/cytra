@@ -1,0 +1,52 @@
+[package]
+name = "rcell-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Built with cargo-fuzz on nightly: `nix develop .#fuzz -c cargo fuzz run <target>`
+# from this directory (see README.md). Not a workspace member.
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+object_store = { version = "0.12", features = ["aws"] }
+futures-util = "0.3"
+tempfile = "3"
+local-s3 = { path = "../crates/local-s3" }
+rcell-logic = { path = "../crates/rcell-logic" }
+rcell-sim = { path = "../crates/rcell-sim" }
+celld-ltx = { path = "../crates/ltx" }
+
+[workspace]
+
+[[bin]]
+name = "local_s3_model"
+path = "fuzz_targets/local_s3_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "follower_cell"
+path = "fuzz_targets/follower_cell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protocol_sim"
+path = "fuzz_targets/protocol_sim.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ltx_decode"
+path = "fuzz_targets/ltx_decode.rs"
+test = false
+doc = false
+bench = false

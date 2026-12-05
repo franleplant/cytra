@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/ltx", "crates/rcell", "crates/rcell-sdk", "crates/local-s3", "crates/rcell-logic", "crates/rcell-sim"]
 # Actor examples compile to wasm32-wasip2 and are built separately
 # (see justfile), so they are not workspace members.
-exclude = ["examples"]
+exclude = ["examples", "fuzz"]
 
 [workspace.package]
 edition = "2021"
