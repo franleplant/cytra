@@ -1,0 +1,193 @@
+//! Helpers shared by the end-to-end tests: an in-process local-s3, an
+//! example application built as a real wasm component, and rcell nodes.
+#![allow(dead_code)]
+
+use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use rcell::bucket::Bucket;
+use rcell::config::AppConfig;
+use rcell::engine::Engine;
+use rcell::types::{OwnRecord, Scope};
+use rcell::{NodeConfig, Running};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Build `examples/<name>` for wasm32-wasip2 once per test process.
+pub fn example_wasm(name: &str) -> Vec<u8> {
+    static BUILT: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+    let built = BUILT.get_or_init(Default::default);
+    let mut built = built.lock().unwrap();
+    if let Some(w) = built.get(name) {
+        return w.clone();
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = root.join("examples").join(name);
+    let target = dir.join("target");
+    let out = std::process::Command::new("cargo")
+        .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .current_dir(&dir)
+        .output()
+        .expect("cargo");
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // A checkout nested inside another Cargo workspace (e.g. a git
+        // worktree under the main checkout) makes cargo adopt the outer
+        // workspace. Build a copy that lives outside it instead.
+        assert!(
+            stderr.contains("believes it's in a workspace"),
+            "building examples/{name} failed:\n{stderr}"
+        );
+        build_detached(&root, &dir, &target, name);
+    }
+    let wasm = std::fs::read(target.join(format!("wasm32-wasip2/release/{name}.wasm"))).unwrap();
+    built.insert(name.to_string(), wasm.clone());
+    wasm
+}
+
+fn build_detached(root: &Path, dir: &Path, target: &Path, name: &str) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut h);
+    let copy = std::env::temp_dir().join(format!("rcell-example-{name}-{:x}", h.finish()));
+    std::fs::create_dir_all(copy.join("src")).unwrap();
+    for e in std::fs::read_dir(dir.join("src")).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), copy.join("src").join(e.file_name())).unwrap();
+    }
+    if dir.join("Cargo.lock").exists() {
+        std::fs::copy(dir.join("Cargo.lock"), copy.join("Cargo.lock")).unwrap();
+    }
+    let sdk = std::fs::canonicalize(root.join("crates/rcell-sdk")).unwrap();
+    let mut manifest = std::fs::read_to_string(dir.join("Cargo.toml"))
+        .unwrap()
+        .replace("../../crates/rcell-sdk", &sdk.to_string_lossy());
+    if !manifest.contains("[workspace]") {
+        manifest.push_str("\n[workspace]\n");
+    }
+    std::fs::write(copy.join("Cargo.toml"), manifest).unwrap();
+    let status = std::process::Command::new("cargo")
+        .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .env("CARGO_TARGET_DIR", target)
+        .current_dir(&copy)
+        .status()
+        .expect("cargo");
+    assert!(status.success(), "building examples/{name} (detached copy) failed");
+}
+
+pub struct Fleet {
+    pub dir: tempfile::TempDir,
+    pub bucket: Bucket,
+    pub engine: Arc<Engine>,
+}
+
+impl Fleet {
+    /// A fleet running examples/counter.
+    pub async fn new(crons: &[&str]) -> Fleet {
+        let config = serde_json::json!({
+            "name": "counter",
+            "vars": { "GREETING_TARGET": "tests" },
+            "kv_namespaces": [{ "binding": "CACHE", "id": "cache" }],
+            "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
+            "triggers": { "crons": crons },
+        });
+        Fleet::with_app("counter", config).await
+    }
+
+    /// A fleet running `examples/<app>` with the given `rcell.json` config.
+    pub async fn with_app(app: &str, config: serde_json::Value) -> Fleet {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
+        let dir = tempfile::tempdir().unwrap();
+        let s3 = local_s3::LocalS3::new(dir.path().join("s3")).unwrap();
+        s3.create_bucket("fleet").unwrap();
+        let addr = s3.spawn("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let store = AmazonS3Builder::new()
+            .with_endpoint(format!("http://{addr}"))
+            .with_allow_http(true)
+            .with_bucket_name("fleet")
+            .with_region("us-east-1")
+            .with_access_key_id("k")
+            .with_secret_access_key("s")
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .build()
+            .unwrap();
+        let bucket = Bucket {
+            store: Arc::new(store),
+            prefix: String::new(),
+            name: "fleet".into(),
+        };
+        let engine = Engine::new().unwrap();
+        let config: AppConfig = serde_json::from_value(config).unwrap();
+        rcell::deploy::publish(&bucket, &engine, config, &example_wasm(app))
+            .await
+            .unwrap();
+        Fleet { dir, bucket, engine }
+    }
+
+    pub async fn node(&self, id: &str, tweak: impl FnOnce(&mut NodeConfig)) -> Running {
+        let mut cfg = NodeConfig::new(id, self.dir.path().join(id));
+        cfg.ttl = Duration::from_millis(4000);
+        cfg.tick = Duration::from_millis(100);
+        cfg.exit_on_fence = false;
+        tweak(&mut cfg);
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        rcell::start_node(cfg, self.bucket.clone(), self.engine.clone(), any, any)
+            .await
+            .unwrap()
+    }
+
+    pub async fn owner(&self, scope: &Scope) -> Option<OwnRecord> {
+        self.bucket
+            .get_json::<OwnRecord>(&format!("cells/{}/own.json", scope.key()))
+            .await
+            .unwrap()
+            .map(|(r, _)| r)
+    }
+
+    /// Hand the ownership record of `scope` to a ghost node at the next
+    /// epoch: what a partitioned owner would find on its next proof.
+    pub async fn steal(&self, scope: &Scope) {
+        let key = format!("cells/{}/own.json", scope.key());
+        let (rec, etag) = self.bucket.get_json::<OwnRecord>(&key).await.unwrap().unwrap();
+        let stolen = OwnRecord {
+            node: "ghost".into(),
+            session: "s".into(),
+            epoch: rec.epoch + 1,
+        };
+        self.bucket.update_json(&key, &etag, &stolen).await.unwrap();
+    }
+}
+
+pub async fn req(method: &str, n: &Running, path: &str, body: &str) -> (u16, String) {
+    let client = reqwest::Client::new();
+    let r = client
+        .request(method.parse().unwrap(), format!("http://{}{path}", n.public_addr))
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+pub async fn get(n: &Running, path: &str) -> (u16, String) {
+    req("GET", n, path, "").await
+}
+
+pub async fn post(n: &Running, path: &str) -> (u16, String) {
+    req("POST", n, path, "").await
+}
+
+pub async fn eventually(what: &str, timeout: Duration, mut f: impl AsyncFnMut() -> bool) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}

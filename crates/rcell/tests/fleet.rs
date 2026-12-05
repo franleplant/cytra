@@ -1,134 +1,22 @@
 //! End-to-end tests: an in-process local-s3, the counter example built as a
 //! real wasm component, and one or more rcell nodes. Everything is local.
 
-use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
-use rcell::bucket::Bucket;
+mod common;
+
+use common::{eventually, get, post, req, Fleet};
 use rcell::config::AppConfig;
-use rcell::engine::Engine;
 use rcell::types::{OwnRecord, Scope};
-use rcell::{NodeConfig, Running};
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 fn counter_wasm() -> Vec<u8> {
-    static WASM: OnceLock<Vec<u8>> = OnceLock::new();
-    WASM.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter");
-        let status = std::process::Command::new("cargo")
-            .args(["build", "--release", "--target", "wasm32-wasip2"])
-            .current_dir(&dir)
-            .status()
-            .expect("cargo");
-        assert!(status.success(), "building examples/counter failed");
-        std::fs::read(dir.join("target/wasm32-wasip2/release/counter.wasm")).unwrap()
-    })
-    .clone()
+    common::example_wasm("counter")
 }
 
-struct Fleet {
-    dir: tempfile::TempDir,
-    bucket: Bucket,
-    engine: Arc<Engine>,
-}
-
-impl Fleet {
-    async fn new(crons: &[&str]) -> Fleet {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .with_test_writer()
-            .try_init();
-        let dir = tempfile::tempdir().unwrap();
-        let s3 = local_s3::LocalS3::new(dir.path().join("s3")).unwrap();
-        s3.create_bucket("fleet").unwrap();
-        let addr = s3.spawn("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let store = AmazonS3Builder::new()
-            .with_endpoint(format!("http://{addr}"))
-            .with_allow_http(true)
-            .with_bucket_name("fleet")
-            .with_region("us-east-1")
-            .with_access_key_id("k")
-            .with_secret_access_key("s")
-            .with_conditional_put(S3ConditionalPut::ETagMatch)
-            .build()
-            .unwrap();
-        let bucket = Bucket {
-            store: Arc::new(store),
-            prefix: String::new(),
-            name: "fleet".into(),
-        };
-        let engine = Engine::new().unwrap();
-        let config: AppConfig = serde_json::from_value(serde_json::json!({
-            "name": "counter",
-            "vars": { "GREETING_TARGET": "tests" },
-            "kv_namespaces": [{ "binding": "CACHE", "id": "cache" }],
-            "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
-            "triggers": { "crons": crons },
-        }))
-        .unwrap();
-        rcell::deploy::publish(&bucket, &engine, config, &counter_wasm())
-            .await
-            .unwrap();
-        Fleet { dir, bucket, engine }
-    }
-
-    async fn node(&self, id: &str, tweak: impl FnOnce(&mut NodeConfig)) -> Running {
-        let mut cfg = NodeConfig::new(id, self.dir.path().join(id));
-        cfg.ttl = Duration::from_millis(4000);
-        cfg.tick = Duration::from_millis(100);
-        cfg.exit_on_fence = false;
-        tweak(&mut cfg);
-        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        rcell::start_node(cfg, self.bucket.clone(), self.engine.clone(), any, any)
-            .await
-            .unwrap()
-    }
-
-    async fn owner(&self, scope: &Scope) -> Option<OwnRecord> {
-        self.bucket
-            .get_json::<OwnRecord>(&format!("cells/{}/own.json", scope.key()))
-            .await
-            .unwrap()
-            .map(|(r, _)| r)
-    }
-}
-
-async fn req(method: &str, n: &Running, path: &str, body: &str) -> (u16, String) {
-    let client = reqwest::Client::new();
-    let r = client
-        .request(method.parse().unwrap(), format!("http://{}{path}", n.public_addr))
-        .body(body.to_string())
-        .send()
-        .await
-        .unwrap();
-    (r.status().as_u16(), r.text().await.unwrap())
-}
-
-async fn get(n: &Running, path: &str) -> (u16, String) {
-    req("GET", n, path, "").await
-}
-
-async fn post(n: &Running, path: &str) -> (u16, String) {
-    req("POST", n, path, "").await
-}
-
-async fn value(n: &Running, name: &str) -> i64 {
+async fn value(n: &rcell::Running, name: &str) -> i64 {
     let (s, body) = get(n, &format!("/counter/{name}")).await;
     assert_eq!(s, 200, "{body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     v["value"].as_i64().unwrap()
-}
-
-async fn eventually(what: &str, timeout: Duration, mut f: impl AsyncFnMut() -> bool) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if f().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("timed out waiting for: {what}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
