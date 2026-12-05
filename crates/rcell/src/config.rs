@@ -8,13 +8,18 @@
 //!   "vars": { "GREETING_TARGET": "world" },
 //!   "kv_namespaces": [{ "binding": "CACHE", "id": "cache" }],
 //!   "r2_buckets": [{ "binding": "FILES", "bucket_name": "files" }],
-//!   "triggers": { "crons": ["*/5 * * * *"] }
+//!   "triggers": { "crons": ["*/5 * * * *"] },
+//!   "queues": {
+//!     "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+//!     "consumers": [{ "queue": "jobs", "max_batch_size": 10, "max_batch_timeout": 5,
+//!                     "max_retries": 3, "dead_letter_queue": "jobs-dlq", "retry_delay": 0 }]
+//!   }
 //! }
 //! ```
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -34,6 +39,8 @@ pub struct AppConfig {
     pub r2_buckets: Vec<R2Binding>,
     #[serde(default)]
     pub triggers: Triggers,
+    #[serde(default)]
+    pub queues: Queues,
     /// Source paths `rcell dev` watches (default: `src`, `Cargo.toml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch: Vec<String>,
@@ -57,6 +64,55 @@ pub struct Triggers {
     pub crons: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Queues {
+    #[serde(default)]
+    pub producers: Vec<QueueProducer>,
+    #[serde(default)]
+    pub consumers: Vec<QueueConsumer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueProducer {
+    pub binding: String,
+    pub queue: String,
+    /// Default delay in seconds for messages sent through this binding.
+    #[serde(default)]
+    pub delivery_delay: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueConsumer {
+    pub queue: String,
+    #[serde(default = "default_batch_size")]
+    pub max_batch_size: u32,
+    /// Seconds to wait for a full batch before delivering a partial one.
+    #[serde(default = "default_batch_timeout")]
+    pub max_batch_timeout: u32,
+    /// Redeliveries after the first attempt before a message moves to the
+    /// dead-letter queue (or is dropped when none is set).
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_queue: Option<String>,
+    /// Default delay in seconds before a retried message is delivered again.
+    #[serde(default)]
+    pub retry_delay: u32,
+}
+
+fn default_batch_size() -> u32 {
+    10
+}
+fn default_batch_timeout() -> u32 {
+    5
+}
+fn default_max_retries() -> u32 {
+    3
+}
+
+/// The longest message delay Cloudflare allows, enforced the same way.
+pub const MAX_DELAY_SECONDS: u32 = 86_400;
+
 impl AppConfig {
     pub fn load(path: &Path) -> Result<AppConfig> {
         let raw = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -72,6 +128,46 @@ impl AppConfig {
                 .with_seconds_optional()
                 .parse()
                 .with_context(|| format!("invalid cron expression {c:?}"))?;
+        }
+        let mut bindings = HashSet::new();
+        for p in &self.queues.producers {
+            if p.binding.is_empty() || p.queue.is_empty() {
+                bail!("a queue producer needs a binding and a queue");
+            }
+            if !bindings.insert(p.binding.as_str()) {
+                bail!("queue producer binding {:?} is declared twice", p.binding);
+            }
+            if p.delivery_delay > MAX_DELAY_SECONDS {
+                bail!("queue producer {}: delivery_delay is at most {MAX_DELAY_SECONDS}", p.binding);
+            }
+        }
+        let mut consumed = HashSet::new();
+        for c in &self.queues.consumers {
+            if c.queue.is_empty() {
+                bail!("a queue consumer needs a queue");
+            }
+            if !consumed.insert(c.queue.as_str()) {
+                bail!("queue {:?} has two consumers (one consumer per queue)", c.queue);
+            }
+            if !(1..=100).contains(&c.max_batch_size) {
+                bail!("queue consumer {}: max_batch_size must be 1..=100", c.queue);
+            }
+            if c.max_batch_timeout > 60 {
+                bail!("queue consumer {}: max_batch_timeout is at most 60 seconds", c.queue);
+            }
+            if c.max_retries > 100 {
+                bail!("queue consumer {}: max_retries is at most 100", c.queue);
+            }
+            if c.retry_delay > MAX_DELAY_SECONDS {
+                bail!("queue consumer {}: retry_delay is at most {MAX_DELAY_SECONDS}", c.queue);
+            }
+            match c.dead_letter_queue.as_deref() {
+                Some("") => bail!("queue consumer {}: empty dead_letter_queue", c.queue),
+                Some(d) if d == c.queue => {
+                    bail!("queue consumer {}: the dead-letter queue cannot be the queue itself", c.queue)
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -95,5 +191,49 @@ impl AppConfig {
             .iter()
             .find(|k| k.binding == binding)
             .map(|k| k.bucket_name.as_str())
+    }
+
+    pub fn queue_producer(&self, binding: &str) -> Option<&QueueProducer> {
+        self.queues.producers.iter().find(|p| p.binding == binding)
+    }
+
+    pub fn queue_consumer(&self, queue: &str) -> Option<&QueueConsumer> {
+        self.queues.consumers.iter().find(|c| c.queue == queue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(v: serde_json::Value) -> Result<AppConfig> {
+        let c: AppConfig = serde_json::from_value(v)?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    #[test]
+    fn queue_config() {
+        let c = parse(serde_json::json!({
+            "name": "x",
+            "queues": {
+                "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+                "consumers": [{ "queue": "jobs", "dead_letter_queue": "dlq" }]
+            }
+        }))
+        .unwrap();
+        let q = c.queue_consumer("jobs").unwrap();
+        assert_eq!((q.max_batch_size, q.max_batch_timeout, q.max_retries, q.retry_delay), (10, 5, 3, 0));
+        assert_eq!(c.queue_producer("JOBS").unwrap().queue, "jobs");
+
+        for bad in [
+            serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a" }, { "queue": "a" }] } }),
+            serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "max_batch_size": 0 }] } }),
+            serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "max_batch_timeout": 61 }] } }),
+            serde_json::json!({ "name": "x", "queues": { "consumers": [{ "queue": "a", "dead_letter_queue": "a" }] } }),
+            serde_json::json!({ "name": "x", "queues": { "producers": [{ "binding": "A", "queue": "a" }, { "binding": "A", "queue": "b" }] } }),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
     }
 }

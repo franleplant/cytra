@@ -46,7 +46,13 @@ pub mod bindings {
 }
 
 use bindings::exports::rcell::app::handlers as wit_handlers;
+use bindings::exports::rcell::app::queue_consumer as wit_consumer;
 use bindings::rcell::app::env as wit_env;
+use bindings::rcell::app::queue_types as wit_qt;
+use bindings::rcell::app::queues as wit_queues;
+use std::rc::Rc;
+
+pub use serde_json;
 use bindings::rcell::app::storage as wit_storage;
 use bindings::rcell::app::types as wit;
 
@@ -299,6 +305,17 @@ pub trait Worker: 'static {
     fn scheduled(_cron: &str, _scheduled_ms: i64) -> Result<()> {
         Ok(())
     }
+
+    /// A batch from a queue this application consumes (`queues.consumers`).
+    /// Settle messages with [`Message::ack`] / [`Message::retry`]. Messages
+    /// left unsettled are acknowledged when this returns `Ok`, and retried
+    /// when it returns `Err` (or traps).
+    fn queue(batch: MessageBatch) -> Result<()> {
+        Err(err!(
+            "the worker has no queue handler (batch from {})",
+            batch.queue
+        ))
+    }
 }
 
 /// A handle to a (possibly remote) actor.
@@ -546,6 +563,174 @@ impl Bucket {
 }
 
 // ---------------------------------------------------------------------------
+// Queues
+// ---------------------------------------------------------------------------
+
+/// Options for [`Queue::send`].
+#[derive(Debug, Clone, Default)]
+pub struct SendOptions {
+    /// Hold the message back for this many seconds (at most 86400). `None`
+    /// uses the producer's `delivery_delay`.
+    pub delay_seconds: Option<u32>,
+    /// A hint for the consumer: `"json"`, `"text"` or `"bytes"` (default).
+    pub content_type: Option<String>,
+}
+
+impl SendOptions {
+    pub fn delay(seconds: u32) -> Self {
+        SendOptions {
+            delay_seconds: Some(seconds),
+            ..Default::default()
+        }
+    }
+}
+
+/// One message of a [`Queue::send_batch`] call.
+#[derive(Debug, Clone, Default)]
+pub struct SendRequest {
+    pub body: Vec<u8>,
+    pub options: SendOptions,
+}
+
+impl SendRequest {
+    pub fn new(body: impl Into<Vec<u8>>) -> Self {
+        SendRequest {
+            body: body.into(),
+            options: SendOptions::default(),
+        }
+    }
+    pub fn text(body: impl Into<String>) -> Self {
+        let mut r = Self::new(body.into());
+        r.options.content_type = Some("text".into());
+        r
+    }
+    pub fn json<T: serde::Serialize>(value: &T) -> Result<Self> {
+        let mut r = Self::new(serde_json::to_vec(value)?);
+        r.options.content_type = Some("json".into());
+        Ok(r)
+    }
+    pub fn with_delay(mut self, seconds: u32) -> Self {
+        self.options.delay_seconds = Some(seconds);
+        self
+    }
+}
+
+impl From<SendRequest> for wit_qt::OutgoingMessage {
+    fn from(r: SendRequest) -> Self {
+        wit_qt::OutgoingMessage {
+            body: r.body,
+            content_type: r.options.content_type.unwrap_or_else(|| "bytes".into()),
+            delay_seconds: r.options.delay_seconds,
+        }
+    }
+}
+
+/// A queue producer binding (`queues.producers` in the config). `send`
+/// returns once the message is durable in the queue.
+pub struct Queue(String);
+
+impl Queue {
+    pub fn new(binding: &str) -> Self {
+        Queue(binding.to_string())
+    }
+    pub fn send(&self, body: impl Into<Vec<u8>>, options: SendOptions) -> Result<()> {
+        self.send_batch([SendRequest {
+            body: body.into(),
+            options,
+        }])
+    }
+    /// Send a JSON-serialized value (content type `json`).
+    pub fn send_json<T: serde::Serialize>(&self, value: &T, mut options: SendOptions) -> Result<()> {
+        options.content_type.get_or_insert_with(|| "json".into());
+        self.send(serde_json::to_vec(value)?, options)
+    }
+    /// Send up to 100 messages (256 KB in total) in one durable write.
+    pub fn send_batch(&self, messages: impl IntoIterator<Item = SendRequest>) -> Result<()> {
+        let msgs: Vec<wit_qt::OutgoingMessage> = messages.into_iter().map(Into::into).collect();
+        Ok(wit_queues::send(&self.0, &msgs)?)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Settle {
+    Ack,
+    Retry(Option<u32>),
+}
+
+type Settlements = Rc<RefCell<Vec<Option<Settle>>>>;
+
+/// One delivered message. The first `ack`/`retry` call for a message wins.
+#[derive(Debug, Clone)]
+pub struct Message {
+    /// Stable across redeliveries: usable as an idempotency key.
+    pub id: String,
+    /// When the message was sent (Unix epoch milliseconds).
+    pub timestamp_ms: i64,
+    pub body: Vec<u8>,
+    pub content_type: String,
+    /// Delivery attempts including this one (1 on first delivery).
+    pub attempts: u32,
+    index: usize,
+    state: Settlements,
+}
+
+impl Message {
+    fn settle(&self, s: Settle) {
+        let mut st = self.state.borrow_mut();
+        if st[self.index].is_none() {
+            st[self.index] = Some(s);
+        }
+    }
+    /// Acknowledge: the message is done and will not be delivered again.
+    pub fn ack(&self) {
+        self.settle(Settle::Ack)
+    }
+    /// Deliver again after the consumer's `retry_delay`.
+    pub fn retry(&self) {
+        self.settle(Settle::Retry(None))
+    }
+    /// Deliver again after `delay_seconds`.
+    pub fn retry_after(&self, delay_seconds: u32) {
+        self.settle(Settle::Retry(Some(delay_seconds)))
+    }
+    pub fn text(&self) -> Result<String> {
+        Ok(String::from_utf8(self.body.clone())?)
+    }
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        Ok(serde_json::from_slice(&self.body)?)
+    }
+}
+
+/// A batch of messages from one queue, delivered to [`Worker::queue`].
+#[derive(Debug)]
+pub struct MessageBatch {
+    pub queue: String,
+    pub messages: Vec<Message>,
+    state: Settlements,
+}
+
+impl MessageBatch {
+    fn settle_all(&self, s: Settle) {
+        for slot in self.state.borrow_mut().iter_mut() {
+            if slot.is_none() {
+                *slot = Some(s);
+            }
+        }
+    }
+    /// Acknowledge every message not settled yet.
+    pub fn ack_all(&self) {
+        self.settle_all(Settle::Ack)
+    }
+    /// Retry every message not settled yet, after the consumer's `retry_delay`.
+    pub fn retry_all(&self) {
+        self.settle_all(Settle::Retry(None))
+    }
+    pub fn retry_all_after(&self, delay_seconds: u32) {
+        self.settle_all(Settle::Retry(Some(delay_seconds)))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Glue: the component export, used through `app!`
 // ---------------------------------------------------------------------------
 
@@ -592,6 +777,9 @@ pub trait AppDef: 'static {
     fn actors() -> Vec<(&'static str, ActorCtor)>;
     fn worker_fetch(req: Request) -> Result<Response>;
     fn scheduled(cron: &str, scheduled_ms: i64) -> Result<()>;
+    fn queue(batch: MessageBatch) -> Result<()> {
+        Err(err!("no queue handler for {}", batch.queue))
+    }
 }
 
 thread_local! {
@@ -671,6 +859,49 @@ impl<T: AppDef> wit_handlers::Guest for Component<T> {
     }
 }
 
+impl<T: AppDef> wit_consumer::Guest for Component<T> {
+    fn queue(batch: wit_qt::QueueBatch) -> wit_qt::QueueOutcome {
+        let state: Settlements = Rc::new(RefCell::new(vec![None; batch.messages.len()]));
+        let ids: Vec<String> = batch.messages.iter().map(|m| m.id.clone()).collect();
+        let messages = batch
+            .messages
+            .into_iter()
+            .enumerate()
+            .map(|(index, m)| Message {
+                id: m.id,
+                timestamp_ms: m.timestamp_ms,
+                body: m.body,
+                content_type: m.content_type,
+                attempts: m.attempts,
+                index,
+                state: state.clone(),
+            })
+            .collect();
+        let result = T::queue(MessageBatch {
+            queue: batch.queue,
+            messages,
+            state: state.clone(),
+        });
+        let (default, error) = match result {
+            Ok(()) => (Settle::Ack, None),
+            Err(e) => (Settle::Retry(None), Some(e.0)),
+        };
+        let st = state.borrow();
+        let settlements = ids
+            .into_iter()
+            .zip(st.iter())
+            .map(|(id, s)| {
+                let s = match s.unwrap_or(default) {
+                    Settle::Ack => wit_qt::Settlement::Ack,
+                    Settle::Retry(d) => wit_qt::Settlement::Retry(d),
+                };
+                (id, s)
+            })
+            .collect();
+        wit_qt::QueueOutcome { settlements, error }
+    }
+}
+
 /// A worker for apps that only expose actors: `/<class>/<name>/<rest>` is
 /// routed to actor `class:name` with the url rewritten to `/<rest>`.
 pub struct DefaultRouter;
@@ -711,6 +942,9 @@ macro_rules! app {
             fn scheduled(cron: &str, ms: i64) -> $crate::Result<()> {
                 <$worker as $crate::Worker>::scheduled(cron, ms)
             }
+            fn queue(batch: $crate::MessageBatch) -> $crate::Result<()> {
+                <$worker as $crate::Worker>::queue(batch)
+            }
         }
         #[doc(hidden)]
         type __RcellComponent = $crate::Component<__RcellApp>;
@@ -722,6 +956,7 @@ pub mod prelude {
     pub use crate::storage;
     pub use crate::{
         actor, err, fetch, log, now_ms, params, var, Actor, ActorId, ActorStub, Bucket, Error,
-        Kv, Request, Response, Result, SqlValue, Worker,
+        Kv, Message, MessageBatch, Queue, Request, Response, Result, SendOptions, SendRequest,
+        SqlValue, Worker,
     };
 }

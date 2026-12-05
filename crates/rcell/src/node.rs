@@ -75,6 +75,9 @@ pub struct Node {
     peer_secret: Vec<u8>,
     shutdown_tx: watch::Sender<bool>,
     pub started_ms: i64,
+    /// The runtime the node was started on: background work spawned from
+    /// cell threads (deliveries, alarm kicks) runs here.
+    pub rt: tokio::runtime::Handle,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -137,6 +140,7 @@ impl Node {
             peer_secret: hex::decode(auth.secret)?,
             shutdown_tx,
             started_ms,
+            rt: tokio::runtime::Handle::current(),
             bucket,
             cfg,
         });
@@ -267,6 +271,20 @@ impl Node {
                 },
             }
         }
+    }
+
+    /// Dispatch `scope`'s alarm in the background, without waiting for the
+    /// next `wake/` scan. The cell re-checks the deadline, so an extra kick
+    /// is harmless.
+    pub fn kick(self: &Arc<Self>, scope: Scope) {
+        let node = self.clone();
+        self.rt.spawn(async move {
+            match node.dispatch(scope.clone(), Event::Alarm, vec![]).await {
+                Ok(Reply::Error { message }) => tracing::warn!(scope = %scope.display(), "alarm failed: {message}"),
+                Err(e) if !node.is_fenced() => tracing::warn!(scope = %scope.display(), "alarm dispatch failed: {e:#}"),
+                _ => {}
+            }
+        });
     }
 
     /// Deliver to the local cell task for `scope`, starting it if needed.

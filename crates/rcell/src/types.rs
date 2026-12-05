@@ -51,13 +51,14 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// One cell: an actor instance or a KV namespace. Each cell has its own
-/// SQLite database, ownership record and replication prefix.
+/// One cell: an actor instance, a KV namespace, or a queue. Each cell has its own SQLite database, ownership record and
+/// replication prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Scope {
     Actor { class: String, name: String },
     Kv { namespace: String },
+    Queue { name: String },
 }
 
 impl Scope {
@@ -73,6 +74,7 @@ impl Scope {
         match self {
             Scope::Actor { class, name } => format!("actor/{}/{}", enc(class), enc(name)),
             Scope::Kv { namespace } => format!("kv/{}", enc(namespace)),
+            Scope::Queue { name } => format!("queue/{}", enc(name)),
         }
     }
 
@@ -81,6 +83,7 @@ impl Scope {
         match (it.next()?, it.next(), it.next(), it.next()) {
             ("actor", Some(c), Some(n), None) => Some(Scope::actor(&dec(c), &dec(n))),
             ("kv", Some(ns), None, None) => Some(Scope::Kv { namespace: dec(ns) }),
+            ("queue", Some(q), None, None) => Some(Scope::Queue { name: dec(q) }),
             _ => None,
         }
     }
@@ -89,6 +92,23 @@ impl Scope {
         match self {
             Scope::Actor { class, name } => format!("{class}:{name}"),
             Scope::Kv { namespace } => format!("kv:{namespace}"),
+            Scope::Queue { name } => format!("queue:{name}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::Scope;
+
+    #[test]
+    fn scope_keys_round_trip() {
+        for s in [
+            Scope::actor("Counter", "a/b"),
+            Scope::Kv { namespace: "cache".into() },
+            Scope::Queue { name: "jobs-dlq".into() },
+        ] {
+            assert_eq!(Scope::from_key(&s.key()), Some(s));
         }
     }
 }
@@ -158,6 +178,36 @@ pub enum Event {
     },
     Alarm,
     Kv { op: KvOp },
+    Queue { op: QueueOp },
+}
+
+/// A message as stored by a queue cell's producer call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueSend {
+    #[serde(with = "b64")]
+    pub body: Vec<u8>,
+    pub content_type: String,
+    pub delay_seconds: u32,
+}
+
+/// How a consumer settled one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "settle", rename_all = "snake_case")]
+pub enum Settle {
+    Ack,
+    /// Deliver again after this many seconds (None: the consumer's default).
+    Retry { delay_seconds: Option<u32> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum QueueOp {
+    /// Producer call; replies once the messages are durable.
+    Send { messages: Vec<QueueSend> },
+    /// The outcome of a delivery leased under `lease`.
+    Settle { lease: String, settlements: Vec<(String, Settle)> },
+    /// Counts and message summaries, for operators and tests.
+    Stats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -114,8 +114,77 @@ interface handlers {
   scheduled: func(cron: string, scheduled-ms: s64) -> result<_, string>;
 }
 
+// ---------------------------------------------------------------------------
+// Queues (Cloudflare Queues). Each queue is a host-implemented cell with its
+// own replicated SQLite database holding the messages.
+// ---------------------------------------------------------------------------
+
+interface queue-types {
+  // One message to send. `content-type` is a hint for the consumer
+  // ("json", "text" or "bytes"); the body is always opaque bytes.
+  record outgoing-message {
+    body: list<u8>,
+    content-type: string,
+    // Hold the message back for this many seconds (at most 86400).
+    // None uses the producer's `delivery_delay`.
+    delay-seconds: option<u32>,
+  }
+
+  record queue-message {
+    // Stable across redeliveries: usable as an idempotency key.
+    id: string,
+    // When the message was sent (Unix epoch milliseconds).
+    timestamp-ms: s64,
+    body: list<u8>,
+    content-type: string,
+    // Delivery attempts, including this one (1 on first delivery).
+    attempts: u32,
+  }
+
+  record queue-batch {
+    queue: string,
+    messages: list<queue-message>,
+  }
+
+  // How the consumer settled one message.
+  variant settlement {
+    ack,
+    // Deliver again after this many seconds (None: the consumer's
+    // `retry_delay`).
+    retry(option<u32>),
+  }
+
+  record queue-outcome {
+    // One entry per delivered message, by message id.
+    settlements: list<tuple<string, settlement>>,
+    // The handler failed; unsettled messages were marked for retry.
+    error: option<string>,
+  }
+}
+
+// Producer side: `queues.producers` bindings.
+interface queues {
+  use queue-types.{outgoing-message};
+
+  // Resolves once the messages are durable in the queue's cell (bucket
+  // proof). At most 100 messages and 256 KB per call, 128 KB per message.
+  send: func(binding: string, messages: list<outgoing-message>) -> result<_, string>;
+}
+
+// Consumer side: the host delivers batches from the queues listed in
+// `queues.consumers`, at least once, and never hands one message to two
+// consumers at a time.
+interface queue-consumer {
+  use queue-types.{queue-batch, queue-outcome};
+
+  queue: func(batch: queue-batch) -> queue-outcome;
+}
+
 world app {
   import storage;
   import env;
   export handlers;
+
+  import queues;
+  export queue-consumer;
 }

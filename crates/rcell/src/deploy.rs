@@ -29,6 +29,7 @@ pub fn build(config: &AppConfig, config_path: &Path) -> Result<()> {
 /// is compiled and checked against the `rcell:app` world first, so a bad
 /// build never reaches the nodes.
 pub async fn publish(bucket: &Bucket, engine: &std::sync::Arc<Engine>, config: AppConfig, wasm: &[u8]) -> Result<Deployment> {
+    config.validate()?;
     let app = engine
         .load(0, wasm, config.clone())
         .await

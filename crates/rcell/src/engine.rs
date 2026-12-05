@@ -23,6 +23,7 @@ wasmtime::component::bindgen!({
     exports: { default: async },
 });
 
+use rcell::app::queue_types::{OutgoingMessage, QueueBatch, QueueMessage, Settlement};
 use rcell::app::types::{ActorId, HttpRequest, HttpResponse, SqlResult, SqlValue};
 
 /// Epoch ticks per second (see `Engine::new`).
@@ -162,6 +163,48 @@ impl LoadedApp {
             .await?
             .map_err(|e| anyhow!(e))
     }
+
+    /// Deliver a batch to the worker's `queue` export in a fresh instance.
+    /// `Err` means the instance trapped; a handler error is returned with
+    /// the settlements the SDK computed for it.
+    pub async fn queue_batch(
+        &self,
+        node: &Arc<Node>,
+        queue: &str,
+        messages: &[crate::queue::Delivered],
+    ) -> Result<(Vec<(String, types::Settle)>, Option<String>)> {
+        let mut inst = self.instantiate(HostState::worker(node)).await?;
+        let batch = QueueBatch {
+            queue: queue.to_string(),
+            messages: messages
+                .iter()
+                .map(|m| QueueMessage {
+                    id: m.id.clone(),
+                    timestamp_ms: m.timestamp_ms,
+                    body: m.body.clone(),
+                    content_type: m.content_type.clone(),
+                    attempts: m.attempts,
+                })
+                .collect(),
+        };
+        let out = inst
+            .bindings
+            .rcell_app_queue_consumer()
+            .call_queue(&mut inst.store, &batch)
+            .await?;
+        let settlements = out
+            .settlements
+            .into_iter()
+            .map(|(id, s)| {
+                let s = match s {
+                    Settlement::Ack => types::Settle::Ack,
+                    Settlement::Retry(delay_seconds) => types::Settle::Retry { delay_seconds },
+                };
+                (id, s)
+            })
+            .collect();
+        Ok((settlements, out.error))
+    }
 }
 
 impl Instance {
@@ -189,7 +232,9 @@ impl Instance {
                 Ok(()) => Reply::Unit,
                 Err(message) => Reply::Error { message },
             },
-            Event::Kv { .. } => return Err(anyhow!("kv event sent to an actor")),
+            Event::Kv { .. } | Event::Queue { .. } => {
+                return Err(anyhow!("a service event was sent to an actor"))
+            }
         })
     }
 }
@@ -591,5 +636,61 @@ impl HostState {
             .r2_bucket(binding)
             .ok_or_else(|| format!("no r2 bucket bound as {binding}"))?;
         Ok((node.clone(), format!("r2/{}/{key}", types::enc(b))))
+    }
+
+    /// Dispatch a service event, mapping a handler error to `Err`.
+    fn service(&self, scope: Scope, event: Event) -> impl std::future::Future<Output = Result<Reply, String>> + Send + 'static {
+        let fut = self.dispatcher(scope, event);
+        async move {
+            match fut.await? {
+                Reply::Error { message } => Err(message),
+                r => Ok(r),
+            }
+        }
+    }
+}
+
+impl rcell::app::queue_types::Host for HostState {}
+
+impl rcell::app::queues::Host for HostState {
+    async fn send(&mut self, binding: String, messages: Vec<OutgoingMessage>) -> Result<(), String> {
+        use crate::queue::{MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, MAX_MESSAGE_BYTES};
+        let node = self.node()?;
+        let app = node.app().ok_or("no deployment loaded")?;
+        let producer = app
+            .config
+            .queue_producer(&binding)
+            .ok_or_else(|| format!("no queue bound as {binding}"))?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        if messages.len() > MAX_BATCH_MESSAGES {
+            return Err(format!("at most {MAX_BATCH_MESSAGES} messages per send"));
+        }
+        let mut total = 0;
+        let mut out = Vec::with_capacity(messages.len());
+        for m in messages {
+            if m.body.len() > MAX_MESSAGE_BYTES {
+                return Err(format!("a message is at most {MAX_MESSAGE_BYTES} bytes"));
+            }
+            total += m.body.len();
+            let delay = m.delay_seconds.unwrap_or(producer.delivery_delay);
+            if delay > crate::config::MAX_DELAY_SECONDS {
+                return Err(format!("delay_seconds is at most {}", crate::config::MAX_DELAY_SECONDS));
+            }
+            out.push(types::QueueSend {
+                body: m.body,
+                content_type: if m.content_type.is_empty() { "bytes".into() } else { m.content_type },
+                delay_seconds: delay,
+            });
+        }
+        if total > MAX_BATCH_BYTES {
+            return Err(format!("a send is at most {MAX_BATCH_BYTES} bytes"));
+        }
+        let scope = Scope::Queue { name: producer.queue.clone() };
+        match self.service(scope, Event::Queue { op: types::QueueOp::Send { messages: out } }).await? {
+            Reply::Unit => Ok(()),
+            other => Err(format!("queue send not acknowledged: {other:?}")),
+        }
     }
 }

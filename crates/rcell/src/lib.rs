@@ -15,6 +15,7 @@ pub mod config;
 pub mod deploy;
 pub mod engine;
 pub mod node;
+pub mod queue;
 pub mod server;
 pub mod types;
 
