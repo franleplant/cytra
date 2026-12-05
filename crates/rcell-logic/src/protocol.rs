@@ -61,7 +61,7 @@ impl std::error::Error for Fenced {}
 pub enum Activated {
     /// A live node owns the cell.
     Remote,
-    Local(Cell),
+    Local(Box<Cell>),
 }
 
 /// An active cell's protocol state.
@@ -205,7 +205,7 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
     }
     cell.proven = cell.uploaded;
     env.trace(Step::new(Action::ProveOpen, &me.node));
-    Ok(Activated::Local(cell))
+    Ok(Activated::Local(Box::new(cell)))
 }
 
 /// How a write was proven.
