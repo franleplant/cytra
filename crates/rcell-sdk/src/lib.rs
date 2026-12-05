@@ -54,6 +54,7 @@ use bindings::rcell::app::env as wit_env;
 use bindings::rcell::app::queue_types as wit_qt;
 use bindings::rcell::app::queues as wit_queues;
 use bindings::rcell::app::workflow_types as wit_wft;
+use bindings::rcell::app::workflow_events as wit_wf_events;
 use bindings::rcell::app::workflows as wit_workflows;
 use std::rc::Rc;
 use std::time::Duration;
@@ -1388,7 +1389,38 @@ impl WorkflowInstance {
     pub fn terminate(&self) -> Result<()> {
         Ok(wit_workflows::control(&self.binding, &self.id, wit_wft::InstanceAction::Terminate)?)
     }
+    /// Deliver an event to the instance (`instance.sendEvent`). Returns once
+    /// the event is durable in the instance's cell. The first
+    /// [`WorkflowStep::wait_for_event`] for `event_type` that has not been
+    /// satisfied yet consumes it, whether it is already waiting or reaches
+    /// the wait later. `event_type` is 1-100 characters of `[A-Za-z0-9_-]`.
+    pub fn send_event<P: serde::Serialize>(&self, event_type: &str, payload: &P) -> Result<()> {
+        let payload = serde_json::to_vec(payload)?;
+        Ok(wit_wf_events::send_event(&self.binding, &self.id, event_type, &payload)?)
+    }
 }
+
+/// An event a [`WorkflowStep::wait_for_event`] received.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkflowStepEvent {
+    pub event_type: String,
+    /// The payload given to [`WorkflowInstance::send_event`].
+    pub payload: serde_json::Value,
+    /// When the event was sent (Unix epoch milliseconds).
+    pub timestamp_ms: i64,
+}
+
+impl WorkflowStepEvent {
+    pub fn payload_json<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        Ok(serde_json::from_value(self.payload.clone())?)
+    }
+}
+
+/// How long [`WorkflowStep::wait_for_event`] waits by default (24 hours,
+/// as on Cloudflare).
+pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
+/// The longest wait (365 days).
+pub const MAX_EVENT_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// The input of [`WorkflowEntrypoint::run`].
 #[derive(Debug, Clone)]
@@ -1541,6 +1573,51 @@ impl WorkflowStep {
             return Ok(());
         }
         Err(self.suspend(wit_wft::RunOutcome::Sleep((key, at_ms))))
+    }
+
+    /// Suspend the instance until an event of `event_type` is sent to it
+    /// ([`WorkflowInstance::send_event`]), and return that event
+    /// (`step.waitForEvent`). An event sent before the instance got here is
+    /// returned at once; each wait consumes exactly one event. While it
+    /// waits the instance's status is `waiting`.
+    ///
+    /// When `timeout` (at most [`MAX_EVENT_TIMEOUT`]) passes first, the step
+    /// fails: this returns an error that `run` may propagate (erroring the
+    /// instance) or handle. The deadline is fixed the first time the wait is
+    /// reached; replays return the stored event or timeout.
+    pub fn wait_for_event(&mut self, name: &str, event_type: &str, timeout: Duration) -> Result<WorkflowStepEvent> {
+        if self.outcome.is_some() {
+            return Err(Error(SUSPENDED.into()));
+        }
+        let key = self.key(name);
+        if let Some(b) = self.completed.get(&key) {
+            #[derive(serde::Deserialize)]
+            struct Stored {
+                event: Option<StoredEvent>,
+                timeout: Option<String>,
+            }
+            #[derive(serde::Deserialize)]
+            struct StoredEvent {
+                #[serde(rename = "type")]
+                event_type: String,
+                #[serde(default)]
+                payload: serde_json::Value,
+                timestamp: i64,
+            }
+            let stored: Stored = serde_json::from_slice(b)?;
+            return match (stored.event, stored.timeout) {
+                (Some(e), _) => Ok(WorkflowStepEvent {
+                    event_type: e.event_type,
+                    payload: e.payload,
+                    timestamp_ms: e.timestamp,
+                }),
+                (None, Some(t)) => Err(Error(t)),
+                (None, None) => Err(err!("step {key} holds no event")),
+            };
+        }
+        let timeout = timeout.min(MAX_EVENT_TIMEOUT);
+        wit_wf_events::wait_for_event(&key, event_type);
+        Err(self.suspend(wit_wft::RunOutcome::Sleep((key, now_ms() + timeout.as_millis() as i64))))
     }
 }
 
@@ -1926,6 +2003,6 @@ pub mod prelude {
         Bucket, D1Result, Error, InstanceStatus, Kv, Message, MessageBatch, PreparedStatement,
         Queue, QueueMessage, Request, Response, Result, RetryPolicy, SendOptions, SendRequest,
         SqlValue, StepConfig, WebSocket, Worker, Workflow, WorkflowEntrypoint, WorkflowEvent,
-        WorkflowInstance, WorkflowStatus, WorkflowStep, D1,
+        WorkflowInstance, WorkflowStatus, WorkflowStep, WorkflowStepEvent, D1,
     };
 }

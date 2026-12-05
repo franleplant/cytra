@@ -415,6 +415,26 @@ interface workflows {
   control: func(binding: string, id: string, action: instance-action) -> result<_, string>;
 }
 
+// Workflow events (Cloudflare's `step.waitForEvent` and
+// `instance.sendEvent`).
+interface workflow-events {
+  // Deliver an event to an instance. Resolves once the event is durable in
+  // the instance's cell (bucket or fleet proof). An event that arrives
+  // before the instance waits for its type is kept, and the first matching
+  // wait consumes it; each wait consumes exactly one event, oldest first.
+  // `event-type` is 1-100 characters of [A-Za-z0-9_-]; `payload` is JSON,
+  // at most 1 MiB.
+  send-event: func(binding: string, id: string, event-type: string, payload: list<u8>) -> result<_, string>;
+
+  // Called by `run` during a replay just before it returns
+  // `sleep((step, deadline))`: that suspension is a wait for an event of
+  // `event-type`, and the deadline is its timeout. When a matching event is
+  // consumed, the step completes with `{"event": {"type", "payload",
+  // "timestamp"}}`; when the deadline passes first, with
+  // `{"timeout": "<message>"}`.
+  wait-for-event: func(step: string, event-type: string);
+}
+
 interface workflow-runner {
   use workflow-types.{workflow-event, run-outcome};
 
@@ -439,4 +459,6 @@ world app {
   import workflows;
   export queue-consumer;
   export workflow-runner;
+
+  import workflow-events;
 }

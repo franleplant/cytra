@@ -338,8 +338,9 @@ impl LoadedApp {
         Ok((settlements, out.error))
     }
 
-    /// Replay a workflow class once in a fresh instance. `Err` means the
-    /// instance trapped.
+    /// Replay a workflow class once in a fresh instance. Returns the
+    /// outcome and the event wait the replay declared, if any. `Err` means
+    /// the instance trapped.
     pub async fn workflow_run(
         &self,
         node: &Arc<Node>,
@@ -347,18 +348,20 @@ impl LoadedApp {
         class: &str,
         event: &WorkflowEvent,
         completed: &[(String, Vec<u8>)],
-    ) -> Result<RunOutcome> {
+    ) -> Result<(RunOutcome, Option<WaitDecl>)> {
         if !self.workflow_classes.iter().any(|c| c == class) {
-            return Ok(RunOutcome::Failed(format!("the deployment has no workflow class {class:?}")));
+            return Ok((RunOutcome::Failed(format!("the deployment has no workflow class {class:?}")), None));
         }
         let mut state = HostState::worker(node);
         state.chain = chain;
         let mut inst = self.instantiate(state).await?;
-        Ok(inst
+        let outcome = inst
             .bindings
             .rcell_app_workflow_runner()
             .call_run(&mut inst.store, class, event, completed)
-            .await?)
+            .await?;
+        let wait = inst.store.data_mut().ev.wf_wait.take();
+        Ok((outcome, wait))
     }
 }
 
@@ -509,6 +512,16 @@ pub struct EventCtx {
     pub ws_accepted: Option<String>,
     /// Actors: WebSocket output, released after the event is durable.
     pub ws_outbox: Vec<OutFrame>,
+    /// Workflow replays: the step the replay suspends on is a wait for an
+    /// event of this type (`workflow-events.wait-for-event`).
+    pub wf_wait: Option<WaitDecl>,
+}
+
+/// A workflow step declared as an event wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitDecl {
+    pub step: String,
+    pub event_type: String,
 }
 
 impl HostState {
@@ -1280,6 +1293,23 @@ impl rcell::app::workflows::Host for HostState {
             Reply::Unit => Ok(()),
             other => Err(format!("workflow {action:?} not acknowledged: {other:?}")),
         }
+    }
+}
+
+impl rcell::app::workflow_events::Host for HostState {
+    async fn send_event(&mut self, binding: String, id: String, event_type: String, payload: Vec<u8>) -> Result<(), String> {
+        self.output_point().await?;
+        crate::workflow::check_event(&event_type, &payload)?;
+        let scope = self.existing_instance(&binding, &id).await?;
+        let op = types::WorkflowOp::SendEvent { event_type, payload };
+        match self.service(scope, Event::Workflow { op }).await? {
+            Reply::Unit => Ok(()),
+            other => Err(format!("workflow event not acknowledged: {other:?}")),
+        }
+    }
+
+    async fn wait_for_event(&mut self, step: String, event_type: String) {
+        self.ev.wf_wait = Some(WaitDecl { step, event_type });
     }
 }
 

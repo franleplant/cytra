@@ -20,5 +20,8 @@
       { "queue": "batched", "max_batch_size": 5, "max_batch_timeout": 2 }
     ]
   },
-  "workflows": [{ "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" }]
+  "workflows": [
+    { "binding": "SIGNUP", "name": "signup", "class_name": "SignupFlow" },
+    { "binding": "APPROVAL", "name": "approval", "class_name": "ApprovalFlow" }
+  ]
 }

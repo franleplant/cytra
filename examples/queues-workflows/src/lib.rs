@@ -6,6 +6,7 @@
 //!   POST /wf/<BINDING>?id=<id>       params JSON -> creates an instance
 //!   GET  /wf/<BINDING>/<id>          instance status
 //!   POST /wf/<BINDING>/<id>/<pause|resume|terminate>
+//!   POST /wf/<BINDING>/<id>/event/<type>   JSON payload -> sendEvent
 //!
 //! The consumer records every delivery in the `Sink` actor, then settles
 //! by body prefix: `retry...` retries the message, `throw...` makes the
@@ -132,6 +133,48 @@ impl WorkflowEntrypoint for SignupFlow {
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct ApprovalParams {
+    /// Sleep this long before the first wait.
+    sleep_ms: u64,
+    /// How long each wait lasts (default: 60 s).
+    timeout_ms: u64,
+}
+
+/// start -> sleep -> wait "first" -> between -> wait "second" -> finish.
+/// Both waits expect a `vote` event, so each consumes one.
+pub struct ApprovalFlow;
+
+impl WorkflowEntrypoint for ApprovalFlow {
+    fn new() -> Self {
+        ApprovalFlow
+    }
+
+    fn run(&mut self, event: WorkflowEvent, step: &mut WorkflowStep) -> Result<Value> {
+        let p: ApprovalParams = event.payload_json()?;
+        let id = event.instance_id.clone();
+        let bump = |what: &str| -> Result<i64> { sink().call_json("bump", &format!("{id}:{what}")) };
+        let timeout = Duration::from_millis(if p.timeout_ms == 0 { 60_000 } else { p.timeout_ms });
+
+        step.do_("start", || bump("start"))?;
+        if p.sleep_ms > 0 {
+            step.sleep("before-wait", Duration::from_millis(p.sleep_ms))?;
+        }
+        // A timeout fails the step; `?` errors the instance with it.
+        let first = step.wait_for_event("first", "vote", timeout)?;
+        step.do_("between", || bump("between"))?;
+        let second = step.wait_for_event("second", "vote", timeout)?;
+        step.do_("finish", || bump("finish"))?;
+        Ok(json!({
+            "first": first.payload,
+            "second": second.payload,
+            "type": first.event_type,
+            "ordered": first.timestamp_ms <= second.timestamp_ms,
+        }))
+    }
+}
+
 struct App;
 
 impl Worker for App {
@@ -172,6 +215,17 @@ impl Worker for App {
                 }
                 Err(e) => Ok(Response::new(404, e.0)),
             },
+            ("POST", ["wf", binding, id, "event", event_type]) => {
+                let payload: Value = if req.body.is_empty() { Value::Null } else { req.json()? };
+                let inst = match Workflow::new(binding).get(id) {
+                    Ok(i) => i,
+                    Err(e) => return Ok(Response::new(404, e.0)),
+                };
+                match inst.send_event(event_type, &payload) {
+                    Ok(()) => Ok(Response::text("sent")),
+                    Err(e) => Ok(Response::new(409, e.0)),
+                }
+            }
             ("POST", ["wf", binding, id, action]) => {
                 let inst = match Workflow::new(binding).get(id) {
                     Ok(i) => i,
@@ -231,4 +285,4 @@ impl Worker for App {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [Sink], workflows = [SignupFlow]);
+rcell_sdk::app!(worker = App, actors = [Sink], workflows = [SignupFlow, ApprovalFlow]);

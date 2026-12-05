@@ -150,7 +150,7 @@ The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 | WebSockets | an actor accepts an upgrade (`websocket::accept(tags)` + `Response::websocket`); messages and closes arrive as events (`websocket_message`, `websocket_close`, `websocket_error`); `ws.send`/`ws.close`, `websocket::all(tag)`, per-connection attachments; hibernatable: the actor may be evicted or fail over while connections stay open |
 | Streams | `stream::request_body()` reads a request incrementally, `stream::respond()` writes a response as it is produced, `stub.fetch_streaming()` and `stream::fetch()` stream both ways, `StreamedResponse::respond()` proxies without copying |
 | Queues | `Queue::new("BINDING").send(body, opts)` / `send_batch`, acknowledged once durable; `Worker::queue(batch)` consumes with per-message `ack`/`retry`, batching, delays, retries and a dead-letter queue; at least once, each queue is a replicated cell |
-| Workflows | `WorkflowEntrypoint::run(event, step)` with durable `step.do_`, `do_with` (retries, backoff), `sleep`, `sleep_until`; `Workflow::new("BINDING").create/get`, `status`, `pause`, `resume`, `terminate`; each instance is a replicated cell, replayed on resume |
+| Workflows | `WorkflowEntrypoint::run(event, step)` with durable `step.do_`, `do_with` (retries, backoff), `sleep`, `sleep_until`, `wait_for_event`; `Workflow::new("BINDING").create/get`, `status`, `pause`, `resume`, `terminate`, `send_event`; each instance is a replicated cell, replayed on resume |
 | Other | `var()`, outbound `fetch()`, `log::*`, `now_ms()` |
 | Limits | 128 MB memory per instance, 30 s per event (a streamed body resets it on progress), buffered bodies up to 100 MB, streamed bodies unlimited, re-entrant call cycles refused |
 
@@ -241,6 +241,28 @@ inside steps, and propagate step errors with `?`. Sleeps and retry back-offs
 store their deadline and arm the instance's alarm, so a waiting instance
 holds no wasm instance and survives failover. `rcell workflows list SIGNUP`
 and `rcell workflows status SIGNUP <id>` inspect instances.
+
+Events work as on Cloudflare (`step.waitForEvent` / `instance.sendEvent`):
+
+```rust
+// In run(): suspend until an `approved` event arrives, or fail after a day.
+let ev = step.wait_for_event("approval", "approved", Duration::from_secs(86_400))?;
+let by: String = ev.payload_json()?;
+
+// From a worker, an actor or another workflow:
+Workflow::new("SIGNUP").get("ann")?.send_event("approved", &"carol")?;
+```
+
+`send_event` returns once the event is durable in the instance's cell. An
+event sent before the instance reaches its wait is kept, and the first wait
+for that type consumes it; each wait consumes exactly one event, oldest
+first. The event and the wait meet in one transaction, so a delivered event
+survives failover and a consumed one is never given to a second wait. A
+waiting instance has status `waiting`, holds no wasm instance, and resumes
+at once when the event arrives (the send kicks it) or when the timeout's
+wake hint fires; a timeout makes `wait_for_event` return an error, which
+`run` may propagate (erroring the instance) or handle. Replays return the
+stored event without waiting again.
 
 ## Running a fleet
 
@@ -334,7 +356,9 @@ just verify   # specs, tests, a simulation soak, simulator trace conformance, fu
   dead-letter queue, delayed delivery, redelivery after the owner crashes,
   no double delivery across two nodes; workflow steps and sleeps, step
   retries then `errored`, failover mid-run without re-running finished
-  steps, pause, resume and terminate.
+  steps, pause, resume and terminate; `wait_for_event` resumed by
+  `send_event`, events sent before the wait, a wait timing out, and an
+  owner failover between a delivered event and the resume.
 
 To run against another S3-compatible store instead, start nodes with
 `--endpoint`; every node runs the conditional-write self-test before serving
