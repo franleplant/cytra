@@ -5,15 +5,20 @@
 //! resident actor gets its own instance (its own linear memory, memory limit
 //! and deadline), and each worker request gets a fresh one.
 
+use crate::body::{self, BodySender, BodyStream, SharedBody};
 use crate::config::AppConfig;
 use crate::node::Node;
-use crate::types::{self, now_ms, Event, HttpReq, HttpResp, KvOp, Reply, Scope};
+use crate::types::{self, now_ms, Event, HttpReq, HttpResp, KvOp, Reply, Scope, WsEdge, WsMsg, WsOffer, WsOut};
+use crate::ws::{OutFrame, UNKNOWN_WS};
 use anyhow::{anyhow, Result};
+use bytes::Bytes;
+use futures_util::StreamExt;
 use rusqlite::types::{Value as SqlV, ValueRef};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
-use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
-use wasmtime::{Config, Store, StoreLimits, StoreLimitsBuilder};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use wasmtime::component::{Component, HasSelf, Linker, Resource, ResourceTable};
+use wasmtime::{Config, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({
@@ -21,9 +26,54 @@ wasmtime::component::bindgen!({
     world: "app",
     imports: { default: async },
     exports: { default: async },
+    with: {
+        "rcell:app/streams.incoming-body": IncomingBody,
+        "rcell:app/streams.body-writer": BodyWriter,
+    },
 });
 
-use rcell::app::types::{ActorId, HttpRequest, HttpResponse, SqlResult, SqlValue};
+use rcell::app::types::{ActorId, HttpRequest, HttpResponse, ResponseHead, SqlResult, SqlValue, WsMessage};
+use rcell::app::websockets::WebsocketInfo;
+
+/// A body the guest reads incrementally (`incoming-body`).
+pub struct IncomingBody {
+    stream: BodyStream,
+    buf: Bytes,
+    done: bool,
+}
+
+impl IncomingBody {
+    fn new(stream: BodyStream) -> Self {
+        IncomingBody {
+            stream,
+            buf: Bytes::new(),
+            done: false,
+        }
+    }
+
+    fn into_stream(self) -> BodyStream {
+        if self.done && self.buf.is_empty() {
+            return BodyStream::empty();
+        }
+        self.stream.prepend(self.buf)
+    }
+}
+
+/// The guest's end of a streamed response (`body-writer`).
+pub struct BodyWriter {
+    tx: Option<BodySender>,
+}
+
+/// Releases a streamed response head to whoever waits for the reply.
+pub type Responder = Box<dyn FnOnce(HttpResp, BodyStream) + Send>;
+
+/// Asks the cell to make the event's committed writes durable.
+pub type DurabilityRequest = oneshot::Sender<Result<(), String>>;
+
+/// Largest WebSocket message an actor may send.
+const MAX_WS_MESSAGE: usize = 16 << 20;
+/// Largest attachment kept with a connection.
+const MAX_WS_ATTACHMENT: usize = 16 << 10;
 
 /// Epoch ticks per second (see `Engine::new`).
 const TICKS_PER_SEC: u64 = 100;
@@ -137,21 +187,58 @@ impl LoadedApp {
             .build();
         let mut store = Store::new(self.pre.engine(), state);
         store.limiter(|s| &mut s.limits);
-        store.set_epoch_deadline(self.limits.event_timeout.as_secs().max(1) * TICKS_PER_SEC);
-        store.epoch_deadline_trap();
+        // The deadline counts from the event's start, or from the last
+        // progress of a streamed body, so a long stream that keeps moving is
+        // not cut off while a stuck one is.
+        let timeout = self.limits.event_timeout;
+        store.epoch_deadline_callback(move |ctx| {
+            let idle = ctx.data().progress.elapsed();
+            if idle >= timeout {
+                return Err(wasmtime::Error::msg(format!("event deadline of {timeout:?} exceeded")));
+            }
+            Ok(UpdateDeadline::Continue(ticks(timeout - idle)))
+        });
+        store.set_epoch_deadline(ticks(timeout));
         let bindings = self.pre.instantiate_async(&mut store).await?;
         Ok(Instance { store, bindings })
     }
 
-    /// Run the stateless worker entry point in a fresh instance.
-    pub async fn worker_fetch(&self, node: &Arc<Node>, req: HttpReq) -> Result<HttpResp> {
-        let mut inst = self.instantiate(HostState::worker(node)).await?;
-        let resp = inst
-            .bindings
-            .rcell_app_handlers()
-            .call_worker_fetch(&mut inst.store, &to_wit_req(req))
-            .await?;
-        Ok(from_wit_resp(resp))
+    /// Run the stateless worker entry point in a fresh instance. Returns as
+    /// soon as the response head is known: a streamed response keeps the
+    /// instance running in the background while it produces the body.
+    pub async fn worker_fetch(
+        &self,
+        node: &Arc<Node>,
+        req: HttpReq,
+        body: Option<SharedBody>,
+        ws_offer: Option<WsOffer>,
+    ) -> Result<WorkerOut> {
+        let (tx, rx) = oneshot::channel::<(HttpResp, BodyStream)>();
+        let mut state = HostState::worker(node);
+        state.ev.request_body = body;
+        state.ev.ws_offer = ws_offer;
+        state.ev.responder = Some(Box::new(move |head, body| {
+            let _ = tx.send((head, body));
+        }));
+        let mut inst = self.instantiate(state).await?;
+        let wreq = to_wit_req(req);
+        let mut task = tokio::spawn(async move {
+            let r = inst
+                .bindings
+                .rcell_app_handlers()
+                .call_worker_fetch(&mut inst.store, &wreq)
+                .await;
+            let claim = inst.store.data_mut().ev.ws_claim.take();
+            (r, claim)
+        });
+        tokio::select! {
+            biased;
+            Ok((resp, body)) = rx => Ok(WorkerOut { resp, body: Some(body), ws_claim: None }),
+            joined = &mut task => {
+                let (r, ws_claim) = joined?;
+                Ok(WorkerOut { resp: from_wit_resp(r?), body: None, ws_claim })
+            }
+        }
     }
 
     pub async fn scheduled(&self, node: &Arc<Node>, cron: &str, at_ms: i64) -> Result<()> {
@@ -164,16 +251,42 @@ impl LoadedApp {
     }
 }
 
+/// What the worker answered.
+pub struct WorkerOut {
+    pub resp: HttpResp,
+    /// The body, when the response is streamed (`resp.body` is empty then).
+    pub body: Option<BodyStream>,
+    /// The actor a WebSocket upgrade offer was passed to.
+    pub ws_claim: Option<Scope>,
+}
+
+fn ticks(d: Duration) -> u64 {
+    (d.as_millis() as u64 * TICKS_PER_SEC / 1000).max(1)
+}
+
 impl Instance {
     /// Deliver an actor event. `Err` means the instance trapped (deadline,
     /// memory limit, panic) and must be discarded; a handler error is an
     /// `Ok(Reply::Error)`.
     pub async fn actor_event(&mut self, id: &ActorId, event: &Event, timeout: Duration) -> Result<Reply> {
-        self.store
-            .set_epoch_deadline(timeout.as_secs().max(1) * TICKS_PER_SEC);
+        self.store.data_mut().progress = Instant::now();
+        self.store.set_epoch_deadline(ticks(timeout));
         let h = self.bindings.rcell_app_handlers();
+        let unit = |r: Result<(), String>| match r {
+            Ok(()) => Reply::Unit,
+            Err(message) => Reply::Error { message },
+        };
         Ok(match event {
-            Event::Fetch { req } => {
+            Event::WsMessage { conn, msg } => {
+                unit(h.call_actor_websocket_message(&mut self.store, id, conn, &to_wit_msg(msg.clone())).await?)
+            }
+            Event::WsClose { conn, code, reason, was_clean } => {
+                unit(h.call_actor_websocket_close(&mut self.store, id, conn, *code, reason, *was_clean).await?)
+            }
+            Event::WsError { conn, error } => {
+                unit(h.call_actor_websocket_error(&mut self.store, id, conn, error).await?)
+            }
+            Event::Fetch { req, .. } => {
                 match h.call_actor_fetch(&mut self.store, id, &to_wit_req(req.clone())).await? {
                     Ok(resp) => Reply::Http { resp: from_wit_resp(resp) },
                     Err(message) => Reply::Error { message },
@@ -220,6 +333,20 @@ pub fn from_wit_resp(r: HttpResponse) -> HttpResp {
     }
 }
 
+fn to_wit_msg(m: WsMsg) -> WsMessage {
+    match m {
+        WsMsg::Text(t) => WsMessage::Text(t),
+        WsMsg::Binary(b) => WsMessage::Binary(b),
+    }
+}
+
+fn head_of(r: &HttpResp) -> ResponseHead {
+    ResponseHead {
+        status: r.status,
+        headers: r.headers.clone(),
+    }
+}
+
 fn to_wit_resp(r: HttpResp) -> HttpResponse {
     HttpResponse {
         status: r.status,
@@ -241,6 +368,34 @@ pub struct HostState {
     pub conn: Option<rusqlite::Connection>,
     /// The scope running the current event, and the scopes that called it.
     pub chain: Vec<String>,
+    /// Start of the event, or the last progress of a streamed body.
+    pub progress: Instant,
+    /// State of the event being handled.
+    pub ev: EventCtx,
+}
+
+/// Per-event host state. Reset before each event.
+#[derive(Default)]
+pub struct EventCtx {
+    /// The request body, when it arrived as a stream.
+    pub request_body: Option<SharedBody>,
+    /// Present while the request can still be answered with a stream.
+    pub responder: Option<Responder>,
+    /// Actor events: how a commit point asks for durability.
+    pub durability: Option<mpsc::UnboundedSender<DurabilityRequest>>,
+    /// `total_changes` when the event's transaction began.
+    pub txn_changes: i64,
+    /// A streamed response started: the transaction committed and storage
+    /// is read-only for the rest of the event.
+    pub committed: bool,
+    /// A WebSocket upgrade this request may accept.
+    pub ws_offer: Option<WsOffer>,
+    /// Workers: the actor the offer was passed to.
+    pub ws_claim: Option<Scope>,
+    /// Actors: the connection accepted in this event.
+    pub ws_accepted: Option<String>,
+    /// Actors: WebSocket output, released after the event is durable.
+    pub ws_outbox: Vec<OutFrame>,
 }
 
 impl HostState {
@@ -255,6 +410,8 @@ impl HostState {
             node,
             conn: None,
             chain: Vec::new(),
+            progress: Instant::now(),
+            ev: EventCtx::default(),
         }
     }
 
@@ -280,6 +437,117 @@ impl HostState {
         self.conn
             .as_ref()
             .ok_or_else(|| "storage is only available inside an actor".to_string())
+    }
+
+    /// The connection, for a write.
+    fn writable(&self) -> Result<&rusqlite::Connection, String> {
+        if self.ev.committed {
+            return Err(READ_ONLY.into());
+        }
+        self.conn()
+    }
+
+    /// Like `dispatcher`, with streamed bodies.
+    fn dispatcher_stream(
+        &self,
+        scope: Scope,
+        event: Event,
+        body: Option<SharedBody>,
+    ) -> impl std::future::Future<Output = Result<(Reply, Option<BodyStream>), String>> + Send + 'static {
+        let node = self.node();
+        let chain = self.chain.clone();
+        async move {
+            node?
+                .dispatch_stream(scope, event, chain, body)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        }
+    }
+
+    /// Pass this worker's WebSocket upgrade offer to the first actor fetch
+    /// that forwards the upgrade request.
+    fn claim_offer(&mut self, scope: &Scope, headers: &[(String, String)]) -> Option<WsOffer> {
+        let upgrade = headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket"));
+        if !upgrade || self.conn.is_some() || self.ev.ws_claim.is_some() {
+            return None;
+        }
+        let offer = self.ev.ws_offer.clone()?;
+        self.ev.ws_claim = Some(scope.clone());
+        Some(offer)
+    }
+
+    /// Take the right to answer the current request with a stream. In an
+    /// actor this is the commit point: commit, then wait for durability.
+    async fn begin_response(&mut self) -> Result<Responder, String> {
+        let responder = self
+            .ev
+            .responder
+            .take()
+            .ok_or("a response was already started, or this event has no request to answer")?;
+        if self.conn.is_some() && !self.ev.committed {
+            if let Err(e) = self.commit_point().await {
+                self.ev.responder = Some(responder);
+                return Err(e);
+            }
+        }
+        Ok(responder)
+    }
+
+    async fn commit_point(&mut self) -> Result<(), String> {
+        let wrote = {
+            let conn = self.conn()?;
+            let wrote = total_changes(conn) != self.ev.txn_changes;
+            conn.execute_batch("COMMIT").map_err(sqlerr)?;
+            wrote
+        };
+        self.ev.committed = true;
+        if wrote {
+            let d = self.ev.durability.clone().ok_or("no durability channel")?;
+            let (tx, rx) = oneshot::channel();
+            d.send(tx).map_err(|_| "the cell stopped")?;
+            rx.await.map_err(|_| "the cell stopped".to_string())??;
+        }
+        Ok(())
+    }
+
+    fn ws_edge_of(&self, id: &str) -> Result<Option<WsEdge>, String> {
+        use rusqlite::OptionalExtension;
+        self.conn()?
+            .query_row(
+                "SELECT edge_node, edge_session, edge_addr FROM _rcell_ws WHERE conn = ?",
+                [id],
+                |r| {
+                    Ok(WsEdge {
+                        node: r.get(0)?,
+                        session: r.get(1)?,
+                        addr: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sqlerr)
+    }
+
+    fn ws_rows(&self, filter: Option<&str>) -> Result<Vec<WebsocketInfo>, String> {
+        let conn = self.conn()?;
+        let (q, p): (&str, Vec<String>) = match filter {
+            Some(id) => ("SELECT conn, tags, attachment FROM _rcell_ws WHERE conn = ?", vec![id.to_string()]),
+            None => ("SELECT conn, tags, attachment FROM _rcell_ws ORDER BY created_ms, conn", vec![]),
+        };
+        let mut stmt = conn.prepare(q).map_err(sqlerr)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(p), |r| {
+                let tags: String = r.get(1)?;
+                Ok(WebsocketInfo {
+                    id: r.get(0)?,
+                    tags: serde_json::from_str(&tags).unwrap_or_default(),
+                    attachment: r.get(2)?,
+                })
+            })
+            .map_err(sqlerr)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlerr)
     }
 
     /// Prepare a dispatch without borrowing `self` across the await (the
@@ -309,7 +577,10 @@ impl WasiView for HostState {
 pub const SYSTEM_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS _rcell_kv(key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _rcell_alarm(id INTEGER PRIMARY KEY CHECK (id = 1), at_ms INTEGER NOT NULL, retries INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS _rcell_ws(conn TEXT PRIMARY KEY, edge_node TEXT NOT NULL, edge_session TEXT NOT NULL, edge_addr TEXT NOT NULL, tags TEXT NOT NULL, attachment BLOB, created_ms INTEGER NOT NULL) WITHOUT ROWID;
 ";
+
+const READ_ONLY: &str = "storage is read-only after a streamed response started (the event committed at that point)";
 
 /// Statements an actor may not run: the host owns the transaction and the
 /// journal, and an actor database cannot reach other files.
@@ -328,11 +599,14 @@ fn forbidden(query: &str) -> Option<&'static str> {
     }
 }
 
-pub fn sql_exec(conn: &rusqlite::Connection, query: &str, params: &[SqlValue]) -> Result<SqlResult, String> {
+pub fn sql_exec(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], read_only: bool) -> Result<SqlResult, String> {
     if let Some(why) = forbidden(query) {
         return Err(why.to_string());
     }
     let mut stmt = conn.prepare(query).map_err(|e| e.to_string())?;
+    if read_only && !stmt.readonly() {
+        return Err(READ_ONLY.into());
+    }
     for (i, p) in params.iter().enumerate() {
         let v = match p {
             SqlValue::Null => SqlV::Null,
@@ -393,7 +667,7 @@ impl rcell::app::types::Host for HostState {}
 
 impl rcell::app::storage::Host for HostState {
     async fn sql_exec(&mut self, query: String, params: Vec<SqlValue>) -> Result<SqlResult, String> {
-        sql_exec(self.conn()?, &query, &params)
+        sql_exec(self.conn()?, &query, &params, self.ev.committed)
     }
 
     async fn get(&mut self, key: String) -> Result<Option<Vec<u8>>, String> {
@@ -405,7 +679,7 @@ impl rcell::app::storage::Host for HostState {
     }
 
     async fn put(&mut self, key: String, value: Vec<u8>) -> Result<(), String> {
-        self.conn()?
+        self.writable()?
             .execute(
                 "INSERT INTO _rcell_kv(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 rusqlite::params![key, value],
@@ -415,7 +689,7 @@ impl rcell::app::storage::Host for HostState {
     }
 
     async fn delete(&mut self, key: String) -> Result<bool, String> {
-        self.conn()?
+        self.writable()?
             .execute("DELETE FROM _rcell_kv WHERE key = ?", [&key])
             .map(|n| n > 0)
             .map_err(sqlerr)
@@ -433,7 +707,7 @@ impl rcell::app::storage::Host for HostState {
     }
 
     async fn set_alarm(&mut self, at_ms: i64) -> Result<(), String> {
-        self.conn()?
+        self.writable()?
             .execute(
                 "INSERT INTO _rcell_alarm(id, at_ms, retries) VALUES (1, ?, 0) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, retries = 0",
                 [at_ms],
@@ -447,7 +721,7 @@ impl rcell::app::storage::Host for HostState {
     }
 
     async fn delete_alarm(&mut self) -> Result<(), String> {
-        self.conn()?
+        self.writable()?
             .execute("DELETE FROM _rcell_alarm WHERE id = 1", [])
             .map(|_| ())
             .map_err(sqlerr)
@@ -462,10 +736,18 @@ impl rcell::app::env::Host for HostState {
     }
 
     async fn actor_fetch(&mut self, id: ActorId, req: HttpRequest) -> Result<HttpResponse, String> {
-        match self.dispatcher(Scope::actor(&id.class, &id.name), Event::Fetch { req: from_wit_req(req) }).await? {
-            Reply::Http { resp } => Ok(to_wit_resp(resp)),
-            Reply::Error { message } => Ok(to_wit_resp(HttpResp::text(500, message))),
-            other => Err(format!("unexpected reply {other:?}")),
+        let scope = Scope::actor(&id.class, &id.name);
+        let ws = self.claim_offer(&scope, &req.headers);
+        let event = Event::Fetch { req: from_wit_req(req), ws };
+        match self.dispatcher_stream(scope, event, None).await? {
+            (Reply::Http { mut resp }, Some(body)) => {
+                // A buffered call to an actor that streamed its response.
+                resp.body = body.collect(body::MAX_BUFFERED).await.map_err(|e| e.to_string())?;
+                Ok(to_wit_resp(resp))
+            }
+            (Reply::Http { resp }, None) => Ok(to_wit_resp(resp)),
+            (Reply::Error { message }, _) => Ok(to_wit_resp(HttpResp::text(500, message))),
+            (other, _) => Err(format!("unexpected reply {other:?}")),
         }
     }
 
@@ -591,5 +873,271 @@ impl HostState {
             .r2_bucket(binding)
             .ok_or_else(|| format!("no r2 bucket bound as {binding}"))?;
         Ok((node.clone(), format!("r2/{}/{key}", types::enc(b))))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+/// Largest chunk one `incoming-body.read` returns.
+const MAX_READ: usize = 4 << 20;
+
+fn table_err(e: wasmtime::component::ResourceTableError) -> String {
+    e.to_string()
+}
+
+impl HostState {
+    fn push_incoming(&mut self, s: BodyStream) -> Result<Resource<IncomingBody>, String> {
+        self.table.push(IncomingBody::new(s)).map_err(table_err)
+    }
+
+    fn take_incoming(&mut self, r: Resource<IncomingBody>) -> Result<BodyStream, String> {
+        Ok(self.table.delete(r).map_err(table_err)?.into_stream())
+    }
+}
+
+impl rcell::app::streams::HostIncomingBody for HostState {
+    async fn read(&mut self, self_: Resource<IncomingBody>, max: u32) -> Result<Option<Vec<u8>>, String> {
+        let max = (max as usize).clamp(1, MAX_READ);
+        let b = self.table.get_mut(&self_).map_err(table_err)?;
+        while b.buf.is_empty() && !b.done {
+            match b.stream.next().await {
+                Some(Ok(chunk)) => b.buf = chunk,
+                Some(Err(e)) => return Err(e.to_string()),
+                None => b.done = true,
+            }
+        }
+        if b.buf.is_empty() {
+            return Ok(None);
+        }
+        let n = max.min(b.buf.len());
+        let out = b.buf.split_to(n).to_vec();
+        self.progress = Instant::now();
+        Ok(Some(out))
+    }
+
+    async fn drop(&mut self, rep: Resource<IncomingBody>) -> wasmtime::Result<()> {
+        self.table.delete(rep)?;
+        Ok(())
+    }
+}
+
+impl rcell::app::streams::HostBodyWriter for HostState {
+    async fn write(&mut self, self_: Resource<BodyWriter>, chunk: Vec<u8>) -> Result<(), String> {
+        let w = self.table.get(&self_).map_err(table_err)?;
+        let tx = w.tx.as_ref().ok_or("the body is already finished")?;
+        tx.send(Bytes::from(chunk)).await?;
+        self.progress = Instant::now();
+        Ok(())
+    }
+
+    async fn finish(&mut self, self_: Resource<BodyWriter>) -> Result<(), String> {
+        let w = self.table.get_mut(&self_).map_err(table_err)?;
+        if let Some(tx) = w.tx.take() {
+            tx.finish();
+        }
+        Ok(())
+    }
+
+    async fn drop(&mut self, rep: Resource<BodyWriter>) -> wasmtime::Result<()> {
+        // Unfinished: dropping the sender aborts the body.
+        self.table.delete(rep)?;
+        Ok(())
+    }
+}
+
+impl rcell::app::streams::Host for HostState {
+    async fn request_body(&mut self) -> Option<Resource<IncomingBody>> {
+        let s = self.ev.request_body.take()?.take()?;
+        self.push_incoming(s).ok()
+    }
+
+    async fn respond_streaming(&mut self, head: ResponseHead) -> Result<Resource<BodyWriter>, String> {
+        let responder = self.begin_response().await?;
+        let (tx, stream) = body::channel();
+        responder(resp_of(head), stream);
+        self.table.push(BodyWriter { tx: Some(tx) }).map_err(table_err)
+    }
+
+    async fn respond_with(&mut self, head: ResponseHead, body: Resource<IncomingBody>) -> Result<(), String> {
+        let stream = self.take_incoming(body)?;
+        let responder = self.begin_response().await?;
+        responder(resp_of(head), stream);
+        Ok(())
+    }
+
+    async fn actor_fetch_streaming(
+        &mut self,
+        id: ActorId,
+        req: HttpRequest,
+        body: Option<Resource<IncomingBody>>,
+    ) -> Result<(ResponseHead, Resource<IncomingBody>), String> {
+        let shared = match body {
+            Some(r) => Some(SharedBody::new(self.take_incoming(r)?)),
+            None => None,
+        };
+        let scope = Scope::actor(&id.class, &id.name);
+        let ws = self.claim_offer(&scope, &req.headers);
+        let mut req = from_wit_req(req);
+        if shared.is_some() {
+            req.body.clear();
+        }
+        let (resp, stream) = match self.dispatcher_stream(scope, Event::Fetch { req, ws }, shared).await? {
+            (Reply::Http { resp }, Some(s)) => (resp, s),
+            (Reply::Http { mut resp }, None) => {
+                let b = std::mem::take(&mut resp.body);
+                (resp, BodyStream::full(b))
+            }
+            (Reply::Error { message }, _) => {
+                let mut resp = HttpResp::text(500, message);
+                let b = std::mem::take(&mut resp.body);
+                (resp, BodyStream::full(b))
+            }
+            (other, _) => return Err(format!("unexpected reply {other:?}")),
+        };
+        let head = head_of(&resp);
+        Ok((head, self.push_incoming(stream)?))
+    }
+
+    async fn http_fetch_streaming(
+        &mut self,
+        req: HttpRequest,
+        body: Option<Resource<IncomingBody>>,
+    ) -> Result<(ResponseHead, Resource<IncomingBody>), String> {
+        let node = self.node()?;
+        let stream = match body {
+            Some(r) => Some(self.take_incoming(r)?),
+            None => None,
+        };
+        let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
+        let mut rb = node.http_stream.request(method, &req.url);
+        for (k, v) in &req.headers {
+            rb = rb.header(k, v);
+        }
+        rb = match stream {
+            Some(s) => rb.body(reqwest::Body::wrap_stream(s)),
+            None => rb.body(req.body),
+        };
+        let resp = rb.send().await.map_err(|e| e.to_string())?;
+        let head = ResponseHead {
+            status: resp.status().as_u16(),
+            headers: resp
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect(),
+        };
+        let s = BodyStream::new(resp.bytes_stream().map(|r| r.map_err(body::io_err)));
+        Ok((head, self.push_incoming(s)?))
+    }
+}
+
+fn resp_of(h: ResponseHead) -> HttpResp {
+    HttpResp {
+        status: h.status,
+        headers: h.headers,
+        body: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSockets
+// ---------------------------------------------------------------------------
+
+impl rcell::app::websockets::Host for HostState {
+    async fn accept(&mut self, tags: Vec<String>, attachment: Option<Vec<u8>>) -> Result<String, String> {
+        if tags.len() > 10 || tags.iter().any(|t| t.is_empty() || t.len() > 256) {
+            return Err("at most 10 tags of 1 to 256 bytes each".into());
+        }
+        if attachment.as_ref().is_some_and(|a| a.len() > MAX_WS_ATTACHMENT) {
+            return Err(format!("attachments are limited to {MAX_WS_ATTACHMENT} bytes"));
+        }
+        self.writable()?;
+        let offer = self
+            .ev
+            .ws_offer
+            .take()
+            .ok_or("this event is not handling a WebSocket upgrade request, or already accepted it")?;
+        let tags_json = serde_json::to_string(&tags).map_err(|e| e.to_string())?;
+        let res = self.writable()?.execute(
+            "INSERT INTO _rcell_ws(conn, edge_node, edge_session, edge_addr, tags, attachment, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![offer.conn, offer.edge.node, offer.edge.session, offer.edge.addr, tags_json, attachment, now_ms()],
+        );
+        if let Err(e) = res {
+            self.ev.ws_offer = Some(offer);
+            return Err(sqlerr(e));
+        }
+        self.ev.ws_accepted = Some(offer.conn.clone());
+        Ok(offer.conn)
+    }
+
+    async fn send(&mut self, id: String, msg: WsMessage) -> Result<(), String> {
+        let msg = match msg {
+            WsMessage::Text(t) => WsMsg::Text(t),
+            WsMessage::Binary(b) => WsMsg::Binary(b),
+        };
+        let len = match &msg {
+            WsMsg::Text(t) => t.len(),
+            WsMsg::Binary(b) => b.len(),
+        };
+        if len > MAX_WS_MESSAGE {
+            return Err(format!("websocket messages are limited to {MAX_WS_MESSAGE} bytes"));
+        }
+        let edge = self.ws_edge_of(&id)?.ok_or(UNKNOWN_WS)?;
+        self.ev.ws_outbox.push(OutFrame {
+            edge,
+            conn: id,
+            out: WsOut::Message { msg },
+        });
+        Ok(())
+    }
+
+    async fn close(&mut self, id: String, code: u16, reason: String) -> Result<(), String> {
+        if !(code == 1000 || (3000..=4999).contains(&code)) {
+            return Err("close code must be 1000 or 3000-4999".into());
+        }
+        if reason.len() > 123 {
+            return Err("close reason is limited to 123 bytes".into());
+        }
+        let Some(edge) = self.ws_edge_of(&id)? else { return Ok(()) };
+        self.writable()?
+            .execute("DELETE FROM _rcell_ws WHERE conn = ?", [&id])
+            .map_err(sqlerr)?;
+        self.ev.ws_outbox.push(OutFrame {
+            edge,
+            conn: id,
+            out: WsOut::Close { code, reason },
+        });
+        Ok(())
+    }
+
+    async fn set_attachment(&mut self, id: String, attachment: Option<Vec<u8>>) -> Result<(), String> {
+        if attachment.as_ref().is_some_and(|a| a.len() > MAX_WS_ATTACHMENT) {
+            return Err(format!("attachments are limited to {MAX_WS_ATTACHMENT} bytes"));
+        }
+        let n = self
+            .writable()?
+            .execute(
+                "UPDATE _rcell_ws SET attachment = ? WHERE conn = ?",
+                rusqlite::params![attachment, id],
+            )
+            .map_err(sqlerr)?;
+        if n == 0 {
+            return Err(UNKNOWN_WS.into());
+        }
+        Ok(())
+    }
+
+    async fn get(&mut self, id: String) -> Result<Option<WebsocketInfo>, String> {
+        Ok(self.ws_rows(Some(&id))?.pop())
+    }
+
+    async fn list(&mut self, tag: Option<String>) -> Result<Vec<WebsocketInfo>, String> {
+        let mut rows = self.ws_rows(None)?;
+        if let Some(t) = tag {
+            rows.retain(|r| r.tags.contains(&t));
+        }
+        Ok(rows)
     }
 }

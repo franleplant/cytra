@@ -2,10 +2,12 @@
 //! routes events to the owner of each cell, and runs the deployment, alarm
 //! and cron loops. Nodes share nothing but the bucket.
 
+use crate::body::{self, BodyStream, SharedBody};
 use crate::bucket::{Bucket, Cas};
 use crate::cell::{self, CellHandle, CellMsg, CellOutcome};
 use crate::engine::{Engine, Limits, LoadedApp};
-use crate::types::{enc, now_ms, Event, NodeLease, PeerDispatch, PeerOutcome, Reply, Scope};
+use crate::types::{enc, now_ms, Event, NodeLease, PeerDispatch, PeerOutcome, PeerReplyHead, Reply, Scope};
+use futures_util::StreamExt;
 use anyhow::{anyhow, bail, Context, Result};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -65,7 +67,12 @@ pub struct Node {
     pub session: String,
     pub bucket: Bucket,
     pub http: reqwest::Client,
+    /// For streamed bodies (peer dispatch, streaming fetch): no total
+    /// timeout, only connect and per-read ones.
+    pub http_stream: reqwest::Client,
     pub engine: Arc<Engine>,
+    /// WebSocket connections this node holds as the edge.
+    pub ws: crate::ws::WsHub,
     app: RwLock<Option<Arc<LoadedApp>>>,
     cells: Mutex<HashMap<Scope, CellHandle>>,
     next_gen: AtomicU64,
@@ -127,7 +134,12 @@ impl Node {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()?,
+            http_stream: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(90))
+                .build()?,
             engine,
+            ws: Default::default(),
             app: RwLock::new(None),
             cells: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
@@ -181,6 +193,10 @@ impl Node {
             return;
         }
         eprintln!("SELF-FENCE: {cause} (node {})", self.cfg.node_id);
+        // Client connections this node holds close; their actors are not
+        // told (this node can no longer dispatch). Owners learn it when a
+        // send to this node fails.
+        self.ws.close_all(1012, "node stopped");
         let handles: Vec<_> = self.cells.lock().unwrap().drain().map(|(_, h)| h).collect();
         for h in handles {
             let _ = h.tx.try_send(CellMsg::Stop { release: false });
@@ -193,7 +209,11 @@ impl Node {
 
     /// Graceful shutdown: release every cell and delete the lease so peers
     /// can take over immediately.
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(self: &Arc<Self>) {
+        if self.is_fenced() {
+            return;
+        }
+        self.ws_shutdown().await;
         if self.fenced.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -225,7 +245,26 @@ impl Node {
     // -----------------------------------------------------------------------
 
     /// Deliver `event` to the cell `scope`, wherever it lives in the fleet.
+    /// A streamed HTTP reply is collected (up to [`body::MAX_BUFFERED`]).
     pub async fn dispatch(self: &Arc<Self>, scope: Scope, event: Event, chain: Vec<String>) -> Result<Reply> {
+        match self.dispatch_stream(scope, event, chain, None).await? {
+            (Reply::Http { mut resp }, Some(b)) => {
+                resp.body = b.collect(body::MAX_BUFFERED).await?;
+                Ok(Reply::Http { resp })
+            }
+            (r, _) => Ok(r),
+        }
+    }
+
+    /// Deliver `event` with an optional streamed request body; an HTTP
+    /// reply may come back with a streamed body.
+    pub async fn dispatch_stream(
+        self: &Arc<Self>,
+        scope: Scope,
+        event: Event,
+        chain: Vec<String>,
+        body: Option<SharedBody>,
+    ) -> Result<(Reply, Option<BodyStream>)> {
         let key = scope.key();
         if chain.contains(&key) {
             bail!(
@@ -248,14 +287,20 @@ impl Node {
                 tokio::time::sleep(Duration::from_millis((25 * attempt as u64).min(500))).await;
             }
             attempt += 1;
-            match self.local(&scope, event.clone(), chain.clone()).await {
-                CellOutcome::Done(r) => return Ok(r),
+            if body.as_ref().is_some_and(|b| b.is_taken()) {
+                bail!(
+                    "the owner of {} changed while a streamed request body was in flight; not retried",
+                    scope.display()
+                );
+            }
+            match self.local(&scope, event.clone(), chain.clone(), body.clone()).await {
+                CellOutcome::Done(r, s) => return Ok((r, s)),
                 CellOutcome::Failed(m) => bail!("{m}"),
                 CellOutcome::Retry => continue,
-                CellOutcome::Remote { addr } => match self.forward(&addr, &scope, &event, &chain).await {
-                    Ok(PeerOutcome::Done { reply }) => return Ok(reply),
-                    Ok(PeerOutcome::Failed { message }) => bail!("{message}"),
-                    Ok(PeerOutcome::NotOwner) => continue,
+                CellOutcome::Remote { addr } => match self.forward(&addr, &scope, &event, &chain, body.clone()).await {
+                    Ok((PeerOutcome::Done { reply }, s)) => return Ok((reply, s)),
+                    Ok((PeerOutcome::Failed { message }, _)) => bail!("{message}"),
+                    Ok((PeerOutcome::NotOwner, _)) => continue,
                     Err(ForwardError::BeforeSend(e)) => {
                         tracing::debug!("owner {addr} unreachable: {e:#}");
                         continue;
@@ -270,7 +315,7 @@ impl Node {
     }
 
     /// Deliver to the local cell task for `scope`, starting it if needed.
-    async fn local(self: &Arc<Self>, scope: &Scope, event: Event, chain: Vec<String>) -> CellOutcome {
+    async fn local(self: &Arc<Self>, scope: &Scope, event: Event, chain: Vec<String>, body: Option<SharedBody>) -> CellOutcome {
         let handle = {
             let mut cells = self.cells.lock().unwrap();
             if self.is_fenced() {
@@ -287,7 +332,7 @@ impl Node {
         let (tx, rx) = oneshot::channel();
         if handle
             .tx
-            .send(CellMsg::Event { event, chain, reply: tx })
+            .send(CellMsg::Event { event, chain, body, reply: tx })
             .await
             .is_err()
         {
@@ -297,37 +342,53 @@ impl Node {
     }
 
     /// Serve a dispatch from a peer: only this node's own cells, no forwarding.
-    pub async fn handle_peer(self: &Arc<Self>, d: PeerDispatch) -> PeerOutcome {
+    pub async fn handle_peer(self: &Arc<Self>, d: PeerDispatch, body: Option<SharedBody>) -> (PeerOutcome, Option<BodyStream>) {
         if let Err(e) = self.check_live() {
-            return PeerOutcome::Failed { message: e.to_string() };
+            return (PeerOutcome::Failed { message: e.to_string() }, None);
         }
         for _ in 0..5 {
-            match self.local(&d.scope, d.event.clone(), d.chain.clone()).await {
-                CellOutcome::Done(reply) => return PeerOutcome::Done { reply },
-                CellOutcome::Failed(message) => return PeerOutcome::Failed { message },
-                CellOutcome::Remote { .. } => return PeerOutcome::NotOwner,
+            if body.as_ref().is_some_and(|b| b.is_taken()) {
+                break;
+            }
+            match self.local(&d.scope, d.event.clone(), d.chain.clone(), body.clone()).await {
+                CellOutcome::Done(reply, s) => return (PeerOutcome::Done { reply }, s),
+                CellOutcome::Failed(message) => return (PeerOutcome::Failed { message }, None),
+                CellOutcome::Remote { .. } => return (PeerOutcome::NotOwner, None),
                 CellOutcome::Retry => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         }
-        PeerOutcome::NotOwner
+        (PeerOutcome::NotOwner, None)
     }
 
-    async fn forward(&self, addr: &str, scope: &Scope, event: &Event, chain: &[String]) -> Result<PeerOutcome, ForwardError> {
-        let body = serde_json::to_vec(&PeerDispatch {
+    /// Send an event to its owner over signed peer HTTP. The request and
+    /// response are framed (`u32 length | JSON head | body`), so streamed
+    /// bodies cross nodes without being buffered. The HMAC covers the head;
+    /// a streamed body is not covered (keep the internal listener private).
+    async fn forward(
+        &self,
+        addr: &str,
+        scope: &Scope,
+        event: &Event,
+        chain: &[String],
+        body: Option<SharedBody>,
+    ) -> Result<(PeerOutcome, Option<BodyStream>), ForwardError> {
+        let head = serde_json::to_vec(&PeerDispatch {
             scope: scope.clone(),
             event: event.clone(),
             chain: chain.to_vec(),
+            stream: body.is_some(),
         })
         .map_err(|e| ForwardError::BeforeSend(e.into()))?;
         let ts = now_ms().to_string();
-        let sig = self.sign(&ts, "/peer/dispatch", &body);
+        let sig = self.sign(&ts, "/peer/dispatch", &head);
+        let framed = body::frame(head, body.map(|b| b.lazy()));
         let resp = self
-            .http
+            .http_stream
             .post(format!("http://{addr}/peer/dispatch"))
             .header("x-rcell-ts", &ts)
             .header("x-rcell-sig", sig)
-            .header("content-type", "application/json")
-            .body(body)
+            .header("content-type", "application/octet-stream")
+            .body(reqwest::Body::wrap_stream(framed))
             .send()
             .await
             .map_err(|e| {
@@ -339,11 +400,19 @@ impl Node {
             })?;
         if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
             // The peer refused before running anything (fenced/starting).
-            return Ok(PeerOutcome::NotOwner);
+            return Ok((PeerOutcome::NotOwner, None));
         }
-        resp.json::<PeerOutcome>()
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ForwardError::AfterSend(anyhow!("peer answered {status}: {text}")));
+        }
+        let stream = BodyStream::new(resp.bytes_stream().map(|r| r.map_err(body::io_err)));
+        let (json, rest) = body::read_frame(stream, MAX_FRAME_HEAD)
             .await
-            .map_err(|e| ForwardError::AfterSend(e.into()))
+            .map_err(|e| ForwardError::AfterSend(e.into()))?;
+        let head: PeerReplyHead = serde_json::from_slice(&json).map_err(|e| ForwardError::AfterSend(e.into()))?;
+        Ok((head.outcome, head.stream.then_some(rest)))
     }
 
     pub fn sign(&self, ts: &str, path: &str, body: &[u8]) -> String {
@@ -529,6 +598,9 @@ impl Node {
         Ok(())
     }
 }
+
+/// Largest JSON head of a peer frame (it may carry a buffered body).
+pub const MAX_FRAME_HEAD: usize = 160 << 20;
 
 enum ForwardError {
     BeforeSend(anyhow::Error),

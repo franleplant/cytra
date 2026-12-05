@@ -150,7 +150,13 @@ pub enum KvOp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    Fetch { req: HttpReq },
+    Fetch {
+        req: HttpReq,
+        /// Present when the request is a WebSocket upgrade the actor may
+        /// accept: names the edge node that holds the client connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws: Option<WsOffer>,
+    },
     Call {
         method: String,
         #[serde(with = "b64")]
@@ -158,6 +164,68 @@ pub enum Event {
     },
     Alarm,
     Kv { op: KvOp },
+    WsMessage { conn: String, msg: WsMsg },
+    WsClose {
+        conn: String,
+        code: u16,
+        reason: String,
+        was_clean: bool,
+    },
+    WsError { conn: String, error: String },
+}
+
+impl Event {
+    pub fn fetch(req: HttpReq) -> Self {
+        Event::Fetch { req, ws: None }
+    }
+}
+
+/// A WebSocket message, inbound or outbound.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum WsMsg {
+    Text(String),
+    Binary(#[serde(with = "b64")] Vec<u8>),
+}
+
+/// The edge node holding a WebSocket client connection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WsEdge {
+    pub node: String,
+    pub session: String,
+    /// The edge node's internal (peer) address.
+    pub addr: String,
+}
+
+/// A pending WebSocket upgrade offered to the actor handling a fetch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsOffer {
+    pub conn: String,
+    pub edge: WsEdge,
+}
+
+/// Output to a WebSocket client connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WsOut {
+    Message { msg: WsMsg },
+    Close { code: u16, reason: String },
+}
+
+/// Between nodes: frames from an actor's owner to the edge node that holds
+/// the connections.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerWsSend {
+    /// The edge session the frames were addressed to; a restarted edge node
+    /// no longer holds them.
+    pub session: String,
+    pub frames: Vec<(String, WsOut)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeerWsResult {
+    /// Connections the edge node does not hold (closed or never held).
+    pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +294,18 @@ pub struct PeerDispatch {
     pub scope: Scope,
     pub event: Event,
     pub chain: Vec<String>,
+    /// The event's request body follows the frame head as a stream.
+    #[serde(default)]
+    pub stream: bool,
+}
+
+/// Head of a peer dispatch response frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerReplyHead {
+    pub outcome: PeerOutcome,
+    /// The reply's HTTP body follows the frame head as a stream.
+    #[serde(default)]
+    pub stream: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,24 +1,35 @@
 //! The two listeners: the public one (every request goes to the worker entry
 //! point) and the internal one (peer dispatch and operator routes). Keep the
 //! internal listener on a private network, as with celld.
+//!
+//! Request bodies are streamed to the worker, and streamed responses are
+//! sent as they are produced; neither listener buffers a body.
 
-use crate::node::Node;
-use crate::types::{HttpReq, PeerDispatch};
+use crate::body::{self, BodyStream, SharedBody};
+use crate::node::{Node, MAX_FRAME_HEAD};
+use crate::types::{HttpReq, PeerDispatch, PeerReplyHead, PeerWsSend};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{FromRequestParts, State};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use futures_util::StreamExt;
 use std::sync::Arc;
 
-const MAX_BODY: usize = 100 << 20;
+/// The response header an actor's accepted upgrade carries back to the edge.
+pub const WS_ACCEPT_HEADER: &str = "x-rcell-websocket-accept";
+
+/// Largest buffered peer request (`/peer/ws`).
+const MAX_PEER_JSON: usize = 64 << 20;
 
 pub fn public_router(node: Arc<Node>) -> Router {
-    Router::new()
-        .fallback(public)
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(node)
+    Router::new().fallback(public).with_state(node)
+}
+
+fn stream_of(body: Body) -> BodyStream {
+    BodyStream::new(body.into_data_stream().map(|r| r.map_err(body::io_err)))
 }
 
 async fn public(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
@@ -28,11 +39,20 @@ async fn public(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
     let Some(app) = node.app() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "no deployment loaded (run `rcell deploy`)").into_response();
     };
-    let (parts, body) = req.into_parts();
-    let body = match axum::body::to_bytes(body, MAX_BODY).await {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    let (mut parts, body) = req.into_parts();
+    // A WebSocket upgrade: register the connection now, so frames an actor
+    // sends right after accepting wait for the socket instead of failing.
+    let upgrade = if parts
+        .headers
+        .get("upgrade")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+    {
+        WebSocketUpgrade::from_request_parts(&mut parts, &()).await.ok()
+    } else {
+        None
     };
+    let pending = upgrade.as_ref().map(|_| node.ws_offer());
     let url = parts
         .uri
         .path_and_query()
@@ -47,30 +67,86 @@ async fn public(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
         method: parts.method.to_string(),
         url,
         headers,
-        body: body.to_vec(),
+        body: Vec::new(),
     };
-    match app.worker_fetch(&node, req).await {
-        Ok(resp) => {
-            let mut b = Response::builder().status(resp.status);
-            for (k, v) in &resp.headers {
-                b = b.header(k, v);
-            }
-            b.body(Body::from(resp.body))
-                .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
-        }
+    let body = SharedBody::new(stream_of(body));
+    let offer = pending.as_ref().map(|p| p.offer.clone());
+    let out = match app.worker_fetch(&node, req, Some(body), offer).await {
+        Ok(out) => out,
         Err(e) => {
+            if let Some(p) = &pending {
+                abandon(&node, &p.offer.conn);
+            }
             tracing::warn!("worker failed: {e:#}");
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("worker failed: {e:#}")).into_response()
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("worker failed: {e:#}")).into_response();
         }
+    };
+    if let (Some(upgrade), Some(pending)) = (upgrade, pending) {
+        let conn = pending.offer.conn.clone();
+        let accepted = out.resp.status == 101
+            && out
+                .resp
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(WS_ACCEPT_HEADER) && *v == conn);
+        match (accepted, out.ws_claim) {
+            (true, Some(scope)) => {
+                node.ws.bind(&conn, scope.clone());
+                let (n1, n2, c2) = (node.clone(), node.clone(), conn.clone());
+                return upgrade
+                    .on_failed_upgrade(move |e| {
+                        tracing::debug!("websocket upgrade failed: {e}");
+                        abandon(&n2, &c2);
+                    })
+                    .on_upgrade(move |socket| crate::ws::run_socket(n1, scope, socket, pending))
+                    .into_response();
+            }
+            (true, None) => {
+                abandon(&node, &conn);
+                return (StatusCode::INTERNAL_SERVER_ERROR, "websocket accepted outside this request").into_response();
+            }
+            (false, _) => abandon(&node, &conn),
+        }
+    } else if out.resp.status == 101 {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "status 101 without a websocket upgrade").into_response();
+    }
+    let mut b = Response::builder().status(out.resp.status);
+    for (k, v) in &out.resp.headers {
+        if !k.eq_ignore_ascii_case(WS_ACCEPT_HEADER) {
+            b = b.header(k, v);
+        }
+    }
+    let body = match out.body {
+        Some(s) => Body::from_stream(s),
+        None => Body::from(out.resp.body),
+    };
+    b.body(body)
+        .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
+}
+
+/// Forget a registered connection that will not be upgraded, and tell the
+/// actor if it had accepted it.
+fn abandon(node: &Arc<Node>, conn: &str) {
+    if let Some(scope) = node.ws.abandon(conn) {
+        let (node, conn) = (node.clone(), conn.to_string());
+        tokio::spawn(async move {
+            let ev = crate::types::Event::WsClose {
+                conn,
+                code: 1006,
+                reason: "upgrade did not complete".into(),
+                was_clean: false,
+            };
+            let _ = node.dispatch(scope, ev, vec![]).await;
+        });
     }
 }
 
 pub fn internal_router(node: Arc<Node>) -> Router {
     Router::new()
         .route("/peer/dispatch", post(peer_dispatch))
+        .route("/peer/ws", post(peer_ws))
         .route("/healthz", get(|| async { "ok" }))
         .route("/state", get(state))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(node)
 }
 
@@ -80,17 +156,50 @@ async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Res
     }
     let (parts, body) = req.into_parts();
     let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let (head, rest) = match body::read_frame(stream_of(body), MAX_FRAME_HEAD).await {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    if !node.verify(&header("x-rcell-ts"), &header("x-rcell-sig"), "/peer/dispatch", &body) {
+    if !node.verify(&header("x-rcell-ts"), &header("x-rcell-sig"), "/peer/dispatch", &head) {
         return (StatusCode::UNAUTHORIZED, "bad peer signature").into_response();
     }
-    let d: PeerDispatch = match serde_json::from_slice(&body) {
+    let d: PeerDispatch = match serde_json::from_slice(&head) {
         Ok(d) => d,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    axum::Json(node.handle_peer(d).await).into_response()
+    let body = d.stream.then(|| SharedBody::new(rest));
+    let (outcome, stream) = node.handle_peer(d, body).await;
+    let head = PeerReplyHead {
+        outcome,
+        stream: stream.is_some(),
+    };
+    match serde_json::to_vec(&head) {
+        Ok(json) => Response::builder()
+            .status(200)
+            .header("content-type", "application/octet-stream")
+            .body(Body::from_stream(body::frame(json, stream)))
+            .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn peer_ws(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+    if node.is_fenced() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response();
+    }
+    let (parts, body) = req.into_parts();
+    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let Ok(body) = axum::body::to_bytes(body, MAX_PEER_JSON).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !node.verify(&header("x-rcell-ts"), &header("x-rcell-sig"), "/peer/ws", &body) {
+        return (StatusCode::UNAUTHORIZED, "bad peer signature").into_response();
+    }
+    let send: PeerWsSend = match serde_json::from_slice(&body) {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    axum::Json(node.ws_receive(send)).into_response()
 }
 
 async fn state(State(node): State<Arc<Node>>) -> Response {
@@ -102,6 +211,7 @@ async fn state(State(node): State<Arc<Node>>) -> Response {
         "deployment": node.app().map(|a| a.version),
         "classes": node.app().map(|a| a.classes.clone()),
         "resident": node.resident().iter().map(|s| s.display()).collect::<Vec<_>>(),
+        "websockets": node.ws.len(),
     }))
     .into_response()
 }
