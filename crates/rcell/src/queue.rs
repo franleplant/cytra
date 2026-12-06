@@ -449,6 +449,15 @@ async fn renew_lease(node: Arc<Node>, queue: String, lease: String, every: Durat
     }
 }
 
+/// A task aborted when this handle is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Hand a leased batch to the consumer on this node, then settle it with
 /// the queue cell, wherever that cell lives by then. While the handler
 /// runs, the lease is renewed every third of its visibility.
@@ -458,9 +467,11 @@ pub fn spawn_delivery(node: &Arc<Node>, d: Delivery) {
         let outcome = match node.app() {
             Some(app) => {
                 let every = lease_visibility(&app.limits) / 3;
-                let renewal = node.rt.spawn(renew_lease(node.clone(), d.queue.clone(), d.lease.clone(), every));
+                // Aborted when dropped, so a delivery task that panics or is
+                // cancelled never leaves the lease renewed forever.
+                let renewal = AbortOnDrop(node.rt.spawn(renew_lease(node.clone(), d.queue.clone(), d.lease.clone(), every)));
                 let outcome = app.queue_batch(&node, &d.queue, &d.messages).await;
-                renewal.abort();
+                drop(renewal);
                 outcome
             }
             None => Err(anyhow!("no deployment loaded")),

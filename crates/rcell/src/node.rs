@@ -119,8 +119,9 @@ pub struct Node {
     /// Frames this node holds for other owners (fleet durability).
     pub follower: crate::follower::FollowerStore,
     pub spec_trace: Option<Arc<crate::spectrace::Sink>>,
-    /// Nonces of signed requests seen in the last two minutes.
-    seen_nonces: Mutex<HashMap<String, i64>>,
+    /// Nonces of signed requests seen in the last two minutes, and when
+    /// expired ones were last pruned.
+    seen_nonces: Mutex<(HashMap<String, i64>, i64)>,
     /// Live nodes, their load and internal address (refreshed every tick).
     peers: RwLock<Vec<(rcell_logic::placement::NodeLoad, String)>>,
     app: RwLock<Option<Arc<LoadedApp>>>,
@@ -225,7 +226,7 @@ impl Node {
             follower: crate::follower::FollowerStore::new(cfg.data_dir.join("follower"))?,
             spec_trace: cfg.trace_dir.as_deref().map(crate::spectrace::sink),
             peers: RwLock::new(Vec::new()),
-            seen_nonces: Mutex::new(HashMap::new()),
+            seen_nonces: Mutex::new((HashMap::new(), 0)),
             app: RwLock::new(None),
             cells: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
@@ -588,8 +589,14 @@ impl Node {
         if mac.verify_slice(&sig).is_err() {
             return false;
         }
-        let mut seen = self.seen_nonces.lock().unwrap();
-        seen.retain(|_, at| now - *at <= 120_000);
+        let mut guard = self.seen_nonces.lock().unwrap();
+        let (seen, pruned) = &mut *guard;
+        // Prune at most once a second: a full scan on every request would
+        // cost time proportional to two minutes of peer traffic each.
+        if now - *pruned >= 1_000 {
+            seen.retain(|_, at| now - *at <= 120_000);
+            *pruned = now;
+        }
         seen.insert(nonce, now).is_none()
     }
 

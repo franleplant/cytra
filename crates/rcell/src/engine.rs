@@ -225,6 +225,7 @@ pub struct Instance {
 
 impl LoadedApp {
     pub async fn instantiate(&self, mut state: HostState) -> Result<Instance> {
+        state.event_timeout = self.limits.event_timeout;
         state.limits = TrackedLimits {
             inner: StoreLimitsBuilder::new()
                 .memory_size(self.limits.memory_bytes)
@@ -429,9 +430,15 @@ pub async fn with_deadline<T>(
         let last = progress.load(std::sync::atomic::Ordering::Relaxed);
         let left = (last + timeout.as_millis() as i64) - now_ms();
         if left <= 0 {
+            // One last poll: a call that finished as the deadline passed
+            // (or while this task was not polled) keeps its result.
+            if let Some(r) = futures_util::FutureExt::now_or_never(fut.as_mut()) {
+                return r;
+            }
             anyhow::bail!("event deadline of {timeout:?} exceeded (waiting in a host call)");
         }
         tokio::select! {
+            biased;
             r = &mut fut => return r,
             _ = tokio::time::sleep(Duration::from_millis(left as u64)) => {}
         }
@@ -570,6 +577,8 @@ pub struct HostState {
     /// `progress` as Unix ms, readable while the guest runs: the host-side
     /// deadline on a whole guest call watches it.
     pub progress_ms: Arc<std::sync::atomic::AtomicI64>,
+    /// The event deadline (`Limits::event_timeout`), counted from `progress`.
+    pub event_timeout: Duration,
     /// State of the event being handled.
     pub ev: EventCtx,
 }
@@ -637,6 +646,7 @@ impl HostState {
             chain: Vec::new(),
             progress: Instant::now(),
             progress_ms: Arc::new(std::sync::atomic::AtomicI64::new(now_ms())),
+            event_timeout: Limits::default().event_timeout,
             ev: EventCtx::default(),
         }
     }
@@ -1767,9 +1777,12 @@ impl rcell::app::websocket_client::HostClientSocket for HostState {
     ) -> Result<Option<rcell::app::websocket_client::ClientEvent>, String> {
         use rcell::app::websocket_client::ClientEvent;
         let s = self.table.get_mut(&self_).map_err(table_err)?;
-        // Never past the event deadline (the host-side deadline would cut
-        // the call off anyway).
-        let wait = Duration::from_millis(timeout_ms as u64).min(Duration::from_secs(30));
+        // Never past the event deadline, which counts from the last
+        // progress, not from this call: the host-side deadline would cut
+        // the call off (trapping the event) instead of returning `None`.
+        // A margin leaves the guest time to act on the `None`.
+        let left = self.event_timeout.saturating_sub(self.progress.elapsed());
+        let wait = Duration::from_millis(timeout_ms as u64).min(left.saturating_sub(Duration::from_millis(500)));
         let got = s.receive(wait).await?;
         self.touch();
         Ok(got.map(|r| match r {
