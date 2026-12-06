@@ -867,8 +867,6 @@ CREATE TRIGGER IF NOT EXISTS _rcell_ws_client_gone AFTER DELETE ON _rcell_ws BEG
 
 const READ_ONLY: &str = "storage is read-only after a streamed response started (the event committed at that point)";
 
-/// Statements an actor may not run: the host owns the transaction and the
-/// journal, and an actor database cannot reach other files.
 /// One application statement (`storage::sql`), under the SQL guard
 /// (`sqlguard`): no transaction control, ATTACH, reserved tables, or
 /// pragmas outside the allowlist; a time limit; bounded results.
@@ -964,7 +962,22 @@ impl rcell::app::types::Host for HostState {}
 
 impl rcell::app::storage::Host for HostState {
     async fn sql_exec(&mut self, query: String, params: Vec<SqlValue>) -> Result<SqlResult, String> {
-        sql_exec(self.conn()?, &query, &params, self.ev.committed)
+        let committed = self.ev.committed;
+        let (r, rolled_back) = {
+            let c = self.conn()?;
+            let in_txn = !c.is_autocommit();
+            let r = sql_exec(c, &query, &params, committed);
+            // An interrupted write (the time limit) can make SQLite roll
+            // back the whole transaction: the event's earlier writes are
+            // gone, so the event must not go on as if they were not.
+            (r, in_txn && c.is_autocommit())
+        };
+        if let (Err(e), true) = (&r, rolled_back) {
+            let why = format!("SQLite rolled back the event's transaction: {e}");
+            self.ev.poisoned = Some(why.clone());
+            return Err(why);
+        }
+        r
     }
 
     async fn get(&mut self, key: String) -> Result<Option<Vec<u8>>, String> {

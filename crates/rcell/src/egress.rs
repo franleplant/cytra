@@ -18,16 +18,36 @@ use std::time::Duration;
 pub fn private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
-            v.is_loopback() || v.is_private() || v.is_link_local() || v.is_unspecified() || v.is_broadcast() || v.octets()[0] == 0
+            let o = v.octets();
+            v.is_loopback() || v.is_private() || v.is_link_local() || v.is_unspecified() || v.is_broadcast() || v.is_multicast() || o[0] == 0
                 // 100.64.0.0/10, carrier-grade NAT
-                || (v.octets()[0] == 100 && (v.octets()[1] & 0xc0) == 64)
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                // 192.0.0.0/24 (IETF protocol assignments)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                // 198.18.0.0/15 (benchmarking)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                // 240.0.0.0/4 (reserved)
+                || o[0] >= 240
         }
         IpAddr::V6(v) => {
-            if let Some(v4) = v.to_ipv4_mapped() {
+            // IPv4-mapped and IPv4-compatible addresses.
+            if let Some(v4) = v.to_ipv4() {
                 return private(IpAddr::V4(v4));
             }
-            let seg = v.segments()[0];
-            v.is_loopback() || v.is_unspecified() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80
+            let s = v.segments();
+            // 64:ff9b::/96, NAT64: the IPv4 address is the last 32 bits.
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let v4 = std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+                return private(IpAddr::V4(v4));
+            }
+            let seg = s[0];
+            v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                // fc00::/7 unique local, fe80::/10 link-local, fec0::/10 site-local
+                || (seg & 0xfe00) == 0xfc00
+                || (seg & 0xffc0) == 0xfe80
+                || (seg & 0xffc0) == 0xfec0
         }
     }
 }
@@ -123,7 +143,7 @@ mod tests {
 
     #[test]
     fn private_ranges() {
-        for a in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "172.16.5.4", "169.254.169.254", "0.0.0.0", "100.64.1.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1"] {
+        for a in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "172.16.5.4", "169.254.169.254", "0.0.0.0", "100.64.1.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "64:ff9b::a9fe:a9fe", "::7f00:1", "fec0::1", "198.18.0.1", "240.0.0.1", "224.0.0.1"] {
             assert!(private(a.parse().unwrap()), "{a}");
         }
         for a in ["1.1.1.1", "8.8.8.8", "2606:4700::1111"] {

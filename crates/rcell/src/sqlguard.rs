@@ -2,8 +2,8 @@
 //!
 //! Enforced by SQLite itself, not by inspecting the text: an authorizer
 //! installed while application SQL runs, a progress handler that interrupts
-//! a statement past its time limit, and connection limits on string and
-//! blob sizes. The host's own statements (alarms, the KV API, WebSocket
+//! a statement past its time limit, and a limit on string and blob sizes
+//! while application SQL runs. The host's own statements (alarms, the KV API, WebSocket
 //! bookkeeping) run on the same connection without the authorizer.
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -86,18 +86,21 @@ pub fn authorize(ctx: AuthContext<'_>) -> Authorization {
 
 /// Connection limits for every cell database connection.
 pub fn configure(conn: &Connection) {
-    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES);
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
 }
 
-/// Run application SQL under the authorizer and the time limit; both are
-/// removed afterwards, whatever `f` returns.
+/// Run application SQL under the authorizer, the time limit and the value
+/// size limit; all are removed afterwards, whatever `f` returns. The size
+/// limit is not connection-wide: the host's own statements (a KV value up
+/// to Cloudflare's 25 MiB, say) must not be bound by it.
 pub fn guarded<T>(conn: &Connection, f: impl FnOnce() -> T) -> T {
     conn.authorizer(Some(authorize));
+    let length = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES);
     let deadline = Instant::now() + STATEMENT_TIME_LIMIT;
     conn.progress_handler(10_000, Some(move || Instant::now() > deadline));
     let out = f();
     conn.progress_handler(0, None::<fn() -> bool>);
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, length);
     conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
     out
 }
