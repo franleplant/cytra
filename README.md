@@ -281,7 +281,20 @@ rcell_sdk::app!(worker = App, actors = [], workflows = [SignupFlow]);
 finished step returns its stored result without running again; a replay
 runs at most one new step, whose result is durable in the bucket before the
 replay that uses it. Put side effects and anything that must stay stable
-inside steps, and propagate step errors with `?`. Sleeps and retry back-offs
+inside steps. A step call that runs new work (a closure, the start of a
+sleep or a wait) ends the replay there and does not return, so `run` never
+sees a suspension as an error.
+
+Failures follow Cloudflare. A failed attempt of a step (its closure returns
+an error, panics, or the replay hits the event deadline or memory limit
+while the closure runs) is retried under the step's `RetryPolicy`. After the
+last retry the step returns its error to `run` (`e.is_step_failure()`), on
+that replay and every later one; `run` may handle it or propagate it with
+`?`, and only an error `run` returns errors the instance. A step result is
+at most 1 MiB and an instance's results (plus events not yet consumed) at
+most 16 MiB together, since every replay receives all of them; a result over
+either limit fails its step the same way, and `send_event` refuses an event
+that would pass the total. Sleeps and retry back-offs
 store their deadline and arm the instance's alarm, so a waiting instance
 holds no wasm instance and survives failover. `rcell workflows list SIGNUP`
 and `rcell workflows status SIGNUP <id>` inspect instances.
@@ -304,8 +317,9 @@ first. The event and the wait meet in one transaction, so a delivered event
 survives failover and a consumed one is never given to a second wait. A
 waiting instance has status `waiting`, holds no wasm instance, and resumes
 at once when the event arrives (the send kicks it) or when the timeout's
-wake hint fires; a timeout makes `wait_for_event` return an error, which
-`run` may propagate (erroring the instance) or handle. Replays return the
+wake hint fires; a timeout makes `wait_for_event` return an error with
+`e.is_timeout()` true, which `run` may propagate (erroring the instance) or
+handle. Replays return the
 stored event without waiting again.
 
 ## Running a fleet
@@ -450,8 +464,12 @@ just verify   # specs, tests, a simulation soak, simulator trace conformance, fu
   [queues-workflows example](examples/queues-workflows/src/lib.rs) on
   in-process fleets: send and consume, batching, retries then the
   dead-letter queue, delayed delivery, redelivery after the owner crashes,
-  no double delivery across two nodes; workflow steps and sleeps, step
-  retries then `errored`, failover mid-run without re-running finished
+  no double delivery across two nodes, lease renewal keeping a slow
+  handler from being redelivered concurrently, messages sent before a
+  later deployment added the consumer; workflow steps and sleeps, step
+  retries then `errored`, a trap in a step retried as an attempt, a step
+  that failed for good handled by `run`, a suspension never seen as an
+  error, failover mid-run without re-running finished
   steps, pause, resume and terminate; `wait_for_event` resumed by
   `send_event`, events sent before the wait, a wait timing out, and an
   owner failover between a delivered event and the resume.

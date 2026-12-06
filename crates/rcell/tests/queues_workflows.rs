@@ -566,6 +566,50 @@ async fn workflow_step_retries_then_errors() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn workflow_trap_in_a_step_is_a_retried_attempt() {
+    let fleet = qw_fleet().await;
+    let n = fleet.node("a", |_| {}).await;
+    // The step panics twice (a trap), 3 retries allowed: the third attempt
+    // succeeds. A trap used to error the instance at once.
+    wf_create(&n, "p1", serde_json::json!({ "panic_times": 2, "retries": 3 })).await;
+    // Panics every time, 1 retry: the step fails for good after two
+    // attempts, and `run` propagates its error.
+    wf_create(&n, "p2", serde_json::json!({ "panic_times": 100, "retries": 1 })).await;
+
+    eventually("p1 completes", Duration::from_secs(20), async || wf_status(&n, "p1").await["status"] == "complete").await;
+    assert_eq!(wf_status(&n, "p1").await["output"]["flaky_attempts"], 3);
+    assert_eq!(counter(&n, "p1:flaky").await, 3);
+    assert_eq!(counter(&n, "p1:send-email").await, 1);
+
+    eventually("p2 errors", Duration::from_secs(20), async || wf_status(&n, "p2").await["status"] == "errored").await;
+    let error = wf_status(&n, "p2").await["error"].as_str().unwrap().to_string();
+    assert!(error.contains("flaky failed after 2 attempts") && error.contains("trapped"), "{error}");
+    assert_eq!(counter(&n, "p2:flaky").await, 2);
+    n.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_run_handles_a_step_that_failed_for_good() {
+    let fleet = qw_fleet().await;
+    let n = fleet.node("a", |_| {}).await;
+    // `flaky` always fails (1 retry) and `big` returns more than 1 MiB;
+    // `run` catches both errors and completes.
+    let params = serde_json::json!({ "fail_times": 100, "retries": 1, "big": (1 << 20) + 1, "catch": true });
+    wf_create(&n, "c1", params).await;
+    eventually("c1 completes", Duration::from_secs(20), async || wf_status(&n, "c1").await["status"] == "complete").await;
+    let s = wf_status(&n, "c1").await;
+    assert_eq!(s["output"]["flaky_attempts"], -1, "{s}");
+    let caught: Vec<String> = serde_json::from_value(s["output"]["caught"].clone()).unwrap();
+    assert_eq!(caught.len(), 2, "{caught:?}");
+    assert!(caught[0].contains("flaky failed after 2 attempts: flaky failure 2"), "{caught:?}");
+    assert!(caught[1].contains("big") && caught[1].contains("1 MiB"), "{caught:?}");
+    assert_eq!(counter(&n, "c1:flaky").await, 2);
+    assert_eq!(counter(&n, "c1:fallback").await, 1);
+    assert_eq!(counter(&n, "c1:send-email").await, 1);
+    n.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn workflow_survives_owner_failover_without_rerunning_steps() {
     let fleet = qw_fleet().await;
     let a = fleet.node("a", |_| {}).await;
@@ -742,6 +786,40 @@ async fn workflow_keeps_events_sent_before_the_wait() {
     assert_eq!(s["output"]["second"], "y");
     assert_eq!(counter(&n, "b1:between").await, 1);
     assert_eq!(counter(&n, "b1:finish").await, 1);
+    n.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_suspension_is_never_seen_as_an_error() {
+    let fleet = qw_fleet().await;
+    let n = fleet.node("a", |_| {}).await;
+    // `run` handles every error of its wait. An event arrives: the branch
+    // never runs (the replay that reached the wait used to get an error
+    // from it, a suspension disguised as a failure).
+    approval_create(&n, "s1", serde_json::json!({ "catch_timeout": true })).await;
+    eventually("s1 waiting", Duration::from_secs(10), async || {
+        approval_status(&n, "s1").await["status"] == "waiting"
+    })
+    .await;
+    assert_eq!(vote(&n, "s1", serde_json::json!("yes")).await.0, 200);
+    eventually("s1 complete", Duration::from_secs(15), async || {
+        approval_status(&n, "s1").await["status"] == "complete"
+    })
+    .await;
+    assert_eq!(approval_status(&n, "s1").await["output"]["first"], "yes");
+    assert_eq!(counter(&n, "s1:caught-other").await, 0);
+    assert_eq!(counter(&n, "s1:caught-timeout").await, 0);
+
+    // The timeout is a typed error `run` handles with a default.
+    approval_create(&n, "s2", serde_json::json!({ "catch_timeout": true, "timeout_ms": 1000 })).await;
+    eventually("s2 complete", Duration::from_secs(15), async || {
+        approval_status(&n, "s2").await["status"] == "complete"
+    })
+    .await;
+    assert_eq!(approval_status(&n, "s2").await["output"]["first"], "default");
+    assert_eq!(counter(&n, "s2:caught-other").await, 0);
+    assert!(counter(&n, "s2:caught-timeout").await >= 1);
+    assert_eq!(counter(&n, "s2:finish").await, 1);
     n.node.shutdown().await;
 }
 

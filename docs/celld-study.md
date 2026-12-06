@@ -96,7 +96,7 @@ engine-independent and hard to get right: LTX replication.
 | D1 database = a cell | same: `cells/d1/<db>/`, a host-implemented cell (`d1.rs`); `rcell d1` goes through a node's signed internal route |
 | Static assets, uploaded with the deployment | `deploy-assets/<sha256>` plus a manifest in `deploy/current.json`, with `_headers` and `_redirects` parsed into it at deploy time (celld stores the raw files and parses them when a node loads the index); memory cache instead of celld's disk cache (`assets.rs`, `assets/rules.rs`) |
 | Queue = a cell, `queue(batch)` handler | same: cell `queue/<name>` holds the messages; the owner leases a batch durably, runs the worker's `queue` export, and settles it (`queue.rs`) |
-| Workflow instance = a cell, replayed `run()` | same: cell `workflow/<name>/<id>` holds params, status, step results and deadlines; one new step per replay, durable before the next (`workflow.rs`) |
+| Workflow instance = a cell, replayed `run()` | same: cell `workflow/<name>/<id>` holds params, status, step results and deadlines; one new step per replay, durable before the next; the guest exits at a suspension, a trap in a step is a retried attempt, and a step that fails for good returns its error to `run` (`workflow.rs`) |
 | `step.waitForEvent`, `instance.sendEvent`, buffered events | same: events stored in the instance's cell; a send and a pending wait (or a wait and a buffered event) meet in one transaction; the send kicks the instance (`workflow.rs`) |
 | `celld dev` with a local store | `rcell dev` with an embedded S3 server (`crates/local-s3`) |
 | `ctx.acceptWebSocket`, hibernation, `ws_registry.rs` | `websocket::accept`, connections held by the edge node, metadata in `_rcell_ws` (`ws.rs`) |
@@ -164,8 +164,8 @@ These are honest gaps relative to celld, roughly in order of importance:
    `withSession()`, `dump()`, or `migrations list`. Queues lack message
    retention limits, pull consumers and the HTTP API. Workflows lack
    `restart`, `createBatch`, per-step timeouts, retention, and instance
-   deletion; a step that exhausts its retries errors the instance instead
-   of returning the error to `run`.
+   deletion, and an instance's stored step results are capped at 16 MiB
+   in total (every replay receives all of them).
 5. **Operations.** No OTLP telemetry, no waker lease (every node scans
    `wake/`), no GC of `cron/` claims, no GCS or Azure backends, and no replay
    protection on peer requests beyond the 60 s clock window.

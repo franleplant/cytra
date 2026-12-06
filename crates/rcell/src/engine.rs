@@ -340,8 +340,11 @@ impl LoadedApp {
     }
 
     /// Replay a workflow class once in a fresh instance. Returns the
-    /// outcome and the event wait the replay declared, if any. `Err` means
-    /// the instance trapped.
+    /// outcome and the event wait the replay declared, if any. The outcome
+    /// is the one the guest suspended with, else `run`'s result. A trap is
+    /// a failed attempt of the step whose closure was running (under its
+    /// retry policy), or `Failed` when no step was. `Err` means the
+    /// instance could not be created, and the replay can be tried again.
     pub async fn workflow_run(
         &self,
         node: &Arc<Node>,
@@ -356,12 +359,27 @@ impl LoadedApp {
         let mut state = HostState::worker(node);
         state.chain = chain;
         let mut inst = self.instantiate(state).await?;
-        let outcome = inst
+        let result = inst
             .bindings
             .rcell_app_workflow_runner()
             .call_run(&mut inst.store, class, event, completed)
-            .await?;
-        let wait = inst.store.data_mut().ev.wf_wait.take();
+            .await;
+        let ev = &mut inst.store.data_mut().ev;
+        let wait = ev.wf_wait.take();
+        // A suspension ends the guest call with an exit, so `result` is an
+        // error then; the recorded outcome is what the replay produced.
+        if let Some(outcome) = ev.wf_suspend.take() {
+            return Ok((outcome, wait));
+        }
+        let outcome = match (result, ev.wf_step.take()) {
+            (Ok(outcome), _) => outcome,
+            (Err(e), Some((name, retries))) => RunOutcome::StepFailed(rcell::app::workflow_types::StepFailure {
+                name,
+                error: truncate(format!("the step trapped: {e:#}")),
+                retries,
+            }),
+            (Err(e), None) => RunOutcome::Failed(truncate(format!("workflow trapped: {e:#}"))),
+        };
         Ok((outcome, wait))
     }
 }
@@ -373,6 +391,20 @@ pub struct WorkerOut {
     pub body: Option<BodyStream>,
     /// The actor a WebSocket upgrade offer was passed to.
     pub ws_claim: Option<Scope>,
+}
+
+/// A trap message (which may hold a long backtrace) cut to 2 KiB.
+fn truncate(mut s: String) -> String {
+    const MAX: usize = 2048;
+    if s.len() > MAX {
+        let mut end = MAX;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push('…');
+    }
+    s
 }
 
 fn ticks(d: Duration) -> u64 {
@@ -516,6 +548,12 @@ pub struct EventCtx {
     /// Workflow replays: the step the replay suspends on is a wait for an
     /// event of this type (`workflow-events.wait-for-event`).
     pub wf_wait: Option<WaitDecl>,
+    /// Workflow replays: the step whose closure is running, and its retry
+    /// policy (`workflow-events.step-started`).
+    pub wf_step: Option<(String, RetryPolicy)>,
+    /// Workflow replays: the outcome the guest suspended with
+    /// (`workflow-events.suspend`), taken in place of `run`'s result.
+    pub wf_suspend: Option<RunOutcome>,
     /// Actors: outbound connections dialed in this event, closed if the
     /// event fails.
     pub ws_dialed: Vec<String>,
@@ -1316,6 +1354,14 @@ impl rcell::app::workflow_events::Host for HostState {
 
     async fn wait_for_event(&mut self, step: String, event_type: String) {
         self.ev.wf_wait = Some(WaitDecl { step, event_type });
+    }
+
+    async fn step_started(&mut self, step: String, retries: RetryPolicy) {
+        self.ev.wf_step = Some((step, retries));
+    }
+
+    async fn suspend(&mut self, outcome: RunOutcome) {
+        self.ev.wf_suspend = Some(outcome);
     }
 }
 

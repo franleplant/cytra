@@ -68,9 +68,53 @@ use bindings::rcell::app::websockets as wit_ws;
 
 pub use wit::SqlValue;
 
-/// Errors are plain strings at the component boundary.
+/// Errors are plain strings at the component boundary: the message is
+/// `.0`, and [`Error::kind`] tells the errors a workflow step returns apart
+/// from the rest. Build one with [`Error::new`], [`err!`] or `.into()`.
 #[derive(Debug, Clone)]
-pub struct Error(pub String);
+pub struct Error(pub String, ErrorKind);
+
+/// What an [`Error`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Any other error.
+    Other,
+    /// A workflow step failed after its last retry
+    /// ([`WorkflowStep::do_with`]); `run` may handle it or return it.
+    StepFailed,
+    /// [`WorkflowStep::wait_for_event`]'s timeout passed before an event
+    /// arrived.
+    WaitTimeout,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Error(message.into(), ErrorKind::Other)
+    }
+
+    fn with_kind(message: impl Into<String>, kind: ErrorKind) -> Self {
+        Error(message.into(), kind)
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.1
+    }
+
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+
+    /// A `wait_for_event` that timed out.
+    pub fn is_timeout(&self) -> bool {
+        self.1 == ErrorKind::WaitTimeout
+    }
+
+    /// A workflow step that failed after its last retry.
+    pub fn is_step_failure(&self) -> bool {
+        self.1 == ErrorKind::StepFailed
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -82,22 +126,22 @@ impl std::error::Error for Error {}
 
 impl From<String> for Error {
     fn from(s: String) -> Self {
-        Error(s)
+        Error::new(s)
     }
 }
 impl From<&str> for Error {
     fn from(s: &str) -> Self {
-        Error(s.to_string())
+        Error::new(s)
     }
 }
 impl From<serde_json::Error> for Error {
     fn from(e: serde_json::Error) -> Self {
-        Error(format!("json: {e}"))
+        Error::new(format!("json: {e}"))
     }
 }
 impl From<std::string::FromUtf8Error> for Error {
     fn from(e: std::string::FromUtf8Error) -> Self {
-        Error(format!("utf8: {e}"))
+        Error::new(format!("utf8: {e}"))
     }
 }
 
@@ -106,7 +150,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Shorthand for building an [`Error`] from a format string.
 #[macro_export]
 macro_rules! err {
-    ($($t:tt)*) => { $crate::Error(format!($($t)*)) };
+    ($($t:tt)*) => { $crate::Error::new(format!($($t)*)) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1545,21 +1589,21 @@ pub struct StepConfig {
     pub retries: RetryPolicy,
 }
 
-const SUSPENDED: &str = "rcell: the workflow step suspended this replay";
-
 /// Durable steps of a workflow instance.
 ///
 /// `run` is replayed from its first line every time the instance resumes.
 /// A finished step returns its stored result without running its closure
 /// again, so put every side effect and every value that must stay stable
-/// inside a step. A replay runs at most one new step: when a step's closure
-/// has run (or a sleep has begun), every later step call returns an error
-/// that `run` should propagate with `?`; the host stores the result durably
-/// and replays.
+/// inside a step. A replay runs at most one new step: a step call that runs
+/// new work (a closure, the start of a sleep or of a wait) ends the replay
+/// there and does not return; the host stores what it produced durably and
+/// replays. So an `Err` from a step call is always a real outcome that `run`
+/// may handle: a step that failed after its last retry
+/// ([`Error::is_step_failure`]) or a wait that timed out
+/// ([`Error::is_timeout`]).
 pub struct WorkflowStep {
     completed: HashMap<String, Vec<u8>>,
     seen: HashMap<String, u32>,
-    outcome: Option<wit_wft::RunOutcome>,
 }
 
 impl WorkflowStep {
@@ -1567,7 +1611,6 @@ impl WorkflowStep {
         WorkflowStep {
             completed: completed.into_iter().collect(),
             seen: HashMap::new(),
-            outcome: None,
         }
     }
 
@@ -1583,9 +1626,12 @@ impl WorkflowStep {
         }
     }
 
-    fn suspend(&mut self, outcome: wit_wft::RunOutcome) -> Error {
-        self.outcome = Some(outcome);
-        Error(SUSPENDED.into())
+    /// End this replay with `outcome`: the host takes it, and the guest
+    /// exits at once, so nothing after the step runs in this replay (and
+    /// `run` can never observe the suspension).
+    fn suspend(&mut self, outcome: wit_wft::RunOutcome) -> ! {
+        wit_wf_events::suspend(&outcome);
+        std::process::exit(0)
     }
 
     /// Run a durable step with the default retry policy.
@@ -1597,37 +1643,44 @@ impl WorkflowStep {
         self.do_with(name, StepConfig::default(), f)
     }
 
-    /// Run a durable step. A failed closure is retried by the host per
-    /// `config.retries`; after the last retry the instance is errored.
+    /// Run a durable step. A failed attempt (the closure returns an error,
+    /// panics, or the replay hits the event deadline or the memory limit)
+    /// is retried by the host per `config.retries`. After the last retry
+    /// this returns the step's error ([`ErrorKind::StepFailed`]) to `run`,
+    /// on this and every later replay; the instance errors only if `run`
+    /// returns it. A result is at most 1 MiB, and an instance's results at
+    /// most 16 MiB together; a larger one fails the step the same way.
     pub fn do_with<T, F>(&mut self, name: &str, config: StepConfig, f: F) -> Result<T>
     where
         T: serde::Serialize + serde::de::DeserializeOwned,
         F: FnOnce() -> Result<T>,
     {
-        if self.outcome.is_some() {
-            return Err(Error(SUSPENDED.into()));
-        }
         let key = self.key(name);
         if let Some(b) = self.completed.get(&key) {
+            if let Some(failure) = b.strip_prefix(&[0]) {
+                return Err(Error::with_kind(String::from_utf8_lossy(failure), ErrorKind::StepFailed));
+            }
             return Ok(serde_json::from_slice(b)?);
         }
-        let outcome = match f() {
-            Ok(v) => wit_wft::RunOutcome::StepDone((key, serde_json::to_vec(&v)?)),
-            Err(e) => wit_wft::RunOutcome::StepFailed(wit_wft::StepFailure {
-                name: key,
-                error: e.0,
-                retries: wit_wft::RetryPolicy {
-                    limit: config.retries.limit,
-                    delay_ms: config.retries.delay.as_millis() as u64,
-                    backoff: match config.retries.backoff {
-                        Backoff::Constant => wit_wft::Backoff::Constant,
-                        Backoff::Linear => wit_wft::Backoff::Linear,
-                        Backoff::Exponential => wit_wft::Backoff::Exponential,
-                    },
-                },
-            }),
+        let retries = wit_wft::RetryPolicy {
+            limit: config.retries.limit,
+            delay_ms: config.retries.delay.as_millis() as u64,
+            backoff: match config.retries.backoff {
+                Backoff::Constant => wit_wft::Backoff::Constant,
+                Backoff::Linear => wit_wft::Backoff::Linear,
+                Backoff::Exponential => wit_wft::Backoff::Exponential,
+            },
         };
-        Err(self.suspend(outcome))
+        // From here a trap is a failed attempt of this step.
+        wit_wf_events::step_started(&key, retries);
+        let failed = |name: String, error: String| {
+            wit_wft::RunOutcome::StepFailed(wit_wft::StepFailure { name, error, retries })
+        };
+        let outcome = match f().and_then(|v| Ok(serde_json::to_vec(&v)?)) {
+            Ok(result) => wit_wft::RunOutcome::StepDone((key, result)),
+            Err(e) => failed(key, e.0),
+        };
+        self.suspend(outcome)
     }
 
     /// Suspend the instance for `duration`. The deadline is fixed the first
@@ -1638,14 +1691,11 @@ impl WorkflowStep {
 
     /// Suspend the instance until `at_ms` (Unix epoch milliseconds).
     pub fn sleep_until(&mut self, name: &str, at_ms: i64) -> Result<()> {
-        if self.outcome.is_some() {
-            return Err(Error(SUSPENDED.into()));
-        }
         let key = self.key(name);
         if self.completed.contains_key(&key) {
             return Ok(());
         }
-        Err(self.suspend(wit_wft::RunOutcome::Sleep((key, at_ms))))
+        self.suspend(wit_wft::RunOutcome::Sleep((key, at_ms)))
     }
 
     /// Suspend the instance until an event of `event_type` is sent to it
@@ -1654,14 +1704,12 @@ impl WorkflowStep {
     /// returned at once; each wait consumes exactly one event. While it
     /// waits the instance's status is `waiting`.
     ///
-    /// When `timeout` (at most [`MAX_EVENT_TIMEOUT`]) passes first, the step
-    /// fails: this returns an error that `run` may propagate (erroring the
-    /// instance) or handle. The deadline is fixed the first time the wait is
-    /// reached; replays return the stored event or timeout.
+    /// When `timeout` (at most [`MAX_EVENT_TIMEOUT`]) passes first, this
+    /// returns an error with [`ErrorKind::WaitTimeout`]
+    /// ([`Error::is_timeout`]), which `run` may propagate (erroring the
+    /// instance) or handle. The deadline is fixed the first time the wait
+    /// is reached; replays return the stored event or timeout.
     pub fn wait_for_event(&mut self, name: &str, event_type: &str, timeout: Duration) -> Result<WorkflowStepEvent> {
-        if self.outcome.is_some() {
-            return Err(Error(SUSPENDED.into()));
-        }
         let key = self.key(name);
         if let Some(b) = self.completed.get(&key) {
             #[derive(serde::Deserialize)]
@@ -1684,13 +1732,13 @@ impl WorkflowStep {
                     payload: e.payload,
                     timestamp_ms: e.timestamp,
                 }),
-                (None, Some(t)) => Err(Error(t)),
+                (None, Some(t)) => Err(Error::with_kind(t, ErrorKind::WaitTimeout)),
                 (None, None) => Err(err!("step {key} holds no event")),
             };
         }
         let timeout = timeout.min(MAX_EVENT_TIMEOUT);
         wit_wf_events::wait_for_event(&key, event_type);
-        Err(self.suspend(wit_wft::RunOutcome::Sleep((key, now_ms() + timeout.as_millis() as i64))))
+        self.suspend(wit_wft::RunOutcome::Sleep((key, now_ms() + timeout.as_millis() as i64)))
     }
 }
 
@@ -1993,11 +2041,9 @@ impl<T: AppDef> wit_runner::Guest for Component<T> {
             },
             &mut step,
         );
-        // A step that ran (or a sleep that began) decides the outcome, even
-        // if `run` swallowed the suspension error.
-        if let Some(o) = step.outcome.take() {
-            return o;
-        }
+        // A step that ran (or a sleep or a wait that began) ended the guest
+        // call through `workflow-events.suspend`: getting here means `run`
+        // returned.
         match result.and_then(|v| Ok(serde_json::to_vec(&v)?)) {
             Ok(out) => wit_wft::RunOutcome::Complete(out),
             Err(e) => wit_wft::RunOutcome::Failed(e.0),
@@ -2073,7 +2119,7 @@ pub mod prelude {
     pub use crate::{storage, stream, websocket};
     pub use crate::{
         actor, err, fetch, log, now_ms, params, var, Actor, ActorId, ActorStub, Assets, Backoff,
-        Bucket, D1Result, Error, InstanceStatus, Kv, Message, MessageBatch, PreparedStatement,
+        Bucket, D1Result, Error, ErrorKind, InstanceStatus, Kv, Message, MessageBatch, PreparedStatement,
         Queue, QueueMessage, Request, Response, Result, RetryPolicy, SendOptions, SendRequest,
         SqlValue, StepConfig, WebSocket, Worker, Workflow, WorkflowEntrypoint, WorkflowEvent,
         WorkflowInstance, WorkflowStatus, WorkflowStep, WorkflowStepEvent, D1,
