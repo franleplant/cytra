@@ -877,7 +877,10 @@ pub fn sql_exec(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], r
 }
 
 fn sql_exec_guarded(conn: &rusqlite::Connection, query: &str, params: &[SqlValue], read_only: bool) -> Result<SqlResult, String> {
-    use crate::sqlguard::{explain, MAX_RESULT_BYTES, MAX_ROWS};
+    use crate::sqlguard::{explain, MAX_RESULT_BYTES, MAX_ROWS, MAX_SQL_BYTES};
+    if query.len() > MAX_SQL_BYTES {
+        return Err(format!("the statement is longer than {MAX_SQL_BYTES} bytes"));
+    }
     let mut stmt = crate::sqlguard::single_statement(conn, query)?;
     if read_only && !stmt.readonly() {
         return Err(READ_ONLY.into());

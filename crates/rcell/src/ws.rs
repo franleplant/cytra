@@ -50,6 +50,9 @@ pub struct OutFrame {
 const CONN_QUEUE: usize = 1024;
 /// A peer sender with nothing to send for this long exits.
 const PEER_IDLE: Duration = Duration::from_secs(60);
+/// Longest one frame may wait for the client to take it before the
+/// connection is dropped (a client that stopped reading).
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct EdgeConn {
     tx: mpsc::Sender<WsOut>,
@@ -130,13 +133,22 @@ impl WsHub {
     /// Close the actor's outbound connections without close events (the
     /// actor stops on this node; its next owner reports them closed).
     pub fn close_clients(&self, scope: &Scope, code: u16, reason: &str) {
-        let conns = self.conns.lock().unwrap();
-        for c in conns.values().filter(|c| c.client && c.scope.as_ref() == Some(scope)) {
+        let mut conns = self.conns.lock().unwrap();
+        let mut full = Vec::new();
+        for (id, c) in conns.iter().filter(|(_, c)| c.client && c.scope.as_ref() == Some(scope)) {
             c.closed_here.store(true, Ordering::SeqCst);
-            let _ = c.tx.try_send(WsOut::Close {
+            let sent = c.tx.try_send(WsOut::Close {
                 code,
                 reason: reason.to_string(),
             });
+            if sent.is_err() {
+                full.push(id.clone());
+            }
+        }
+        // A queue that cannot take the close: drop the connection instead
+        // (its socket closes when the queue's last sender goes).
+        for id in full {
+            conns.remove(&id);
         }
     }
 
@@ -491,19 +503,25 @@ pub(crate) async fn serve<S, K, M>(
                             },
                         );
                     }
-                    Ok(Reply::Error { message }) => {
-                        tracing::debug!(scope = %scope.display(), "websocket message handler failed: {message}")
+                    // The cell could not prove the handler's writes durable
+                    // (`not_acked` in cell.rs; a 503 from an older peer).
+                    Ok(Reply::Error { message }) if message.starts_with("write not acknowledged") => {
+                        close = close_unreliable(&node, &conn, &scope, &closed_here, "the actor could not acknowledge a message");
+                        break;
                     }
                     Ok(Reply::Http { resp }) if resp.status == 503 => {
-                        close_unreliable(&node, &conn, &scope, "the actor could not acknowledge a message");
+                        close = close_unreliable(&node, &conn, &scope, &closed_here, "the actor could not acknowledge a message");
                         break;
+                    }
+                    Ok(Reply::Error { message }) => {
+                        tracing::debug!(scope = %scope.display(), "websocket message handler failed: {message}")
                     }
                     Ok(_) => {}
                     Err(e) => {
                         // The message is lost: close instead of carrying on
                         // with a gap the actor cannot see.
                         tracing::warn!(scope = %scope.display(), "websocket message not delivered: {e:#}");
-                        close_unreliable(&node, &conn, &scope, "a message could not be delivered");
+                        close = close_unreliable(&node, &conn, &scope, &closed_here, "a message could not be delivered");
                         break;
                     }
                 }
@@ -518,7 +536,13 @@ pub(crate) async fn serve<S, K, M>(
         tokio::spawn(async move {
             while let Some(out) = rx.recv().await {
                 let is_close = matches!(out, WsOut::Close { .. });
-                let sent = sink.send(encode(out)).await.is_ok();
+                let Ok(sent) = tokio::time::timeout(SEND_TIMEOUT, sink.send(encode(out))).await.map(|r| r.is_ok()) else {
+                    // The client stopped reading: drop it (the actor gets
+                    // the close below).
+                    tracing::warn!("websocket client is not reading: dropping it");
+                    reader_abort.abort();
+                    return;
+                };
                 if is_close {
                     // Give the peer time to answer, then drop it.
                     tokio::time::sleep(CLOSE_GRACE).await;
@@ -556,9 +580,12 @@ pub(crate) async fn serve<S, K, M>(
     }
 }
 
-/// Close a client connection whose message stream has a gap (1011).
-fn close_unreliable(node: &Node, conn: &str, scope: &Scope, why: &str) {
+/// Close a client connection whose message stream has a gap (1011). The
+/// host closed it, not the actor, so the actor still gets its close event:
+/// returns that close for the reader to report.
+fn close_unreliable(node: &Node, conn: &str, scope: &Scope, closed_here: &AtomicBool, why: &str) -> Option<(u16, String, bool)> {
     tracing::debug!(scope = %scope.display(), conn, "{why}: closing the websocket");
+    let actor_closed = closed_here.load(Ordering::SeqCst);
     node.ws.deliver_local(
         conn,
         WsOut::Close {
@@ -566,4 +593,8 @@ fn close_unreliable(node: &Node, conn: &str, scope: &Scope, why: &str) {
             reason: why.to_string(),
         },
     );
+    if !actor_closed {
+        closed_here.store(false, Ordering::SeqCst);
+    }
+    Some((1011, why.to_string(), false))
 }
