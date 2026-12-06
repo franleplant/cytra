@@ -79,7 +79,10 @@ pub fn authorize(ctx: AuthContext<'_>) -> Authorization {
         | Delete { table_name }
         | CreateTable { table_name, .. }
         | DropTable { table_name, .. }
-        | AlterTable { table_name, .. } => reserved(table_name),
+        | AlterTable { table_name, .. } => {
+            ALTERED.with(|a| a.borrow_mut().push(table_name.to_string()));
+            reserved(table_name)
+        }
         CreateIndex { table_name, .. } | DropIndex { table_name, .. } => reserved(table_name),
         CreateTrigger { table_name, .. } | DropTrigger { table_name, .. } => reserved(table_name),
         _ => false,
@@ -100,7 +103,40 @@ pub fn configure(conn: &Connection) {
 /// size limit; all are removed afterwards, whatever `f` returns. The size
 /// limit is not connection-wide: the host's own statements (a KV value up
 /// to Cloudflare's 25 MiB, say) must not be bound by it.
-pub fn guarded<T>(conn: &Connection, f: impl FnOnce() -> T) -> T {
+pub fn guarded<T>(conn: &Connection, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    // The authorizer sees only the old name of `ALTER TABLE .. RENAME TO`;
+    // a rename into the reserved namespace is caught by comparing the
+    // reserved tables before and after, and undone.
+    ALTERED.with(|a| a.borrow_mut().clear());
+    let before = reserved_tables(conn);
+    let out = guarded_inner(conn, f);
+    let altered: Vec<String> = ALTERED.with(|a| a.borrow_mut().drain(..).collect());
+    if altered.is_empty() {
+        return out;
+    }
+    let after = reserved_tables(conn);
+    let new: Vec<&String> = after.iter().filter(|t| !before.contains(t)).collect();
+    if new.is_empty() {
+        return out;
+    }
+    for (name, old) in new.iter().zip(altered.iter()) {
+        let _ = conn.execute_batch(&format!("ALTER TABLE \"{}\" RENAME TO \"{}\"", name.replace('"', "\"\""), old.replace('"', "\"\"")));
+    }
+    Err(format!("not authorized: table names starting with _rcell_ or _litestream_ are reserved ({})", new.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")))
+}
+
+thread_local! {
+    /// Tables an application statement on this thread altered (old names).
+    static ALTERED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn reserved_tables(conn: &Connection) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'") else { return vec![] };
+    let names = stmt.query_map([], |r| r.get::<_, String>(0));
+    names.map(|it| it.filter_map(|n| n.ok()).filter(|n| reserved(n)).collect()).unwrap_or_default()
+}
+
+fn guarded_inner<T>(conn: &Connection, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     /// Removes the guard when dropped, so a panic inside `f` cannot leave
     /// the authorizer on the host's own statements.
     struct Reset<'c> {
@@ -192,6 +228,11 @@ mod tests {
         assert!(run(&c, "SELECT * FROM docs WHERE docs MATCH 'hello'").is_ok());
         assert!(run(&c, "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1)").is_ok());
         assert!(run(&c, "CREATE VIRTUAL TABLE z USING dbstat").is_err());
+        // A rename into the reserved namespace is refused and undone.
+        assert!(run(&c, "CREATE TABLE mine(x)").is_ok());
+        assert!(run(&c, "ALTER TABLE mine RENAME TO _rcell_evil").is_err());
+        assert!(run(&c, "SELECT * FROM mine").is_ok());
+        assert!(run(&c, "ALTER TABLE mine RENAME TO yours").is_ok());
         assert!(run(&c, "PRAGMA table_info(t)").is_ok());
         // The host's own statements are not guarded.
         assert!(c.execute("INSERT INTO _rcell_kv VALUES (1)", []).is_ok());
