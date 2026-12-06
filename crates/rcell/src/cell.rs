@@ -525,7 +525,13 @@ pub(crate) struct Hydration {
     state: Arc<std::sync::atomic::AtomicU8>,
     cancel: Arc<AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// When this fill started (a failed one restarts no sooner than
+    /// [`HYDRATION_RETRY_MS`] after).
+    started_ms: i64,
 }
+
+/// Least time between the starts of two paged fills of one activation.
+const HYDRATION_RETRY_MS: i64 = 5_000;
 
 impl Hydration {
     fn start(name: String, path: std::path::PathBuf) -> Self {
@@ -536,7 +542,7 @@ impl Hydration {
             let r = hydrate(&name, &path, &c);
             st.store(if r { 1 } else { 2 }, Ordering::SeqCst);
         });
-        Hydration { state, cancel, task: Some(task) }
+        Hydration { state, cancel, task: Some(task), started_ms: now_ms() }
     }
 
     /// Cancel the fill and wait until it no longer touches the VFS.
@@ -650,13 +656,14 @@ impl ActiveCell {
                 self.proto.reconfigure(&self.env, &dead, node.cfg.followers).await?;
             }
         }
-        match self.hydrated.as_ref().map(|h| h.state.load(Ordering::SeqCst)) {
-            Some(1) => {
+        match self.hydrated.as_ref().map(|h| (h.state.load(Ordering::SeqCst), h.started_ms)) {
+            Some((1, _)) => {
                 self.proto.hydrated(&self.env);
                 self.hydrated = None;
             }
-            Some(2) => {
-                // A failed fill (a fault that could not be read) restarts.
+            Some((2, started)) if now_ms() - started >= HYDRATION_RETRY_MS => {
+                // A failed fill (a fault that could not be read) restarts,
+                // with a pause so a lasting fault does not spin.
                 let (name, path) = {
                     let l = self.env.local.borrow();
                     (l.paged_vfs.clone(), l.db_path.clone())
@@ -666,8 +673,12 @@ impl ActiveCell {
             _ => {}
         }
         if let Some(alarm) = self.wake_dirty {
-            publish_wake(node.bucket.clone(), self.scope.clone(), self.epoch, alarm).await?;
-            self.wake_dirty = None;
+            // A hint that still cannot be published must not hold up the
+            // compaction and GC below; it is tried again next time.
+            match publish_wake(node.bucket.clone(), self.scope.clone(), self.epoch, alarm).await {
+                Ok(()) => self.wake_dirty = None,
+                Err(e) => tracing::debug!(scope = %self.scope.display(), "wake hint still not published: {e:#}"),
+            }
         }
         // A snapshot after a long chain (restores read every span); a short
         // chain is compacted by the ordinary frame count.
@@ -965,6 +976,13 @@ impl ActiveCell {
             }
         };
         let ev = std::mem::take(&mut instance.store.data_mut().ev);
+        // A poisoned event (lost writes, an unproven commit) fails even if
+        // the handler swallowed the error.
+        if let (Some(why), Ok(r)) = (&ev.poisoned, &mut result) {
+            if !matches!(r, Reply::Error { .. }) {
+                *r = Reply::Error { message: why.clone() };
+            }
+        }
         let ok = matches!(result, Ok(ref r) if !matches!(r, Reply::Error { .. }));
         let trapped = result.is_err();
         if trapped {
@@ -1222,10 +1240,10 @@ async fn publish_wake(bucket: crate::bucket::Bucket, scope: Scope, epoch: u64, a
     // One directory per cell: listing a cell's hints lists only them
     // (object_store lists whole path segments).
     let base = format!("wake/{}/", enc(&scope.key()));
-    let mut existing = bucket.list(&base).await?;
-    // Hints in the older `wake/<cell>@<at>` form are this cell's too: the
-    // `wake/` scan still fires them, so they must be reconciled (deleted).
-    existing.extend(bucket.list(&format!("wake/{}@", enc(&scope.key()))).await?);
+    // Hints in the older `wake/<cell>@<at>` form are rewritten into this
+    // layout by the node's `wake/` scan (node.rs scan_alarms), so this list
+    // stays one directory.
+    let existing = bucket.list(&base).await?;
     let want = alarm.map(|at| format!("{base}{at}"));
     if let Some(w) = &want {
         if !existing.iter().any(|(k, _)| k == w) {

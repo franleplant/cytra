@@ -435,10 +435,14 @@ async fn renew_lease(node: Arc<Node>, queue: String, lease: String, every: Durat
         let op = QueueOp::Renew { lease: lease.clone() };
         match node.dispatch(Scope::Queue { name: queue.clone() }, Event::Queue { op }, vec![]).await {
             Ok(Reply::Unit) => {}
-            Ok(other) => {
-                tracing::warn!(queue = %queue, "lease renewal refused: {other:?}");
+            // Only the queue's own refusal ends the renewals; any other
+            // error (a write the queue cell could not prove durable, say)
+            // leaves the lease alive, so try again at the next tick.
+            Ok(Reply::Error { message }) if message.ends_with("is settled or expired") => {
+                tracing::warn!(queue = %queue, "lease renewal refused: {message}");
                 return;
             }
+            Ok(other) => tracing::warn!(queue = %queue, "lease renewal failed, will retry: {other:?}"),
             // Try again at the next tick; the lease may still be alive.
             Err(e) => tracing::warn!(queue = %queue, "lease renewal failed: {e:#}"),
         }
