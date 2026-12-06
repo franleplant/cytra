@@ -2137,6 +2137,7 @@ dependencies = [
  "percent-encoding",
  "rand 0.8.8",
  "rcell-logic",
+ "regex",
  "reqwest",
  "rusqlite",
  "rustls",
@@ -2218,6 +2219,18 @@ dependencies = [
  "rustc-hash",
  "serde",
  "smallvec",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

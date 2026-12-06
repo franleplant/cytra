@@ -29,6 +29,7 @@ hex.workspace = true
 local-s3 = { path = "../local-s3" }
 object_store = { workspace = true, features = ["aws"] }
 percent-encoding.workspace = true
+regex = "1"
 rand.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

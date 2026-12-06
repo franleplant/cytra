@@ -17,6 +17,17 @@
 //! Each replay is its own cell event, so `status`, `pause` and `terminate`
 //! interleave with a running instance between steps.
 //!
+//! Failures: a step closure that returns an error, and a replay that traps
+//! while a step's closure runs (a panic, the event deadline, the memory
+//! limit; the guest announces each step with `step-started`), are failed
+//! attempts of that step, retried under its policy. After the last attempt
+//! the step completes with its failure, which the next replay returns to
+//! `run` as an error: the instance errors only if `run` returns an error,
+//! as on Cloudflare. A trap outside any step errors the instance, and a
+//! replay whose instance cannot be created is tried again with backoff.
+//! Stored results are limited to 1 MiB each and [`MAX_TOTAL_RESULTS`]
+//! together, since every replay receives all of them.
+//!
 //! Events (`waitForEvent` / `sendEvent`): `wf_events` holds every event
 //! sent to the instance, and `wf_waits` the type each wait step expects. A
 //! wait is a step of kind `event` whose `wake_ms` is its timeout. An event
@@ -72,6 +83,63 @@ CREATE TABLE IF NOT EXISTS wf_waits(step TEXT PRIMARY KEY, type TEXT NOT NULL) W
 
 /// A step result, the params and the output are each limited to 1 MiB.
 pub const MAX_PAYLOAD: usize = 1 << 20;
+
+/// Every replay hands all stored step results to the guest, so together
+/// they (with the events still waiting for a wait step) are limited to
+/// 16 MiB: a step result or an event that would pass it is refused.
+pub const MAX_TOTAL_RESULTS: usize = 16 << 20;
+
+/// How many times a replay whose instance cannot be created is tried again
+/// (with exponential backoff from 1 s) before the instance errors.
+const MAX_REPLAY_RETRIES: i64 = 6;
+
+/// The stored result of a step that failed after its last retry: a 0 byte
+/// (no JSON value starts with one), then the error. The SDK returns it to
+/// `run` as an error.
+fn failed_result(error: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(error.len() + 1);
+    out.push(0);
+    out.extend_from_slice(error.as_bytes());
+    out
+}
+
+/// Bytes the next replay hands the guest: stored results, plus the
+/// payloads of events no wait has consumed yet.
+fn stored_bytes(c: &Connection) -> Result<usize> {
+    let n: i64 = c.query_row(
+        "SELECT (SELECT coalesce(sum(length(result)), 0) FROM wf_steps)
+              + (SELECT coalesce(sum(length(payload)), 0) FROM wf_events WHERE step IS NULL)",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n as usize)
+}
+
+/// Why a new step result of `len` bytes cannot be stored, if it cannot.
+fn refuse_result(c: &Connection, step: &str, len: usize) -> Result<Option<String>> {
+    if len > MAX_PAYLOAD {
+        return Ok(Some(format!("step {step}: the result is {len} bytes; the limit is 1 MiB")));
+    }
+    let total = stored_bytes(c)? + len;
+    if total > MAX_TOTAL_RESULTS {
+        return Ok(Some(format!(
+            "step {step}: the instance's step results would reach {total} bytes; the limit is 16 MiB in total"
+        )));
+    }
+    Ok(None)
+}
+
+/// Complete `step` with its failure: the next replay returns `error` to
+/// `run`, which may handle it or propagate it (erroring the instance).
+fn fail_step(c: &Connection, step: &str, error: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO wf_steps(name, kind, done, result, attempts, error) VALUES (?1, 'do', 1, ?2, 1, ?3)
+         ON CONFLICT(name) DO UPDATE SET done = 1, result = ?2, error = ?3, wake_ms = NULL",
+        params![step, failed_result(error), error],
+    )?;
+    set_status(c, "running")?;
+    set_alarm(c, Some(now_ms()))
+}
 
 /// Events an instance keeps before a wait consumes them.
 pub const MAX_PENDING_EVENTS: i64 = 10_000;
@@ -312,6 +380,9 @@ pub async fn event(
             if pending >= MAX_PENDING_EVENTS {
                 return Ok(error(format!("the instance already holds {pending} undelivered events")));
             }
+            if stored_bytes(conn)? + payload.len() > MAX_TOTAL_RESULTS {
+                return Ok(error("the instance's step results and pending events would pass 16 MiB"));
+            }
             in_txn(conn, |c| {
                 c.execute(
                     "INSERT INTO wf_events(type, payload, timestamp_ms) VALUES (?, ?, ?)",
@@ -405,7 +476,23 @@ async fn run(conn: &Connection, node: &Arc<Node>, scope: &Scope, name: &str, cha
     let outcome = app.workflow_run(node, chain, &class, &event, &completed).await;
     let (outcome, wait) = match outcome {
         Ok(o) => o,
-        Err(e) => (engine::RunOutcome::Failed(format!("workflow trapped: {e:#}")), None),
+        Err(e) => {
+            // No instance to run the replay in: no step ran, so try the
+            // replay again with backoff, then give up.
+            let retries = engine::read_alarm(conn)?.map(|(_, r)| r).unwrap_or(0);
+            return in_txn(conn, |c| {
+                if retries >= MAX_REPLAY_RETRIES {
+                    return finish(c, "errored", None, Some(format!("the workflow could not be instantiated: {e:#}")));
+                }
+                tracing::warn!(scope = %scope.display(), retries, "workflow replay could not start: {e:#}");
+                c.execute(
+                    "UPDATE _rcell_alarm SET at_ms = ?, retries = retries + 1 WHERE id = 1",
+                    [now_ms() + 1000 * (1i64 << retries)],
+                )?;
+                Ok(())
+            })
+            .map(|()| Reply::Unit);
+        }
     };
     // A sleep the replay declared as an event wait.
     let wait = match (&outcome, wait) {
@@ -465,8 +552,10 @@ async fn run(conn: &Connection, node: &Arc<Node>, scope: &Scope, name: &str, cha
             }
             engine::RunOutcome::Failed(e) => finish(c, "errored", None, Some(e)),
             engine::RunOutcome::StepDone((step, result)) => {
-                if result.len() > MAX_PAYLOAD {
-                    return finish(c, "errored", None, Some(format!("step {step}: the result exceeds 1 MiB")));
+                // Too large to keep: the step fails for good (running it
+                // again would most likely produce the same result).
+                if let Some(why) = refuse_result(c, &step, result.len())? {
+                    return fail_step(c, &step, &why);
                 }
                 c.execute(
                     "INSERT INTO wf_steps(name, kind, done, result, attempts) VALUES (?, 'do', 1, ?, 1)
@@ -484,12 +573,12 @@ async fn run(conn: &Connection, node: &Arc<Node>, scope: &Scope, name: &str, cha
                 )?;
                 let attempts: u32 = c.query_row("SELECT attempts FROM wf_steps WHERE name = ?", [&f.name], |r| r.get(0))?;
                 if attempts > f.retries.limit {
-                    return finish(
-                        c,
-                        "errored",
-                        None,
-                        Some(format!("step {} failed after {attempts} attempts: {}", f.name, f.error)),
-                    );
+                    // The step's last attempt: `run` gets the error on the
+                    // next replay, and errors the instance only if it
+                    // returns it.
+                    let why = format!("step {} failed after {attempts} attempts: {}", f.name, f.error);
+                    tracing::info!(scope = %scope.display(), step = %f.name, attempts, "workflow step failed for good: {}", f.error);
+                    return fail_step(c, &f.name, &why);
                 }
                 let at = now + backoff_ms(&f.retries, attempts);
                 c.execute("UPDATE wf_steps SET wake_ms = ? WHERE name = ?", params![at, f.name])?;
@@ -527,4 +616,37 @@ fn finish(c: &Connection, status: &str, output: Option<Vec<u8>>, error: Option<S
         params![status, output, error, now_ms()],
     )?;
     set_alarm(c, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_results_are_capped_per_step_and_in_total() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        assert_eq!(refuse_result(&c, "a", MAX_PAYLOAD).unwrap(), None);
+        let one = refuse_result(&c, "a", MAX_PAYLOAD + 1).unwrap().unwrap();
+        assert!(one.contains("step a") && one.contains("1 MiB"), "{one}");
+        // Fifteen 1 MiB results stored, plus a pending event just under 1 MiB.
+        for i in 0..15 {
+            c.execute(
+                "INSERT INTO wf_steps(name, kind, done, result) VALUES (?, 'do', 1, ?)",
+                params![format!("s{i}"), vec![b'x'; MAX_PAYLOAD]],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO wf_events(type, payload, timestamp_ms) VALUES ('t', ?, 0)",
+            [vec![b'x'; MAX_PAYLOAD - 10]],
+        )
+        .unwrap();
+        assert_eq!(stored_bytes(&c).unwrap(), 16 * MAX_PAYLOAD - 10);
+        assert_eq!(refuse_result(&c, "b", 10).unwrap(), None);
+        let total = refuse_result(&c, "b", 11).unwrap().unwrap();
+        assert!(total.contains("16 MiB in total"), "{total}");
+        // A failed step's stored result is marked by a leading 0 byte.
+        assert_eq!(failed_result("boom"), b"\0boom");
+    }
 }

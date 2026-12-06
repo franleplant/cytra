@@ -441,7 +441,9 @@ interface workflow-types {
     complete(list<u8>),
     // A new step completed with this JSON result.
     step-done(tuple<string, list<u8>>),
-    // A new step failed; the host retries it per its policy.
+    // A new step failed; the host retries it per its policy. After the
+    // last retry the step completes with its failure, which the next
+    // replay returns to `run` as an error.
     step-failed(step-failure),
     // Suspend until the deadline (Unix epoch milliseconds).
     sleep(tuple<string, s64>),
@@ -464,6 +466,8 @@ interface workflows {
 // Workflow events (Cloudflare's `step.waitForEvent` and
 // `instance.sendEvent`).
 interface workflow-events {
+  use workflow-types.{retry-policy, run-outcome};
+
   // Deliver an event to an instance. Resolves once the event is durable in
   // the instance's cell (bucket or fleet proof). An event that arrives
   // before the instance waits for its type is kept, and the first matching
@@ -479,6 +483,17 @@ interface workflow-events {
   // "timestamp"}}`; when the deadline passes first, with
   // `{"timeout": "<message>"}`.
   wait-for-event: func(step: string, event-type: string);
+
+  // Called by `run` just before a new step's closure runs. If the replay
+  // traps (a panic, the event deadline, the memory limit) before it
+  // suspends, the trap counts as a failed attempt of `step` under
+  // `retries`, as an error the closure returned would.
+  step-started: func(step: string, retries: retry-policy);
+
+  // End this replay with `outcome` (a step that ran, a sleep, a wait). The
+  // guest exits right after the call, so no code after the step runs in
+  // this replay; the host takes `outcome` in place of `run`'s return value.
+  suspend: func(outcome: run-outcome);
 }
 
 interface workflow-runner {
@@ -488,7 +503,9 @@ interface workflow-runner {
   workflow-classes: func() -> list<string>;
 
   // Replay `class` for one instance. `completed` holds the stored result of
-  // every finished step (an elapsed sleep has an empty result).
+  // every finished step (an elapsed sleep has an empty result). A result
+  // whose first byte is 0 is a step that failed after its last retry; the
+  // rest is the UTF-8 error. Together the results are at most 16 MiB.
   run: func(class: string, event: workflow-event, completed: list<tuple<string, list<u8>>>) -> run-outcome;
 }
 

@@ -13,7 +13,9 @@
 //! handler fail (unsettled messages retry), `slow...` takes 1.5 s, anything
 //! else is acknowledged. A batch holding a `hold...` message takes 600 ms
 //! and is counted in the Sink's `<queue>:in-flight` gauge while it runs,
-//! whose peak is the `<queue>:peak` counter. After `max_retries` a message moves to the
+//! whose peak is the `<queue>:peak` counter. `linger <ms> <ws-url>` holds a
+//! WebSocket to the test's server open while the handler runs, waiting
+//! <ms> on the first attempt. After `max_retries` a message moves to the
 //! dead-letter queue, whose deliveries are recorded and acknowledged.
 use rcell_sdk::prelude::*;
 use rcell_sdk::serde_json::{self, json, Value};
@@ -100,13 +102,19 @@ struct SignupParams {
     name: String,
     /// Sleep this long between the first and second step.
     sleep_ms: u64,
-    /// The `flaky` step fails this many times before it succeeds.
+    /// The `flaky` step panics (traps) this many times first...
+    panic_times: i64,
+    /// ... then fails this many times before it succeeds.
     fail_times: i64,
     /// Retries allowed for the `flaky` step.
     retries: u32,
+    /// A `big` step returns a string this long (0: no such step).
+    big: usize,
+    /// Handle the final error of `flaky` and `big` instead of returning it.
+    catch: bool,
 }
 
-/// create-user -> sleep -> flaky (retried) -> send-email.
+/// create-user -> sleep -> flaky (retried) -> [big] -> send-email.
 pub struct SignupFlow;
 
 impl WorkflowEntrypoint for SignupFlow {
@@ -134,19 +142,44 @@ impl WorkflowEntrypoint for SignupFlow {
                 backoff: Backoff::Constant,
             },
         };
-        let attempts: i64 = step.do_with("flaky", config, || {
+        let mut caught = Vec::new();
+        let flaky = step.do_with("flaky", config, || {
             let n = bump("flaky")?;
-            if n <= p.fail_times {
+            if n <= p.panic_times {
+                panic!("flaky panic {n}");
+            }
+            if n <= p.panic_times + p.fail_times {
                 Err(err!("flaky failure {n}"))
             } else {
                 Ok(n)
             }
-        })?;
+        });
+        let attempts: i64 = match flaky {
+            Ok(n) => n,
+            // A step's final error is a value `run` can handle.
+            Err(e) if p.catch && e.is_step_failure() => {
+                step.do_("fallback", || bump("fallback"))?;
+                caught.push(e.0);
+                -1
+            }
+            Err(e) => return Err(e),
+        };
+        if p.big > 0 {
+            match step.do_("big", || Ok("x".repeat(p.big))) {
+                Ok(s) => drop(s),
+                Err(e) if p.catch && e.is_step_failure() => caught.push(e.0),
+                Err(e) => return Err(e),
+            }
+        }
         step.do_("send-email", || {
             bump("send-email")?;
             Ok(())
         })?;
-        Ok(json!({ "user": user, "flaky_attempts": attempts }))
+        let mut out = json!({ "user": user, "flaky_attempts": attempts });
+        if p.catch {
+            out["caught"] = json!(caught);
+        }
+        Ok(out)
     }
 }
 
@@ -157,6 +190,8 @@ struct ApprovalParams {
     sleep_ms: u64,
     /// How long each wait lasts (default: 60 s).
     timeout_ms: u64,
+    /// Wait once, handling a timeout (with a default payload) in `run`.
+    catch_timeout: bool,
 }
 
 /// start -> sleep -> wait "first" -> between -> wait "second" -> finish.
@@ -177,6 +212,23 @@ impl WorkflowEntrypoint for ApprovalFlow {
         step.do_("start", || bump("start"))?;
         if p.sleep_ms > 0 {
             step.sleep("before-wait", Duration::from_millis(p.sleep_ms))?;
+        }
+        if p.catch_timeout {
+            let first = match step.wait_for_event("first", "vote", timeout) {
+                Ok(ev) => ev.payload,
+                Err(e) => {
+                    // Outside a step on purpose: this counts every replay
+                    // that saw an error here. A wait that suspends the
+                    // replay never returns, so only a real timeout does.
+                    bump(if e.is_timeout() { "caught-timeout" } else { "caught-other" })?;
+                    if !e.is_timeout() {
+                        return Err(e);
+                    }
+                    json!("default")
+                }
+            };
+            step.do_("finish", || bump("finish"))?;
+            return Ok(json!({ "first": first }));
         }
         // A timeout fails the step; `?` errors the instance with it.
         let first = step.wait_for_event("first", "vote", timeout)?;
@@ -286,6 +338,20 @@ impl Worker for App {
             )?;
             if body.starts_with("slow") {
                 std::thread::sleep(Duration::from_millis(1500));
+            }
+            if let Some(rest) = body.strip_prefix("linger ") {
+                // `linger <ms> <ws-url>`: hold a WebSocket to
+                // `<ws-url>/<queue>/<id>` open for as long as this handler
+                // runs (it closes when the instance ends), and on the first
+                // attempt wait <ms> in a host call for a message that never
+                // comes.
+                let (ms, url) = rest.split_once(' ').unwrap_or((rest, ""));
+                let sock = websocket::dial(&format!("{url}/{}/{}", batch.queue, m.id), &[])?;
+                if m.attempts == 1 {
+                    let _ = sock.receive(Duration::from_millis(ms.parse().unwrap_or(0)));
+                }
+                m.ack();
+                continue;
             }
             if batch.queue.ends_with("-dlq") {
                 // Dead letters are only recorded.

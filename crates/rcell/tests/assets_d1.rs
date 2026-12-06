@@ -104,6 +104,10 @@ async fn assets_served_before_the_worker() {
     assert_eq!(r.header("x-served-by"), Some("worker"));
     let r = send("POST", &n, "/style.css", &[], "").await;
     assert_eq!(r.body, "worker: /style.css");
+    // A URL in the query string leaves the route to the worker (it was
+    // once read as an absolute URL for path `/`, serving index.html).
+    let r = send("GET", &n, "/auth/callback?redirect_uri=https://example.com/", &[], "").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "worker: /auth/callback"));
 
     // The worker reaches the assets through the binding.
     let r = send("GET", &n, "/api/asset?path=/style.css", &[], "").await;
@@ -196,6 +200,19 @@ async fn headers_and_redirects_files() {
         assert_eq!((r.status, r.header("location")), (status, Some(to)), "{from}");
         assert_eq!(r.header("x-content-type-options"), None, "{from}: headers apply to assets only");
     }
+    // The request's query string is carried over, as on Cloudflare.
+    for (from, to) in [("/home?ref=mail", "/?ref=mail"), ("/source?a=1&b", "https://example.com/rcell?a=1&b")] {
+        let r = send("GET", &n, from, &[], "").await;
+        assert_eq!(r.header("location"), Some(to), "{from}");
+    }
+    // Captures are encoded again: a decoded `?`, `#` or CR LF stays in the
+    // path (CR LF in a Location or header used to fail the response).
+    for (from, to) in [("/blog/a%3Fb%23c", "/docs/a%3Fb%23c"), ("/blog/a%0D%0Ab", "/docs/a%0D%0Ab")] {
+        let r = send("GET", &n, from, &[], "").await;
+        assert_eq!((r.status, r.header("location")), (302, Some(to)), "{from}");
+    }
+    let r = send("GET", &n, "/docs/a%0D%0Ab", &[NAVIGATE], "").await;
+    assert_eq!((r.status, r.header("x-doc-page")), (200, Some("a%0D%0Ab")));
     // A 200 rule serves another asset under the requested URL.
     let r = send("GET", &n, "/people/ana", &[], "").await;
     assert_eq!((r.status, r.body.as_str()), (200, file("about.html").as_str()));

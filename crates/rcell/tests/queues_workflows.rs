@@ -12,6 +12,7 @@ use rcell::types::{enc, Event, QueueOp, Reply, Scope};
 use rcell::Running;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn app_wasm() -> Vec<u8> {
@@ -248,29 +249,32 @@ async fn queue_redelivers_after_the_owner_crashes() {
     let a = fleet.node("a", fast).await;
     let b = fleet.node("b", fast).await;
 
-    // The send through a makes a the queue's owner; the slow handler is
-    // still running on a when a crashes, so the batch is never settled.
+    // The queue's owner (placement picks it) runs the slow handler and
+    // crashes while it runs, so the batch is never settled.
     assert_eq!(req("POST", &a, "/send/JOBS", "slow-crash").await.0, 202);
     let queue = Scope::Queue { name: "jobs".into() };
-    assert!(a.node.resident().contains(&queue));
+    let owner_id = fleet.owner(&queue).await.unwrap().node;
+    let (owner, other) = if owner_id == "a" { (&a, &b) } else { (&b, &a) };
+    assert!(owner.node.resident().contains(&queue));
     eventually("first delivery started", Duration::from_secs(10), async || {
-        attempts_by_body(&a, "jobs").await.contains_key("slow-crash")
+        attempts_by_body(other, "jobs").await.contains_key("slow-crash")
     })
     .await;
-    a.node.fence("test crash");
+    owner.node.fence("test crash");
 
-    // b takes the queue over once a's lease expires and redelivers the
-    // message when its lease runs out, with the attempt counted.
-    eventually("redelivered by b", Duration::from_secs(40), async || {
-        attempts_by_body(&b, "jobs").await.get("slow-crash") == Some(&vec![1, 2])
+    // The other node takes the queue over once the dead owner's node lease
+    // expires and redelivers the message when its lease runs out, with the
+    // attempt counted.
+    eventually("redelivered by the survivor", Duration::from_secs(40), async || {
+        attempts_by_body(other, "jobs").await.get("slow-crash") == Some(&vec![1, 2])
     })
     .await;
-    assert_eq!(fleet.owner(&queue).await.unwrap().node, "b");
-    eventually("settled on b", Duration::from_secs(10), async || {
-        queue_stats(&b, "jobs").await["messages"] == 0
+    assert_ne!(fleet.owner(&queue).await.unwrap().node, owner_id);
+    eventually("settled on the survivor", Duration::from_secs(10), async || {
+        queue_stats(other, "jobs").await["messages"] == 0
     })
     .await;
-    b.node.shutdown().await;
+    other.node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -317,6 +321,174 @@ async fn queue_never_delivers_twice_across_two_nodes() {
     let queue = Scope::Queue { name: "jobs".into() };
     let (on_a, on_b) = (a.node.resident().contains(&queue), b.node.resident().contains(&queue));
     assert!(on_a ^ on_b, "queue resident on a={on_a} b={on_b}");
+    a.node.shutdown().await;
+    b.node.shutdown().await;
+}
+
+/// A connection's path, when it opened, and when it closed.
+type Span = (String, Instant, Option<Instant>);
+
+/// A WebSocket server that records, for each connection, its path and when
+/// it opened and closed. A `linger` handler holds one open for as long as
+/// it runs, so overlapping spans are overlapping handlers.
+#[derive(Clone)]
+struct Spans {
+    addr: std::net::SocketAddr,
+    spans: Arc<Mutex<Vec<Span>>>,
+}
+
+impl Spans {
+    async fn start() -> Spans {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s = Spans { addr: listener.local_addr().unwrap(), spans: Default::default() };
+        let server = s.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let spans = server.spans.clone();
+                tokio::spawn(async move {
+                    use futures_util::StreamExt;
+                    let path = Arc::new(Mutex::new(String::new()));
+                    let p = path.clone();
+                    let callback = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                                         resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        *p.lock().unwrap() = req.uri().path().to_string();
+                        Ok(resp)
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tcp, callback).await else { return };
+                    let i = {
+                        let mut spans = spans.lock().unwrap();
+                        spans.push((path.lock().unwrap().clone(), Instant::now(), None));
+                        spans.len() - 1
+                    };
+                    while let Some(Ok(m)) = ws.next().await {
+                        if m.is_close() {
+                            break;
+                        }
+                    }
+                    spans.lock().unwrap()[i].2 = Some(Instant::now());
+                });
+            }
+        });
+        s
+    }
+
+    /// Closed spans whose path starts with `prefix`, sorted by opening.
+    fn closed(&self, prefix: &str) -> Vec<(String, Instant, Instant)> {
+        let mut v: Vec<_> = self
+            .spans
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _, _)| p.starts_with(prefix))
+            .filter_map(|(p, open, close)| close.map(|c| (p.clone(), *open, c)))
+            .collect();
+        v.sort_by_key(|s| s.1);
+        v
+    }
+
+    fn open(&self) -> usize {
+        self.spans.lock().unwrap().iter().filter(|s| s.2.is_none()).count()
+    }
+}
+
+/// Fail when two spans overlap.
+fn assert_serial(what: &str, spans: &[(String, Instant, Instant)]) {
+    for w in spans.windows(2) {
+        assert!(
+            w[1].1 >= w[0].2,
+            "{what}: {} opened {:?} before {} closed",
+            w[1].0,
+            w[0].2 - w[1].1,
+            w[0].0
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_lease_is_renewed_while_a_slow_handler_runs() {
+    let server = Spans::start().await;
+    let fleet = qw_fleet().await;
+    // Leases stay hidden for event_timeout + 2 s = 4 s. A `linger` handler
+    // waits 6 s on its first attempt inside a host call (a socket read,
+    // which the event deadline does not cut short), so it outlives its
+    // first lease. A redelivery would dial again with attempt 2.
+    let short = |c: &mut rcell::NodeConfig| c.limits.event_timeout = Duration::from_secs(2);
+    let a = fleet.node("a", short).await;
+    let b = fleet.node("b", short).await;
+    let linger = format!("linger 6000 ws://{}", server.addr);
+
+    assert_eq!(req("POST", &a, "/send/JOBS", &linger).await.0, 202);
+    // `serial` has max_concurrency 1: its second message must wait for the
+    // first batch to settle, not for its first lease to run out.
+    let two = serde_json::to_string(&[&linger, &linger]).unwrap();
+    assert_eq!(req("POST", &b, "/send-batch/SERIAL", &two).await.0, 202);
+
+    // jobs: attempt 1 lingers, attempt 2 acks. serial: the same for each of
+    // its two messages, one batch at a time.
+    eventually("every delivery finished", Duration::from_secs(60), async || {
+        !server.closed("/jobs/").is_empty() && server.closed("/serial/").len() >= 2 && server.open() == 0
+    })
+    .await;
+    for queue in ["jobs", "serial"] {
+        eventually(&format!("{queue} drained"), Duration::from_secs(30), async || {
+            queue_stats(&b, queue).await["messages"] == 0
+        })
+        .await;
+    }
+    eventually("every socket closed", Duration::from_secs(10), async || server.open() == 0).await;
+    // A message is never redelivered while its handler still runs...
+    assert_serial("jobs", &server.closed("/jobs/"));
+    // ... and max_concurrency 1 holds across lease renewals.
+    assert_serial("serial", &server.closed("/serial/"));
+    // While a host call may hold a handler past the event deadline, each
+    // message is delivered once: the handler outlived its first lease
+    // (4 s) and settled under the renewed one. (A host-side deadline on
+    // the whole guest call ends the handler at 2 s instead; it is then
+    // retried, never concurrently, which the checks above cover.)
+    let spans = server.closed("/");
+    if spans.iter().any(|(_, open, close)| *close - *open > Duration::from_secs(4)) {
+        assert_eq!(spans.len(), 3, "{spans:?}");
+    }
+    a.node.shutdown().await;
+    b.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_delivers_messages_sent_before_its_consumer_was_deployed() {
+    // Version 1 produces to `jobs` but nobody consumes it.
+    let full: Value = serde_json::from_str(include_str!("../../../examples/queues-workflows/rcell.json")).unwrap();
+    let mut producer_only = full.clone();
+    producer_only["queues"]["consumers"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|c| c["queue"] != "jobs");
+    let fleet = Fleet::with_wasm(&app_wasm(), producer_only).await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+
+    for body in ["early-1", "early-2"] {
+        assert_eq!(req("POST", &a, "/send/JOBS", body).await.0, 202);
+    }
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(deliveries(&a, "jobs").await.is_empty(), "delivered with no consumer");
+    assert_eq!(queue_stats(&b, "jobs").await["messages"], 2);
+
+    // Version 2 adds the consumer: the waiting messages are delivered
+    // (they were stranded: the queue had cleared its alarm and nothing set
+    // it again).
+    let config: rcell::config::AppConfig = serde_json::from_value(full).unwrap();
+    let v = rcell::deploy::publish(&fleet.bucket, &fleet.engine, config, &app_wasm()).await.unwrap().version;
+    fleet.wait_version(&a, v).await;
+    fleet.wait_version(&b, v).await;
+    eventually("early messages delivered", Duration::from_secs(15), async || {
+        let by_body = attempts_by_body(&a, "jobs").await;
+        by_body.get("early-1") == Some(&vec![1]) && by_body.get("early-2") == Some(&vec![1])
+    })
+    .await;
+    eventually("queue drained", Duration::from_secs(10), async || {
+        queue_stats(&b, "jobs").await["messages"] == 0
+    })
+    .await;
     a.node.shutdown().await;
     b.node.shutdown().await;
 }
@@ -390,6 +562,50 @@ async fn workflow_step_retries_then_errors() {
     assert!(error.contains("flaky") && error.contains("3 attempts"), "{error}");
     assert_eq!(counter(&n, "bad:flaky").await, 3);
     assert_eq!(counter(&n, "bad:send-email").await, 0);
+    n.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_trap_in_a_step_is_a_retried_attempt() {
+    let fleet = qw_fleet().await;
+    let n = fleet.node("a", |_| {}).await;
+    // The step panics twice (a trap), 3 retries allowed: the third attempt
+    // succeeds. A trap used to error the instance at once.
+    wf_create(&n, "p1", serde_json::json!({ "panic_times": 2, "retries": 3 })).await;
+    // Panics every time, 1 retry: the step fails for good after two
+    // attempts, and `run` propagates its error.
+    wf_create(&n, "p2", serde_json::json!({ "panic_times": 100, "retries": 1 })).await;
+
+    eventually("p1 completes", Duration::from_secs(20), async || wf_status(&n, "p1").await["status"] == "complete").await;
+    assert_eq!(wf_status(&n, "p1").await["output"]["flaky_attempts"], 3);
+    assert_eq!(counter(&n, "p1:flaky").await, 3);
+    assert_eq!(counter(&n, "p1:send-email").await, 1);
+
+    eventually("p2 errors", Duration::from_secs(20), async || wf_status(&n, "p2").await["status"] == "errored").await;
+    let error = wf_status(&n, "p2").await["error"].as_str().unwrap().to_string();
+    assert!(error.contains("flaky failed after 2 attempts") && error.contains("trapped"), "{error}");
+    assert_eq!(counter(&n, "p2:flaky").await, 2);
+    n.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_run_handles_a_step_that_failed_for_good() {
+    let fleet = qw_fleet().await;
+    let n = fleet.node("a", |_| {}).await;
+    // `flaky` always fails (1 retry) and `big` returns more than 1 MiB;
+    // `run` catches both errors and completes.
+    let params = serde_json::json!({ "fail_times": 100, "retries": 1, "big": (1 << 20) + 1, "catch": true });
+    wf_create(&n, "c1", params).await;
+    eventually("c1 completes", Duration::from_secs(20), async || wf_status(&n, "c1").await["status"] == "complete").await;
+    let s = wf_status(&n, "c1").await;
+    assert_eq!(s["output"]["flaky_attempts"], -1, "{s}");
+    let caught: Vec<String> = serde_json::from_value(s["output"]["caught"].clone()).unwrap();
+    assert_eq!(caught.len(), 2, "{caught:?}");
+    assert!(caught[0].contains("flaky failed after 2 attempts: flaky failure 2"), "{caught:?}");
+    assert!(caught[1].contains("big") && caught[1].contains("1 MiB"), "{caught:?}");
+    assert_eq!(counter(&n, "c1:flaky").await, 2);
+    assert_eq!(counter(&n, "c1:fallback").await, 1);
+    assert_eq!(counter(&n, "c1:send-email").await, 1);
     n.node.shutdown().await;
 }
 
@@ -570,6 +786,40 @@ async fn workflow_keeps_events_sent_before_the_wait() {
     assert_eq!(s["output"]["second"], "y");
     assert_eq!(counter(&n, "b1:between").await, 1);
     assert_eq!(counter(&n, "b1:finish").await, 1);
+    n.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_suspension_is_never_seen_as_an_error() {
+    let fleet = qw_fleet().await;
+    let n = fleet.node("a", |_| {}).await;
+    // `run` handles every error of its wait. An event arrives: the branch
+    // never runs (the replay that reached the wait used to get an error
+    // from it, a suspension disguised as a failure).
+    approval_create(&n, "s1", serde_json::json!({ "catch_timeout": true })).await;
+    eventually("s1 waiting", Duration::from_secs(10), async || {
+        approval_status(&n, "s1").await["status"] == "waiting"
+    })
+    .await;
+    assert_eq!(vote(&n, "s1", serde_json::json!("yes")).await.0, 200);
+    eventually("s1 complete", Duration::from_secs(15), async || {
+        approval_status(&n, "s1").await["status"] == "complete"
+    })
+    .await;
+    assert_eq!(approval_status(&n, "s1").await["output"]["first"], "yes");
+    assert_eq!(counter(&n, "s1:caught-other").await, 0);
+    assert_eq!(counter(&n, "s1:caught-timeout").await, 0);
+
+    // The timeout is a typed error `run` handles with a default.
+    approval_create(&n, "s2", serde_json::json!({ "catch_timeout": true, "timeout_ms": 1000 })).await;
+    eventually("s2 complete", Duration::from_secs(15), async || {
+        approval_status(&n, "s2").await["status"] == "complete"
+    })
+    .await;
+    assert_eq!(approval_status(&n, "s2").await["output"]["first"], "default");
+    assert_eq!(counter(&n, "s2:caught-other").await, 0);
+    assert!(counter(&n, "s2:caught-timeout").await >= 1);
+    assert_eq!(counter(&n, "s2:finish").await, 1);
     n.node.shutdown().await;
 }
 

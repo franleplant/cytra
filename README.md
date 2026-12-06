@@ -240,7 +240,14 @@ became visible; delayed and retried messages wake the queue through the same
 alarm and `wake/` hints actors use. A message that fails `max_retries + 1`
 deliveries moves to `dead_letter_queue`, or is dropped with a log. A crashed
 owner's leases expire and the new owner redelivers them, with the attempt
-counted; `message.id` is stable across redeliveries.
+counted; `message.id` is stable across redeliveries. A lease hides a batch
+for the event timeout plus 2 s, and the node running the handler renews it
+every third of that while the handler runs, so a handler that a host call
+(an outbound fetch, a socket read) holds past the event timeout is neither
+redelivered concurrently nor dropped from the `max_concurrency` count; a
+lease expires only when nobody renews it. Messages sent to a queue
+that no deployment consumes wait in its cell; when a node loads a deployment
+that adds the consumer, it wakes the queue and they are delivered.
 
 `max_concurrency` (1 to 250) bounds the batches leased to the consumer and
 not yet settled, as on Cloudflare; unset, the bound is Cloudflare's cap of
@@ -274,7 +281,20 @@ rcell_sdk::app!(worker = App, actors = [], workflows = [SignupFlow]);
 finished step returns its stored result without running again; a replay
 runs at most one new step, whose result is durable in the bucket before the
 replay that uses it. Put side effects and anything that must stay stable
-inside steps, and propagate step errors with `?`. Sleeps and retry back-offs
+inside steps. A step call that runs new work (a closure, the start of a
+sleep or a wait) ends the replay there and does not return, so `run` never
+sees a suspension as an error.
+
+Failures follow Cloudflare. A failed attempt of a step (its closure returns
+an error, panics, or the replay hits the event deadline or memory limit
+while the closure runs) is retried under the step's `RetryPolicy`. After the
+last retry the step returns its error to `run` (`e.is_step_failure()`), on
+that replay and every later one; `run` may handle it or propagate it with
+`?`, and only an error `run` returns errors the instance. A step result is
+at most 1 MiB and an instance's results (plus events not yet consumed) at
+most 16 MiB together, since every replay receives all of them; a result over
+either limit fails its step the same way, and `send_event` refuses an event
+that would pass the total. Sleeps and retry back-offs
 store their deadline and arm the instance's alarm, so a waiting instance
 holds no wasm instance and survives failover. `rcell workflows list SIGNUP`
 and `rcell workflows status SIGNUP <id>` inspect instances.
@@ -297,8 +317,9 @@ first. The event and the wait meet in one transaction, so a delivered event
 survives failover and a consumed one is never given to a second wait. A
 waiting instance has status `waiting`, holds no wasm instance, and resumes
 at once when the event arrives (the send kicks it) or when the timeout's
-wake hint fires; a timeout makes `wait_for_event` return an error, which
-`run` may propagate (erroring the instance) or handle. Replays return the
+wake hint fires; a timeout makes `wait_for_event` return an error with
+`e.is_timeout()` true, which `run` may propagate (erroring the instance) or
+handle. Replays return the
 stored event without waiting again.
 
 ## Running a fleet
@@ -328,7 +349,13 @@ applies.
 Cloudflare's syntax. `rcell deploy` parses them, stores the rules in the
 manifest, and refuses an invalid file with its line number. Patterns are
 paths with `:placeholder`s (one segment) and one `*` splat (captured as
-`:splat`); destinations and header values substitute them.
+`:splat`); destinations and header values substitute them. Patterns match
+the percent-decoded path, and a capture is percent-encoded again when it is
+substituted (a splat keeps its `/`), so a captured `%3F`, `%23` or `%0D%0A`
+stays in the path instead of adding a query, a fragment or a header line, and
+a local destination never starts with `//` because of a capture (`/r/*
+/:splat` sends `/r//evil.com` to `/evil.com`). Paths longer than 16 KiB match
+no rule.
 
 ```text
 # _redirects: <from> <to> [status], the first matching line wins
@@ -349,13 +376,17 @@ https://:tenant.example.com/*
 
 Redirects run before the file lookup, even when a file matches. Status 301,
 302 (the default), 303, 307 and 308 answer with the destination as
-`Location` (the request's query string is not appended); 200 serves the asset
+`Location`, carrying the request's query string over unless the destination
+has a query of its own (`/home /` sends `/home?ref=x` to `/?ref=x`), as
+Cloudflare's asset worker does (its documentation does not state this; the
+behaviour is in `workers-shared/asset-worker`, and celld drops the query);
+200 serves the asset
 at a local destination under the original URL, and a missing destination gets
 `not_found_handling`. Every matching `_headers` rule applies, in file order,
 to asset responses (including 304s and not-found fallbacks, matched against
 the requested path), never to redirects or to worker responses. The first
 rule that sets a header replaces its default value, and later ones append to
-it with `, `. Limits follow Cloudflare: 2,000 static and 100 dynamic
+it with `, `, except `Set-Cookie`, which is sent once per value. Limits follow Cloudflare: 2,000 static and 100 dynamic
 redirects, 1,000 characters per redirect line, 100 header rules, 2,000
 characters per header line; each file is at most 100 KiB, and a rule cannot
 change `connection`, `content-length` or `transfer-encoding`. With
@@ -446,8 +477,12 @@ just verify   # specs, tests, a simulation soak, simulator trace conformance, fu
   [queues-workflows example](examples/queues-workflows/src/lib.rs) on
   in-process fleets: send and consume, batching, retries then the
   dead-letter queue, delayed delivery, redelivery after the owner crashes,
-  no double delivery across two nodes; workflow steps and sleeps, step
-  retries then `errored`, failover mid-run without re-running finished
+  no double delivery across two nodes, lease renewal keeping a slow
+  handler from being redelivered concurrently, messages sent before a
+  later deployment added the consumer; workflow steps and sleeps, step
+  retries then `errored`, a trap in a step retried as an attempt, a step
+  that failed for good handled by `run`, a suspension never seen as an
+  error, failover mid-run without re-running finished
   steps, pause, resume and terminate; `wait_for_event` resumed by
   `send_event`, events sent before the wait, a wait timing out, and an
   owner failover between a delivered event and the resume.

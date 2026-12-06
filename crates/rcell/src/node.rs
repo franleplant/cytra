@@ -792,7 +792,7 @@ impl Node {
     }
 
     /// Load `deploy/current.json` when it names a newer version.
-    pub async fn poll_deployment(&self) -> Result<()> {
+    pub async fn poll_deployment(self: &Arc<Self>) -> Result<()> {
         let Some((dep, _)) = self.bucket.get_json::<Deployment>("deploy/current.json").await? else {
             bail!("no deployment in the bucket (run `rcell deploy`)");
         };
@@ -810,7 +810,8 @@ impl Node {
             a.assets = dep.assets.clone().map(Arc::new);
         }
         tracing::info!(version = dep.version, name = %dep.name, classes = ?app.classes, "deployment loaded");
-        *self.app.write().unwrap() = Some(app);
+        let previous = self.app.write().unwrap().replace(app.clone());
+        crate::queue::deployment_loaded(self, previous.as_deref(), &app);
         Ok(())
     }
 

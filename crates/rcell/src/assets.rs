@@ -304,14 +304,33 @@ pub fn not_found_fallback(m: &AssetManifest, handling: NotFoundHandling, path: &
     }
 }
 
+/// A request URL without its query and fragment: (target, query with its
+/// `?`, or empty). The query is split off first, so a `://` inside it never
+/// makes the URL look absolute.
+fn split_query(url: &str) -> (&str, &str) {
+    let url = url.split_once('#').map_or(url, |(u, _)| u);
+    match url.find('?') {
+        Some(i) => (&url[..i], &url[i..]),
+        None => (url, ""),
+    }
+}
+
+/// What follows `http://` or `https://` (any case) when `target` is an
+/// absolute URL; `None` for an origin-form target such as `/a?b`.
+fn strip_scheme(target: &str) -> Option<&str> {
+    ["http://", "https://"].into_iter().find_map(|scheme| {
+        target
+            .get(..scheme.len())
+            .filter(|p| p.eq_ignore_ascii_case(scheme))
+            .map(|_| &target[scheme.len()..])
+    })
+}
+
 /// The host a request names, lowercase and without a port: the URL's own
 /// when it is absolute, otherwise the `Host` header.
 fn request_host(req: &HttpReq) -> Option<String> {
-    let authority = match req.url.find("://") {
-        Some(i) => {
-            let after = &req.url[i + 3..];
-            &after[..after.find(['/', '?', '#']).unwrap_or(after.len())]
-        }
+    let authority = match strip_scheme(split_query(&req.url).0) {
+        Some(after) => &after[..after.find('/').unwrap_or(after.len())],
         None => header(req, "host")?,
     };
     let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
@@ -327,19 +346,15 @@ fn request_host(req: &HttpReq) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-/// The path and query of a request URL, which may be absolute.
+/// The decoded path and the raw query (with its `?`) of a request URL,
+/// which may be absolute (`http://` or `https://`).
 fn split_url(url: &str) -> (String, String) {
-    let rest = match url.find("://") {
-        Some(i) => {
-            let after = &url[i + 3..];
-            after.find('/').map(|j| &after[j..]).unwrap_or("/")
-        }
-        None => url,
+    let (target, query) = split_query(url);
+    let path = match strip_scheme(target) {
+        Some(after) => after.find('/').map(|j| &after[j..]).unwrap_or("/"),
+        None => target,
     };
-    let (path, query) = match rest.split_once('?') {
-        Some((p, q)) => (p, format!("?{q}")),
-        None => (rest, String::new()),
-    };
+    let query = query.to_string();
     let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy().into_owned();
     let path = if decoded.starts_with('/') { decoded } else { format!("/{decoded}") };
     (path, query)
@@ -370,17 +385,37 @@ enum Plan {
     NotFound,
 }
 
+/// A `_redirects` destination with the request's query (`?...`, or empty)
+/// carried over, as Cloudflare does: a destination with a query of its own
+/// keeps it instead. A fragment stays last.
+fn keep_query(location: String, query: &str) -> String {
+    if query.len() <= 1 {
+        return location;
+    }
+    let (before, fragment) = location.split_at(location.find('#').unwrap_or(location.len()));
+    match before.split_once('?') {
+        Some((_, own)) if !own.is_empty() => location,
+        Some((path, _)) => format!("{path}{query}{fragment}"),
+        None => format!("{before}{query}{fragment}"),
+    }
+}
+
 fn plan(cfg: &AssetsConfig, m: &AssetManifest, req: &HttpReq, host: Option<&str>, caller: Caller) -> Plan {
     let (path, query) = split_url(&req.url);
     // `_redirects` runs first, whether or not a file matches the path.
     let (lookup, rewritten) = match rules::redirect(&m.redirects, host, &path) {
-        Some(Redirected::Location { status, location }) => return Plan::Redirect { status, location },
+        Some(Redirected::Location { status, location }) => {
+            return Plan::Redirect { status, location: keep_query(location, &query) }
+        }
         Some(Redirected::Rewrite(to)) => (to, true),
         None => (path, false),
     };
     match resolve(m, cfg.html_handling, &lookup) {
         Resolved::Asset(p) => Plan::Serve { path: p, status: 200 },
-        Resolved::Redirect(to) => Plan::Redirect { status: 307, location: format!("{to}{query}") },
+        Resolved::Redirect(to) => Plan::Redirect {
+            status: 307,
+            location: format!("{}{query}", rules::encode_local_path(&to)),
+        },
         Resolved::NotFound => {
             // With a worker, a public miss falls back only for a browser
             // navigation; everything else goes to the worker (Cloudflare's
@@ -618,14 +653,47 @@ mod tests {
         };
         let req = |url: &str| HttpReq { method: "GET".into(), url: url.into(), headers: vec![], body: vec![] };
         let p = |url: &str| plan(&cfg, &m, &req(url), None, Caller::Public);
-        // A redirect wins although /about.html exists.
-        assert_eq!(p("/about?x=1"), Plan::Redirect { status: 301, location: "/index.html".into() });
+        // A redirect wins although /about.html exists, and keeps the
+        // request's query (Cloudflare's asset worker does).
+        assert_eq!(p("/about?x=1"), Plan::Redirect { status: 301, location: "/index.html?x=1".into() });
+        assert_eq!(p("/about"), Plan::Redirect { status: 301, location: "/index.html".into() });
         // A 200 rewrite goes through html_handling to the file.
         assert_eq!(p("/u/ana"), Plan::Serve { path: "/people/ana.html".into(), status: 200 });
         // A rewrite to a missing asset gets the not-found page.
         assert_eq!(p("/gone/x"), Plan::Serve { path: "/404.html".into(), status: 404 });
         // No rule: the usual routing (a non-navigation miss is the worker's).
         assert_eq!(p("/nope"), Plan::Pass);
+    }
+
+    #[test]
+    fn redirects_keep_the_query_unless_the_destination_has_one() {
+        let k = |l: &str, q: &str| keep_query(l.to_string(), q);
+        assert_eq!(k("/new", "?a=1"), "/new?a=1");
+        assert_eq!(k("/new", ""), "/new");
+        assert_eq!(k("/new", "?"), "/new");
+        assert_eq!(k("/new?b=2", "?a=1"), "/new?b=2");
+        assert_eq!(k("/new?", "?a=1"), "/new?a=1");
+        assert_eq!(k("/new#top", "?a=1"), "/new?a=1#top");
+        assert_eq!(k("/new?b=2#top", "?a=1"), "/new?b=2#top");
+        assert_eq!(k("https://example.com/x", "?a=1"), "https://example.com/x?a=1");
+    }
+
+    #[test]
+    fn html_handling_locations_are_encoded() {
+        let m = manifest(&["/a b.html", "/caf\u{e9}/index.html", "/x\r\ny.html"]);
+        let cfg = AssetsConfig {
+            directory: "public".into(),
+            binding: None,
+            not_found_handling: NotFoundHandling::None,
+            html_handling: HtmlHandling::AutoTrailingSlash,
+            run_worker_first: false,
+        };
+        let req = |url: &str| HttpReq { method: "GET".into(), url: url.into(), headers: vec![], body: vec![] };
+        let p = |url: &str| plan(&cfg, &m, &req(url), None, Caller::Public);
+        assert_eq!(p("/a%20b.html?q=1"), Plan::Redirect { status: 307, location: "/a%20b?q=1".into() });
+        assert_eq!(p("/caf%C3%A9"), Plan::Redirect { status: 307, location: "/caf%C3%A9/".into() });
+        // A decoded CR LF never reaches the Location raw.
+        assert_eq!(p("/x%0D%0Ay.html"), Plan::Redirect { status: 307, location: "/x%0D%0Ay".into() });
     }
 
     #[test]
@@ -640,6 +708,37 @@ mod tests {
         assert_eq!(request_host(&req("https://a.example/x", Some("b.example"))).as_deref(), Some("a.example"));
         assert_eq!(request_host(&req("http://[::1]:80/", None)).as_deref(), Some("::1"));
         assert_eq!(request_host(&req("/x", None)), None);
+        // A URL in the query does not make the request URL absolute.
+        let q = req("/auth/callback?redirect_uri=https://evil.example/", Some("app.example"));
+        assert_eq!(request_host(&q).as_deref(), Some("app.example"));
+        assert_eq!(request_host(&req("HTTPS://A.example/x", None)).as_deref(), Some("a.example"));
+        assert_eq!(request_host(&req("/x://y.example/", Some("h.example"))).as_deref(), Some("h.example"));
+    }
+
+    #[test]
+    fn a_url_in_the_query_keeps_the_worker_route() {
+        assert_eq!(
+            split_url("/auth/callback?redirect_uri=https://example.com/"),
+            ("/auth/callback".into(), "?redirect_uri=https://example.com/".into())
+        );
+        assert_eq!(split_url("/a://b/c"), ("/a://b/c".into(), String::new()));
+        assert_eq!(split_url("/p#frag://x"), ("/p".into(), String::new()));
+        // The request goes to the worker, not to index.html.
+        let m = manifest(&["/index.html"]);
+        let cfg = AssetsConfig {
+            directory: "public".into(),
+            binding: None,
+            not_found_handling: NotFoundHandling::SinglePageApplication,
+            html_handling: HtmlHandling::AutoTrailingSlash,
+            run_worker_first: false,
+        };
+        let req = HttpReq {
+            method: "GET".into(),
+            url: "/auth/callback?redirect_uri=https://example.com/".into(),
+            headers: vec![],
+            body: vec![],
+        };
+        assert_eq!(plan(&cfg, &m, &req, None, Caller::Public), Plan::Pass);
     }
 
     #[test]

@@ -12,9 +12,20 @@
 //!   200 serves the asset at the local path `to` under the original URL.
 //! - `_headers`: a pattern line, then indented `Name: value` lines that add
 //!   a header and `! Name` lines that remove one. Every matching rule
-//!   applies, in order; a header set by several rules is joined with `, `.
+//!   applies, in order; a header set by several rules is joined with `, `,
+//!   except `Set-Cookie`, which is repeated.
+//!
+//! Patterns match the percent-decoded path. A capture is percent-encoded
+//! again when it is substituted (`/` kept as the path separator), so a
+//! value can never add a query, a fragment or a control character to a
+//! destination or a header, and a local destination never starts with
+//! `//` because of a capture. Matching compiles each
+//! pattern to an anchored regular expression, which runs in time linear in
+//! the path, and paths longer than [`MAX_MATCH_PATH`] match no rule.
 
 use anyhow::{anyhow, bail, Context, Result};
+use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -27,6 +38,39 @@ pub const MAX_HEADER_LINE: usize = 2_000;
 pub const MAX_STATIC_REDIRECTS: usize = 2_000;
 pub const MAX_DYNAMIC_REDIRECTS: usize = 100;
 pub const MAX_REDIRECT_LINE: usize = 1_000;
+/// Requests whose path (or host) is longer than this match no rule
+/// (Cloudflare's URL limit is 16 KiB).
+pub const MAX_MATCH_PATH: usize = 16 * 1024;
+
+/// What a substituted capture (and a path placed in a `Location`)
+/// percent-encodes: controls, space, the characters that end a path (`?`,
+/// `#`) or start an escape (`%`), the backslash browsers read as `/`, the
+/// other characters a URL path may not hold raw, and every non-ASCII byte.
+/// `/` is kept as the path separator.
+pub const PATH_ENCODE: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+/// `path` percent-encoded for a `Location`, with any run of leading
+/// slashes collapsed to one: `//host` would name another origin.
+pub fn encode_local_path(path: &str) -> String {
+    let encoded: String = utf8_percent_encode(path, PATH_ENCODE).collect();
+    match encoded.strip_prefix("//") {
+        Some(_) => format!("/{}", encoded.trim_start_matches('/')),
+        None => encoded,
+    }
+}
 
 /// Headers a rule may not touch: the transport owns them.
 const PROTECTED: &[&str] = &["connection", "content-length", "transfer-encoding"];
@@ -40,13 +84,23 @@ enum Token {
 
 /// A compiled URL pattern. It is stored as its source text and compiled
 /// again when a deployment record is read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Pattern {
     source: String,
     host: Option<Vec<Token>>,
     path: Vec<Token>,
+    host_re: Option<Regex>,
+    path_re: Regex,
 }
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl Eq for Pattern {}
 
 impl TryFrom<String> for Pattern {
     type Error = anyhow::Error;
@@ -88,7 +142,10 @@ impl Pattern {
         if path.contains(['?', '#']) {
             bail!("a pattern cannot hold a query or a fragment");
         }
-        Ok(Pattern { source: source.to_string(), host, path: tokens(path, &mut names)? })
+        let path = tokens(path, &mut names)?;
+        let host_re = host.as_deref().map(|h| compile(h, '.')).transpose()?;
+        let path_re = compile(&path, '/')?;
+        Ok(Pattern { source: source.to_string(), host, path, host_re, path_re })
     }
 
     pub fn source(&self) -> &str {
@@ -102,18 +159,49 @@ impl Pattern {
 
     /// The captures when `host` (lowercase, no port) and `path` (decoded)
     /// match.
+    /// Paths and hosts longer than [`MAX_MATCH_PATH`] never match.
     pub fn matches(&self, host: Option<&str>, path: &str) -> Option<Captures> {
-        let mut caps = Vec::new();
-        if let Some(h) = &self.host {
-            if !match_tokens(h, host?, '.', &mut caps) {
-                return None;
-            }
-        }
-        if !match_tokens(&self.path, path, '/', &mut caps) {
+        if path.len() > MAX_MATCH_PATH {
             return None;
         }
-        Some(caps.into_iter().collect())
+        let mut caps = Captures::new();
+        if let Some(re) = &self.host_re {
+            let host = host.filter(|h| h.len() <= MAX_MATCH_PATH)?;
+            collect(re, host, &mut caps)?;
+        }
+        collect(&self.path_re, path, &mut caps)?;
+        Some(caps)
     }
+}
+
+/// An anchored expression for `tokens`: a placeholder takes one or more
+/// characters other than `delim`, a splat takes any, both greedily (the
+/// longest capture the rest of the pattern allows, as a backtracking
+/// matcher would choose).
+fn compile(tokens: &[Token], delim: char) -> Result<Regex> {
+    let mut re = String::from("(?s)^");
+    let delim = regex::escape(&delim.to_string());
+    for t in tokens {
+        match t {
+            Token::Lit(l) => re.push_str(&regex::escape(l)),
+            Token::Param(n) => re.push_str(&format!("(?P<{n}>[^{delim}]+)")),
+            Token::Splat => re.push_str("(?P<splat>.*)"),
+        }
+    }
+    re.push('$');
+    Regex::new(&re).context("compiling the pattern")
+}
+
+/// Match `s` against `re` and add its named captures to `caps`. Only the
+/// captures of a successful match are copied.
+fn collect(re: &Regex, s: &str, caps: &mut Captures) -> Option<()> {
+    let m = re.captures(s)?;
+    for name in re.capture_names().flatten() {
+        if let Some(v) = m.name(name) {
+            caps.insert(name.to_string(), v.as_str().to_string());
+        }
+    }
+    Some(())
 }
 
 fn is_name_start(c: char) -> bool {
@@ -163,31 +251,9 @@ fn tokens(s: &str, names: &mut Vec<String>) -> Result<Vec<Token>> {
     Ok(out)
 }
 
-/// Backtracking match: a placeholder takes one or more characters other
-/// than `delim`, a splat takes any, both as many as the rest allows.
-fn match_tokens(tokens: &[Token], s: &str, delim: char, caps: &mut Vec<(String, String)>) -> bool {
-    let Some((first, rest)) = tokens.split_first() else { return s.is_empty() };
-    let (name, min, max) = match first {
-        Token::Lit(l) => {
-            return s.strip_prefix(l.as_str()).is_some_and(|r| match_tokens(rest, r, delim, caps));
-        }
-        Token::Param(n) => (n.as_str(), 1, s.find(delim).unwrap_or(s.len())),
-        Token::Splat => ("splat", 0, s.len()),
-    };
-    for end in (min..=max).rev() {
-        if !s.is_char_boundary(end) {
-            continue;
-        }
-        caps.push((name.to_string(), s[..end].to_string()));
-        if match_tokens(rest, &s[end..], delim, caps) {
-            return true;
-        }
-        caps.pop();
-    }
-    false
-}
-
-/// Replace each `:name` in `template` by its capture; unknown names stay.
+/// Replace each `:name` in `template` by its capture, percent-encoded with
+/// [`PATH_ENCODE`] (captures come from the decoded path); unknown names
+/// stay.
 pub fn substitute(template: &str, caps: &Captures) -> String {
     let mut out = String::with_capacity(template.len());
     let mut chars = template.chars().peekable();
@@ -202,7 +268,7 @@ pub fn substitute(template: &str, caps: &Captures) -> String {
             chars.next();
         }
         match caps.get(&name) {
-            Some(v) => out.push_str(v),
+            Some(v) => out.extend(utf8_percent_encode(v, PATH_ENCODE)),
             None => {
                 out.push(':');
                 out.push_str(&name);
@@ -265,6 +331,9 @@ fn parse_redirect(line: &str) -> Result<RedirectRule> {
     if line.len() > MAX_REDIRECT_LINE {
         bail!("the line is longer than {MAX_REDIRECT_LINE} characters");
     }
+    if line.chars().any(|c| c.is_control() && c != '\t') {
+        bail!("the line holds a control character");
+    }
     let parts: Vec<&str> = line.split_whitespace().collect();
     let (from, to, status) = match parts[..] {
         [from, to] => (from, to, 302),
@@ -296,16 +365,24 @@ fn is_http_url(s: &str) -> bool {
     })
 }
 
-/// The first rule matching `path`, applied.
+/// The first rule matching `path` (decoded), applied. A rewrite's path is
+/// decoded again for the lookup; a `Location` keeps the encoded captures,
+/// and a local destination never starts with `//` because of a capture.
 pub fn redirect(rules: &[RedirectRule], host: Option<&str>, path: &str) -> Option<Redirected> {
     rules.iter().find_map(|r| {
         let caps = r.from.matches(host, path)?;
         let to = substitute(&r.to, &caps);
         Some(if r.status == 200 {
             let end = to.find(['?', '#']).unwrap_or(to.len());
-            Redirected::Rewrite(to[..end].to_string())
+            let decoded = percent_encoding::percent_decode_str(&to[..end]).decode_utf8_lossy();
+            Redirected::Rewrite(decoded.into_owned())
         } else {
-            Redirected::Location { status: r.status, location: to }
+            let location = if r.to.starts_with('/') && !r.to.starts_with("//") && to.starts_with("//") {
+                format!("/{}", to.trim_start_matches('/'))
+            } else {
+                to
+            };
+            Redirected::Location { status: r.status, location }
         })
     })
 }
@@ -389,7 +466,7 @@ fn header_name(name: &str) -> Result<String> {
 
 /// Apply every rule matching the request (`host`, decoded `path`) to a
 /// response's headers. The first rule that sets a header replaces the
-/// default value; later ones append to it.
+/// default value; later ones append to it (`Set-Cookie` is repeated).
 pub fn apply_headers(rules: &[HeaderRule], host: Option<&str>, path: &str, headers: &mut Vec<(String, String)>) {
     let mut touched: Vec<String> = Vec::new();
     for rule in rules {
@@ -408,7 +485,13 @@ pub fn apply_headers(rules: &[HeaderRule], host: Option<&str>, path: &str, heade
                         touched.push(name.clone());
                         headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
                     }
-                    match headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                    // Set-Cookie cannot be folded into one comma-joined
+                    // value (RFC 9110 section 5.3): each is its own line.
+                    let existing = match name.as_str() {
+                        "set-cookie" => None,
+                        _ => headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)),
+                    };
+                    match existing {
                         Some((_, v)) => {
                             v.push_str(", ");
                             v.push_str(&value);
@@ -467,11 +550,70 @@ mod tests {
     }
 
     #[test]
+    fn matching_a_long_path_is_linear() {
+        // The full set of dynamic rules against a path near the cap, five
+        // times. A backtracking matcher copying each candidate prefix
+        // spent about 1.4 s (10 GB of copies) on this.
+        let text: String = (0..MAX_DYNAMIC_REDIRECTS).map(|i| format!("/*/download{i} /x\n")).collect();
+        let rules = parse_redirects(&text).unwrap();
+        let long = format!("/{}", "a/".repeat(7 * 1024));
+        assert!(long.len() <= MAX_MATCH_PATH);
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            assert!(redirect(&rules, None, &long).is_none());
+        }
+        let p = Pattern::parse("/files/*/download", true).unwrap();
+        let multi = Pattern::parse("/:a-:b-:c-:d/*/x", true).unwrap();
+        let dashes = format!("/{}", "-".repeat(8 * 1024));
+        assert!(multi.matches(None, &dashes).is_none());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        // A match still captures, and over-long paths match nothing.
+        let ok = format!("/files/{}/download", "x".repeat(1000));
+        assert_eq!(p.matches(None, &ok).unwrap()["splat"].len(), 1000);
+        let over = format!("/files/{}/download", "x".repeat(MAX_MATCH_PATH));
+        assert!(p.matches(None, &over).is_none());
+    }
+
+    #[test]
     fn substitution() {
         let c: Captures = [("splat".to_string(), "a/b".to_string()), ("id".to_string(), "7".to_string())].into();
         assert_eq!(substitute("/new/:splat?u=:id", &c), "/new/a/b?u=7");
         assert_eq!(substitute("/x/:unknown/:", &c), "/x/:unknown/:");
         assert_eq!(substitute("https://h.example/:id", &c), "https://h.example/7");
+    }
+
+    #[test]
+    fn captures_are_encoded_on_substitution() {
+        let rules = parse_redirects("/r/* /:splat 302\n/u/:id /people/:id 301\n/p/* /pages/:splat 200\n").unwrap();
+        let loc = |p: &str| match redirect(&rules, None, p) {
+            Some(Redirected::Location { location, .. }) => location,
+            other => panic!("{p}: {other:?}"),
+        };
+        // `/r/%2Fevil.com` decodes to `/r//evil.com`: no protocol-relative
+        // Location (an open redirect).
+        assert_eq!(loc("/r//evil.com"), "/evil.com");
+        assert_eq!(loc("/r///evil.com/x"), "/evil.com/x");
+        assert_eq!(loc("/r/\\evil.com"), "/%5Cevil.com");
+        // `%3F`, `%23` and CR LF in a capture stay inside the path.
+        assert_eq!(loc("/r/a?b=1#c"), "/a%3Fb=1%23c");
+        assert_eq!(loc("/u/x\r\nSet-Cookie: a=b"), "/people/x%0D%0ASet-Cookie:%20a=b");
+        assert_eq!(loc("/r/caf\u{e9}/%41"), "/caf%C3%A9/%2541");
+        // A splat keeps its `/` separators.
+        assert_eq!(loc("/r/a/b/c"), "/a/b/c");
+        // A rewrite looks up the decoded path, with no query cut out of it.
+        assert_eq!(redirect(&rules, None, "/p/a?b#c"), Some(Redirected::Rewrite("/pages/a?b#c".into())));
+        // Header values substitute the encoded capture: no CR LF.
+        let h = parse_headers("/h/*\n  X-Path: :splat\n").unwrap();
+        let mut out = Vec::new();
+        apply_headers(&h, None, "/h/a\r\nx: y", &mut out);
+        assert_eq!(out, pairs(&[("x-path", "a%0D%0Ax:%20y")]));
+        // A destination the author wrote with `//` is theirs to keep.
+        let own = parse_redirects("/cdn/* //cdn.example/:splat 301\n").unwrap();
+        assert_eq!(
+            redirect(&own, None, "/cdn/a.js"),
+            Some(Redirected::Location { status: 301, location: "//cdn.example/a.js".into() })
+        );
+        assert_eq!(encode_local_path("//evil.com/a b"), "/evil.com/a%20b");
     }
 
     #[test]
@@ -510,6 +652,7 @@ mod tests {
             ("a /b", "start with"),
             ("https://h.example/a /b", "absolute URL"),
             ("/a/*/* /b", "one splat"),
+            ("/a /b\u{1}", "control character"),
         ] {
             let e = format!("{:#}", parse_redirects(&format!("# x\n{bad}\n")).unwrap_err());
             assert!(e.contains("line 2") && e.contains(why), "{bad}: {e}");
@@ -558,6 +701,16 @@ mod tests {
         assert_eq!(get(&h, "x-user").as_deref(), Some("7"));
         assert_eq!(get(&h, "link").as_deref(), Some("</a.css>; rel=preload, </b.js>; rel=preload"));
         assert_eq!(get(&h, "cache-control").as_deref(), Some("public, max-age=0, must-revalidate"));
+
+        // Set-Cookie is repeated, never joined with `, `; a rule that sets
+        // it first still replaces the defaults.
+        let cookies = parse_headers("/*\n  Set-Cookie: a=1; Path=/\n/c\n  Set-Cookie: b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT\n").unwrap();
+        let mut h = pairs(&[("set-cookie", "old=1")]);
+        apply_headers(&cookies, None, "/c", &mut h);
+        assert_eq!(
+            h,
+            pairs(&[("set-cookie", "a=1; Path=/"), ("set-cookie", "b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT")])
+        );
 
         let host = parse_headers("https://:s.example.com/*\n  X-Site: :s\n").unwrap();
         let mut h = Vec::new();

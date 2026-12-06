@@ -17,9 +17,14 @@
 //!   unsettled at once (Cloudflare's cap, 250, when unset); while that many
 //!   are in flight the alarm waits for a settle or the first lease expiry.
 //! - **At least once, never concurrently.** A leased message stays hidden
-//!   for the event timeout plus a margin, and the guest cannot run longer
-//!   than the event timeout, so a lease that expires (owner crash, lost
-//!   settle) is redelivered only after the first handler is gone. Leasing
+//!   for the event deadline plus a margin ([`lease_visibility`]), and the
+//!   node running the handler renews the lease (`Renew`) every third of
+//!   that while the handler runs, even when a host call (an outbound
+//!   fetch, a socket read) holds it past the deadline. A lease expires only
+//!   when nobody renews it (the handler's node crashed, or the queue was
+//!   unreachable for a whole lease), so a redelivery does not overlap a
+//!   handler that is still running, and an unexpired lease keeps its
+//!   `max_concurrency` slot. Leasing
 //!   runs inside the queue cell, which has one owner fleet-wide; a new owner
 //!   restores the leases from the bucket and redelivers when they expire.
 
@@ -51,8 +56,20 @@ pub const MAX_MESSAGE_BYTES: usize = 128_000;
 pub const MAX_BATCH_MESSAGES: usize = 100;
 pub const MAX_BATCH_BYTES: usize = 256_000;
 
-/// Extra time a lease outlives the event timeout (clock skew, settle trip).
-const LEASE_MARGIN: Duration = Duration::from_secs(2);
+/// Extra time a lease outlives the event deadline (clock skew, the settle
+/// trip).
+pub const LEASE_MARGIN: Duration = Duration::from_secs(2);
+
+/// How long a leased batch stays hidden: the event deadline
+/// (`Limits::event_timeout`, the time the engine allows one guest call)
+/// plus [`LEASE_MARGIN`]. This is the one place lease visibility is
+/// derived; a deadline change moves it with it. While the handler is still
+/// running, its delivery task renews the lease every third of this
+/// ([`spawn_delivery`]), so a handler held up in a host call longer than
+/// the deadline is not redelivered concurrently.
+pub fn lease_visibility(limits: &crate::engine::Limits) -> Duration {
+    limits.event_timeout + LEASE_MARGIN
+}
 
 /// A message handed to the consumer.
 #[derive(Debug, Clone)]
@@ -219,6 +236,29 @@ pub async fn event(
             })?;
             Ok(Reply::Unit)
         }
+        Event::Queue { op: QueueOp::Renew { lease } } => {
+            // Only a lease that has not expired is extended: an expired one
+            // has freed its `max_concurrency` slot (and may be leased again
+            // under a new id), so reviving it could exceed the bound.
+            let now = now_ms();
+            let until = now + lease_visibility(&app.limits).as_millis() as i64;
+            let renewed = in_txn(conn, |c| {
+                let n = c.execute(
+                    "UPDATE q_messages SET visible_ms = max(visible_ms, ?) WHERE lease = ? AND visible_ms > ?",
+                    params![until, lease, now],
+                )?;
+                if n > 0 {
+                    let cons = consumer.clone().unwrap_or_else(|| fallback_consumer(name));
+                    set_alarm(c, next_wake(c, &cons, now)?)?;
+                }
+                Ok(n)
+            })?;
+            Ok(if renewed > 0 {
+                Reply::Unit
+            } else {
+                Reply::Error { message: format!("lease {lease} is settled or expired") }
+            })
+        }
         Event::Queue { op: QueueOp::Stats } => {
             let now = now_ms();
             let mut stmt = conn.prepare(
@@ -247,13 +287,22 @@ pub async fn event(
         }
         Event::Alarm => {
             let now = now_ms();
-            match engine::read_alarm(conn)? {
-                Some((at, _)) if at <= now => {}
+            match (engine::read_alarm(conn)?, &consumer) {
+                (Some((at, _)), _) if at <= now => {}
+                // Nothing scheduled, and a consumer: the kick a deployment
+                // that adds the consumer sends ([`deployment_loaded`]).
+                // Schedule the messages that waited for it; a due batch
+                // kicks the queue again once this is durable.
+                (None, Some(cons)) => {
+                    set_alarm(conn, next_wake(conn, cons, now)?)?;
+                    return Ok(Reply::Unit);
+                }
                 // Not due, or gone: a stale hint (the cell reconciles hints).
                 _ => return Ok(Reply::Unit),
             }
             let Some(cons) = consumer else {
-                // Nobody consumes this queue: messages wait for a consumer.
+                // Nobody consumes this queue: messages wait for a consumer,
+                // and the deployment that adds one wakes the queue.
                 set_alarm(conn, None)?;
                 return Ok(Reply::Unit);
             };
@@ -269,7 +318,7 @@ pub async fn event(
                 rows
             };
             dead_letter(node, &cons, &exhausted, &chain).await?;
-            let visibility = app.limits.event_timeout + LEASE_MARGIN;
+            let visibility = lease_visibility(&app.limits);
             let delivery = in_txn(conn, |c| {
                 for (id, _, _) in &exhausted {
                     c.execute("DELETE FROM q_messages WHERE id = ?", [id])?;
@@ -324,6 +373,19 @@ pub async fn event(
     }
 }
 
+/// After a node loads deployment `app`: wake every queue that `app`
+/// consumes and `previous` (the deployment the node ran before, if any) did
+/// not. A queue without a consumer holds its messages with no alarm set;
+/// the kick makes it schedule them for the new consumer.
+pub fn deployment_loaded(node: &Arc<Node>, previous: Option<&crate::engine::LoadedApp>, app: &crate::engine::LoadedApp) {
+    for c in &app.config.queues.consumers {
+        if previous.is_some_and(|p| p.config.queue_consumer(&c.queue).is_some()) {
+            continue;
+        }
+        node.kick(Scope::Queue { name: c.queue.clone() });
+    }
+}
+
 /// Send exhausted messages to the consumer's dead-letter queue (durable
 /// there before the caller deletes them here), or drop them with a log.
 async fn dead_letter(
@@ -365,13 +427,38 @@ async fn dead_letter(
     }
 }
 
+/// Renew the lease of a batch whose handler is still running, every
+/// `every`, until aborted or the queue refuses (settled or expired).
+async fn renew_lease(node: Arc<Node>, queue: String, lease: String, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        let op = QueueOp::Renew { lease: lease.clone() };
+        match node.dispatch(Scope::Queue { name: queue.clone() }, Event::Queue { op }, vec![]).await {
+            Ok(Reply::Unit) => {}
+            Ok(other) => {
+                tracing::warn!(queue = %queue, "lease renewal refused: {other:?}");
+                return;
+            }
+            // Try again at the next tick; the lease may still be alive.
+            Err(e) => tracing::warn!(queue = %queue, "lease renewal failed: {e:#}"),
+        }
+    }
+}
+
 /// Hand a leased batch to the consumer on this node, then settle it with
-/// the queue cell, wherever that cell lives by then.
+/// the queue cell, wherever that cell lives by then. While the handler
+/// runs, the lease is renewed every third of its visibility.
 pub fn spawn_delivery(node: &Arc<Node>, d: Delivery) {
     let node = node.clone();
     node.rt.clone().spawn(async move {
         let outcome = match node.app() {
-            Some(app) => app.queue_batch(&node, &d.queue, &d.messages).await,
+            Some(app) => {
+                let every = lease_visibility(&app.limits) / 3;
+                let renewal = node.rt.spawn(renew_lease(node.clone(), d.queue.clone(), d.lease.clone(), every));
+                let outcome = app.queue_batch(&node, &d.queue, &d.messages).await;
+                renewal.abort();
+                outcome
+            }
             None => Err(anyhow!("no deployment loaded")),
         };
         let mut given = match outcome {
