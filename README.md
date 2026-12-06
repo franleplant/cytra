@@ -183,7 +183,7 @@ The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 | Queues | `Queue::new("BINDING").send(body, opts)` / `send_batch`, acknowledged once durable; `Worker::queue(batch)` consumes with per-message `ack`/`retry`, batching, delays, retries and a dead-letter queue; at least once, each queue is a replicated cell |
 | Workflows | `WorkflowEntrypoint::run(event, step)` with durable `step.do_`, `do_with` (retries, backoff), `sleep`, `sleep_until`, `wait_for_event`; `Workflow::new("BINDING").create/get`, `status`, `pause`, `resume`, `terminate`, `send_event`; each instance is a replicated cell, replayed on resume |
 | Other | `var()`, outbound `fetch()`, `log::*`, `now_ms()` |
-| Limits | 128 MB memory per instance; 30 s per event without progress, including time spent waiting in host calls (a streamed body resets it on progress); buffered bodies and buffered `fetch` responses up to 100 MB, streamed bodies unlimited; application SQL: one statement per call, 10 s per statement, 100,000 rows and 64 MB per result, no transaction control, ATTACH, temporary tables, pragmas outside an allowlist, or `_rcell_`/`_litestream_` tables; re-entrant calls run on a second instance of the actor (shared storage, not in-memory fields), nested up to 4 deep |
+| Limits | 128 MB memory per instance; 30 s per event without progress, including time spent waiting in host calls (a streamed body resets it on progress); buffered bodies and buffered `fetch` responses up to 100 MB, streamed bodies unlimited; application SQL: one statement per call, 10 s per statement, 100,000 rows and 64 MB per result, no transaction control, ATTACH, temporary tables, virtual tables other than FTS3/4/5 and R-Tree, pragmas outside an allowlist, or `_rcell_`/`_litestream_` tables; re-entrant calls run on a second instance of the actor (shared storage, not in-memory fields), nested up to 4 deep |
 
 Application config is `rcell.json`, the analogue of `wrangler.json`:
 
@@ -417,6 +417,12 @@ depend on clocks. `--deny-private-egress` refuses application requests to
 loopback, private, link-local and cloud-metadata addresses. The default
 router (`app!(actors = [..])`) exposes every actor class at
 `/<class>/<name>/...`; bring your own `Worker` to restrict it.
+
+**Upgrading.** Peer requests are signed over a nonce and the destination
+since this release, and nodes refuse unsigned or differently signed peer
+requests (accepting the old form would reopen replays). Upgrade a fleet
+from an earlier version by stopping every node, then starting them on the
+new version; later releases keep the wire format or say so here.
 
 Node options for the protocol (`rcell node --help`): followers per cell
 epoch (`--followers`, default 1; 0 is the bucket proof only), the chain size

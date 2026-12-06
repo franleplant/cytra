@@ -829,9 +829,21 @@ impl Node {
     async fn scan_alarms(self: &Arc<Self>, in_flight: &mut Arc<Mutex<HashSet<String>>>) -> Result<()> {
         let now = now_ms();
         for (key, _) in self.bucket.list("wake/").await? {
-            // `wake/<cell>/<at>` (and the older `wake/<cell>@<at>`).
+            // `wake/<cell>/<at>`. A hint in the older `wake/<cell>@<at>` form
+            // is rewritten once into the new layout (cells reconcile only
+            // their own directory).
             let rest = key.trim_start_matches("wake/");
-            let Some((scope_enc, at)) = rest.rsplit_once('/').or_else(|| rest.rsplit_once('@')) else { continue };
+            let (scope_enc, at) = match rest.rsplit_once('/') {
+                Some(p) => p,
+                None => {
+                    let Some((enc_scope, at)) = rest.rsplit_once('@') else { continue };
+                    let new = format!("wake/{enc_scope}/{at}");
+                    if self.bucket.put(&new, "migrated").await.is_ok() {
+                        let _ = self.bucket.delete(&key).await;
+                    }
+                    continue;
+                }
+            };
             let Ok(at) = at.parse::<i64>() else { continue };
             if at > now {
                 continue;

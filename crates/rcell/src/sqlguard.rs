@@ -51,6 +51,9 @@ const PRAGMAS: &[&str] = &[
     "freelist_count",
 ];
 
+/// Virtual table modules application SQL may use.
+const VTABLE_MODULES: &[&str] = &["fts3", "fts4", "fts5", "rtree"];
+
 /// Tables only the host may touch.
 pub fn reserved(table: &str) -> bool {
     let t = table.to_ascii_lowercase();
@@ -63,7 +66,11 @@ pub fn authorize(ctx: AuthContext<'_>) -> Authorization {
     let denied = match ctx.action {
         Transaction { .. } | Savepoint { .. } | Attach { .. } | Detach { .. } => true,
         CreateTempIndex { .. } | CreateTempTable { .. } | CreateTempTrigger { .. } | CreateTempView { .. } => true,
-        CreateVtable { .. } | DropVtable { .. } => true,
+        // Full-text search and R-Tree, as Cloudflare D1 and Durable Object
+        // SQLite offer; no other virtual table module.
+        CreateVtable { table_name, module_name } | DropVtable { table_name, module_name } => {
+            reserved(table_name) || !VTABLE_MODULES.contains(&module_name.to_ascii_lowercase().as_str())
+        }
         Function { function_name } => function_name.eq_ignore_ascii_case("load_extension"),
         Pragma { pragma_name, .. } => !PRAGMAS.contains(&pragma_name.to_ascii_lowercase().as_str()),
         Read { table_name, .. }
@@ -111,7 +118,8 @@ pub fn explain(e: rusqlite::Error) -> String {
     if m.contains("not authorized") {
         format!(
             "{m}: application SQL cannot use BEGIN, COMMIT, ROLLBACK, SAVEPOINT, ATTACH, DETACH, \
-             temporary or virtual tables, load_extension(), pragmas outside the allowlist, or the \
+             temporary tables, virtual tables other than fts3/fts4/fts5/rtree, load_extension(), \
+             pragmas outside the allowlist, or the \
              host's _rcell_ and _litestream_ tables"
         )
     } else if m.contains("interrupted") {
@@ -169,6 +177,12 @@ mod tests {
             assert!(run(&c, sql).is_err(), "{sql} was allowed");
         }
         assert!(run(&c, "SELECT * FROM t").is_ok());
+        // Full-text search works; other virtual table modules do not.
+        assert!(run(&c, "CREATE VIRTUAL TABLE docs USING fts5(body)").is_ok());
+        assert!(run(&c, "INSERT INTO docs(body) VALUES ('hello world')").is_ok());
+        assert!(run(&c, "SELECT * FROM docs WHERE docs MATCH 'hello'").is_ok());
+        assert!(run(&c, "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1)").is_ok());
+        assert!(run(&c, "CREATE VIRTUAL TABLE z USING dbstat").is_err());
         assert!(run(&c, "PRAGMA table_info(t)").is_ok());
         // The host's own statements are not guarded.
         assert!(c.execute("INSERT INTO _rcell_kv VALUES (1)", []).is_ok());

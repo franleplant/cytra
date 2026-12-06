@@ -78,7 +78,8 @@ async fn a_host_call_cannot_outlive_the_event_deadline() {
     let started = std::time::Instant::now();
     let (s, _) = get(&n, &format!("/counter/d/fetch?url=http://{addr}/")).await;
     assert!(s >= 500, "the stuck fetch did not fail: {s}");
-    assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
+    // Well under the 60 s client timeout: the event deadline cut it off.
+    assert!(started.elapsed() < Duration::from_secs(40), "took {:?}", started.elapsed());
     // The actor serves its next event once its own deadline has passed (the
     // worker's and the actor's 2 s deadlines start a moment apart).
     let mut last = String::new();

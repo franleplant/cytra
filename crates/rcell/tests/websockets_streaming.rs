@@ -310,7 +310,21 @@ async fn websocket_send_waits_for_the_output_gate() {
     // The message handler writes, then broadcasts. The write cannot be
     // proven durable, so the broadcast must never leave the node.
     send(&mut alice, "secret").await;
-    silent(&mut alice, Duration::from_secs(2)).await;
+    // No message may arrive; the connection may be closed (1011: the actor
+    // could not acknowledge the message), which reveals nothing.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, alice.next()).await {
+        match frame {
+            Ok(tokio_tungstenite::tungstenite::Message::Close(f)) => {
+                assert_eq!(f.map(|f| u16::from(f.code)), Some(1011));
+                break;
+            }
+            Ok(tokio_tungstenite::tungstenite::Message::Text(t)) => panic!("the broadcast left the node: {t}"),
+            Ok(tokio_tungstenite::tungstenite::Message::Binary(b)) => panic!("the broadcast left the node: {b:?}"),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
     assert!(!a.node.resident().contains(&scope), "a fenced cell stops");
     a.node.shutdown().await;
 }

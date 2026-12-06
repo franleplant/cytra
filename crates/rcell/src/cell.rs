@@ -1240,10 +1240,10 @@ async fn publish_wake(bucket: crate::bucket::Bucket, scope: Scope, epoch: u64, a
     // One directory per cell: listing a cell's hints lists only them
     // (object_store lists whole path segments).
     let base = format!("wake/{}/", enc(&scope.key()));
-    let mut existing = bucket.list(&base).await?;
-    // Hints in the older `wake/<cell>@<at>` form are this cell's too: the
-    // `wake/` scan still fires them, so they must be reconciled (deleted).
-    existing.extend(bucket.list(&format!("wake/{}@", enc(&scope.key()))).await?);
+    // Hints in the older `wake/<cell>@<at>` form are rewritten into this
+    // layout by the node's `wake/` scan (node.rs scan_alarms), so this list
+    // stays one directory.
+    let existing = bucket.list(&base).await?;
     let want = alarm.map(|at| format!("{base}{at}"));
     if let Some(w) = &want {
         if !existing.iter().any(|(k, _)| k == w) {
