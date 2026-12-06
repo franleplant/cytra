@@ -654,7 +654,7 @@ async fn dev(path: PathBuf, port: u16, host: std::net::IpAddr, s3_port: u16, cle
     .await?;
     eprintln!("\n  rcell dev: {}  ->  http://{}\n", cfg.name, running.public_addr);
     eprintln!("  local S3:  http://{s3_addr} (bucket rcell-dev, data in {})", state.join("s3").display());
-    eprintln!("  internal:  http://{}/state\n", running.internal_addr);
+    eprintln!("  internal:  http://{} (signed requests only; `rcell diagnose` reads /state)\n", running.internal_addr);
     dev_migrate(&running.node, &cfg, &file).await;
 
     // 4. Rebuild and redeploy on change (sources, assets, migrations).

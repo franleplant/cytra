@@ -107,6 +107,11 @@ pub struct Node {
     /// For streamed bodies (peer dispatch, streaming fetch): no total
     /// timeout, only connect and per-read ones.
     pub http_stream: reqwest::Client,
+    /// Application requests (`fetch`, streamed fetch): with
+    /// `deny_private_egress`, they cannot reach private addresses, redirects
+    /// included (see `egress`).
+    pub app_http: reqwest::Client,
+    pub app_http_stream: reqwest::Client,
     pub engine: Arc<Engine>,
     pub asset_cache: crate::assets::AssetCache,
     /// WebSocket connections this node holds as the edge.
@@ -202,8 +207,11 @@ impl Node {
         // old session).
         let etag = bucket.put_json(&lease_key(&cfg.node_id), &lease).await?;
         let (shutdown_tx, _) = watch::channel(false);
+        let (app_http, app_http_stream) = crate::egress::app_clients(cfg.deny_private_egress)?;
         let node = Arc::new(Node {
             session,
+            app_http,
+            app_http_stream,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()?,

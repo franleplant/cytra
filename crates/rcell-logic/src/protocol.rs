@@ -174,7 +174,11 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
         if !held.is_empty() {
             // Fail closed: frames beyond the bucket that do not continue it
             // mean bucket objects are missing.
-            let Some((f, frag)) = held.iter().filter(|(_, g)| g.base <= end).max_by_key(|(_, g)| g.end) else {
+            let best = held.iter().filter(|(_, g)| g.base <= end).max_by_key(|(_, g)| g.end);
+            let longest = held.iter().map(|(_, g)| g.end).max().unwrap_or(end);
+            // A fragment that does not continue the bucket and reaches past
+            // every one that does holds frames no upload can place.
+            let Some((f, frag)) = best.filter(|(_, g)| g.end >= longest) else {
                 bail!("epoch {}: followers hold frames that do not continue the bucket (it ends at {end}): objects are missing", owed.epoch);
             };
             env.recover(f, owed.epoch, *frag, end).await?;

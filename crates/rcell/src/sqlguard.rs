@@ -19,8 +19,11 @@ pub const MAX_ROWS: usize = 100_000;
 pub const MAX_RESULT_BYTES: usize = 64 << 20;
 /// Largest string or blob a value may hold.
 pub const MAX_VALUE_BYTES: i32 = 16 << 20;
-/// Longest SQL text.
-pub const MAX_SQL_BYTES: i32 = 100_000;
+/// Longest SQL text of one application statement (checked by the caller:
+/// a connection-wide `SQLITE_LIMIT_SQL_LENGTH` would also bound a whole
+/// multi-statement batch, since SQLite checks the full remaining text on
+/// each prepare).
+pub const MAX_SQL_BYTES: usize = 100_000;
 
 /// Pragmas application SQL may use (as Cloudflare D1, an allowlist).
 const PRAGMAS: &[&str] = &[
@@ -84,7 +87,6 @@ pub fn authorize(ctx: AuthContext<'_>) -> Authorization {
 /// Connection limits for every cell database connection.
 pub fn configure(conn: &Connection) {
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES);
-    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES);
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
 }
 

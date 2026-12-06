@@ -11,7 +11,7 @@
 //! | `deploy/current.json` | the active deployment |
 //! | `deploy-blobs/<sha256>.wasm` | component binaries, content addressed |
 //! | `deploy-assets/<sha256>` | static asset bodies, content addressed |
-//! | `wake/<scope>@<at_ms>` | alarm hints (SQLite holds the truth) |
+//! | `wake/<scope>/<at_ms>` | alarm hints (SQLite holds the truth; older `wake/<scope>@<at_ms>` hints are still read) |
 //! | `cron/<hash>/<occurrence>` | once-per-occurrence cron claims |
 //! | `probe/…` | storage self-test objects |
 //! | `r2/<binding>/<key>` | application objects for R2-style bindings |

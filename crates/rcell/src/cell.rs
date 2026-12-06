@@ -524,6 +524,7 @@ pub(crate) struct Hydration {
     /// 0 running, 1 complete, 2 failed (restarted by `background`).
     state: Arc<std::sync::atomic::AtomicU8>,
     cancel: Arc<AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Hydration {
@@ -531,11 +532,19 @@ impl Hydration {
         let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (st, c) = (state.clone(), cancel.clone());
-        tokio::task::spawn_blocking(move || {
+        let task = tokio::task::spawn_blocking(move || {
             let r = hydrate(&name, &path, &c);
             st.store(if r { 1 } else { 2 }, Ordering::SeqCst);
         });
-        Hydration { state, cancel }
+        Hydration { state, cancel, task: Some(task) }
+    }
+
+    /// Cancel the fill and wait until it no longer touches the VFS.
+    async fn stop(mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
     }
 }
 
@@ -1041,8 +1050,10 @@ impl ActiveCell {
             // activation reports them (`stale_clients`).
             node.ws.close_clients(&self.scope, 1001, "actor stopped");
         }
-        // Stop the background fill before the VFS goes away.
-        self.hydrated = None;
+        // Stop the background fill (and wait for it) before the VFS goes away.
+        if let Some(h) = self.hydrated.take() {
+            h.stop().await;
+        }
         if release && !self.fenced {
             // Collect superseded epochs while the cell still owns its record
             // (an intermittently active cell would otherwise never reach the
@@ -1211,7 +1222,10 @@ async fn publish_wake(bucket: crate::bucket::Bucket, scope: Scope, epoch: u64, a
     // One directory per cell: listing a cell's hints lists only them
     // (object_store lists whole path segments).
     let base = format!("wake/{}/", enc(&scope.key()));
-    let existing = bucket.list(&base).await?;
+    let mut existing = bucket.list(&base).await?;
+    // Hints in the older `wake/<cell>@<at>` form are this cell's too: the
+    // `wake/` scan still fires them, so they must be reconciled (deleted).
+    existing.extend(bucket.list(&format!("wake/{}@", enc(&scope.key()))).await?);
     let want = alarm.map(|at| format!("{base}{at}"));
     if let Some(w) = &want {
         if !existing.iter().any(|(k, _)| k == w) {
