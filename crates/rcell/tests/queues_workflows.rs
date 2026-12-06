@@ -249,29 +249,32 @@ async fn queue_redelivers_after_the_owner_crashes() {
     let a = fleet.node("a", fast).await;
     let b = fleet.node("b", fast).await;
 
-    // The send through a makes a the queue's owner; the slow handler is
-    // still running on a when a crashes, so the batch is never settled.
+    // The queue's owner (placement picks it) runs the slow handler and
+    // crashes while it runs, so the batch is never settled.
     assert_eq!(req("POST", &a, "/send/JOBS", "slow-crash").await.0, 202);
     let queue = Scope::Queue { name: "jobs".into() };
-    assert!(a.node.resident().contains(&queue));
+    let owner_id = fleet.owner(&queue).await.unwrap().node;
+    let (owner, other) = if owner_id == "a" { (&a, &b) } else { (&b, &a) };
+    assert!(owner.node.resident().contains(&queue));
     eventually("first delivery started", Duration::from_secs(10), async || {
-        attempts_by_body(&a, "jobs").await.contains_key("slow-crash")
+        attempts_by_body(other, "jobs").await.contains_key("slow-crash")
     })
     .await;
-    a.node.fence("test crash");
+    owner.node.fence("test crash");
 
-    // b takes the queue over once a's lease expires and redelivers the
-    // message when its lease runs out, with the attempt counted.
-    eventually("redelivered by b", Duration::from_secs(40), async || {
-        attempts_by_body(&b, "jobs").await.get("slow-crash") == Some(&vec![1, 2])
+    // The other node takes the queue over once the dead owner's node lease
+    // expires and redelivers the message when its lease runs out, with the
+    // attempt counted.
+    eventually("redelivered by the survivor", Duration::from_secs(40), async || {
+        attempts_by_body(other, "jobs").await.get("slow-crash") == Some(&vec![1, 2])
     })
     .await;
-    assert_eq!(fleet.owner(&queue).await.unwrap().node, "b");
-    eventually("settled on b", Duration::from_secs(10), async || {
-        queue_stats(&b, "jobs").await["messages"] == 0
+    assert_ne!(fleet.owner(&queue).await.unwrap().node, owner_id);
+    eventually("settled on the survivor", Duration::from_secs(10), async || {
+        queue_stats(other, "jobs").await["messages"] == 0
     })
     .await;
-    b.node.shutdown().await;
+    other.node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
