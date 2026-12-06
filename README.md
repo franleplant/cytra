@@ -172,7 +172,7 @@ The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 | Worker | stateless entry point for every public request; `scheduled` for cron |
 | Actors | `fetch`, typed `call` RPC, `alarm`; one instance per id fleet-wide, events run one at a time |
 | Storage | per-actor SQLite (`storage::sql`), a key/value API in the same database, one alarm |
-| Transactions | each event is one transaction: `Err` or a trap rolls back every write |
+| Transactions | an event runs in one transaction until it calls out: every outbound call (another actor, KV, R2, D1, queues, workflows, `fetch`, WebSockets) is an output point that commits and proves the writes so far, as Cloudflare's output gate does; `Err` or a trap rolls back the writes since the last output point |
 | KV | `Kv::new("BINDING")`; each namespace is itself a replicated cell |
 | R2 | `Bucket::new("BINDING")`; objects stored directly in the fleet bucket |
 | D1 | `D1::new("DB").prepare(sql).bind(params![..]).all()/first()/run()`, `batch(..)` (one transaction), `exec(sql)`; each database is a replicated cell with one owner, reads never upload |
@@ -183,7 +183,7 @@ The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 | Queues | `Queue::new("BINDING").send(body, opts)` / `send_batch`, acknowledged once durable; `Worker::queue(batch)` consumes with per-message `ack`/`retry`, batching, delays, retries and a dead-letter queue; at least once, each queue is a replicated cell |
 | Workflows | `WorkflowEntrypoint::run(event, step)` with durable `step.do_`, `do_with` (retries, backoff), `sleep`, `sleep_until`, `wait_for_event`; `Workflow::new("BINDING").create/get`, `status`, `pause`, `resume`, `terminate`, `send_event`; each instance is a replicated cell, replayed on resume |
 | Other | `var()`, outbound `fetch()`, `log::*`, `now_ms()` |
-| Limits | 128 MB memory per instance, 30 s per event (a streamed body resets it on progress), buffered bodies up to 100 MB, streamed bodies unlimited, re-entrant call cycles refused |
+| Limits | 128 MB memory per instance; 30 s per event without progress, including time spent waiting in host calls (a streamed body resets it on progress); buffered bodies and buffered `fetch` responses up to 100 MB, streamed bodies unlimited; application SQL: one statement per call, 10 s per statement, 100,000 rows and 64 MB per result, no transaction control, ATTACH, temporary tables, pragmas outside an allowlist, or `_rcell_`/`_litestream_` tables; re-entrant calls run on a second instance of the actor (shared storage, not in-memory fields), nested up to 4 deep |
 
 Application config is `rcell.json`, the analogue of `wrangler.json`:
 
@@ -378,6 +378,15 @@ Keep the internal listener on a private network: peer requests carry an HMAC
 bundled S3 server, then `kill -9`s the owner of an actor and shows the other
 node take it over with every acknowledged write intact.
 
+Reads are served from the owner's resident state: a deposed owner (its
+lease lapsed, another node took over) stops serving at its own lease expiry,
+and a takeover waits a 1 s guard band past it, so stale reads are bounded by
+the lease and the nodes' clock disagreement. Acknowledged writes never
+depend on clocks. `--deny-private-egress` refuses application requests to
+loopback, private, link-local and cloud-metadata addresses. The default
+router (`app!(actors = [..])`) exposes every actor class at
+`/<class>/<name>/...`; bring your own `Worker` to restrict it.
+
 Node options for the protocol (`rcell node --help`): followers per cell
 epoch (`--followers`, default 1; 0 is the bucket proof only), the chain size
 above which a restore is paged, how often a cell snapshots itself, the epoch
@@ -395,7 +404,11 @@ just verify   # specs, tests, a simulation soak, simulator trace conformance, fu
 - `crates/rcell-sim`: deterministic simulation of the protocol code over
   thousands of seeded adversarial schedules, with every deliberately broken
   variant required to be caught.
-- `crates/rcell/tests/protocol.rs`: fleet durability through a bucket outage
+- `crates/rcell/tests/hardening.rs`: alarms retried after an outbound call
+  and a failure, unproven KV writes refused, the SQL guard, host-call
+  deadlines.
+- `crates/rcell/tests/protocol.rs`: fleet durability through an owner's
+  upload outage
   and an owner crash, a dead follower replaced, epoch GC, paged restore,
   placement, shedding, rebalancing, and spec traces of a fleet run checked
   with `everystate conform`.

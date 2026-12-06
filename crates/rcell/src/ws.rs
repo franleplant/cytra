@@ -45,8 +45,14 @@ pub struct OutFrame {
     pub out: WsOut,
 }
 
+/// Frames queued for one client before the connection is dropped (a client
+/// that stops reading must not grow the node's memory without bound).
+const CONN_QUEUE: usize = 1024;
+/// A peer sender with nothing to send for this long exits.
+const PEER_IDLE: Duration = Duration::from_secs(60);
+
 struct EdgeConn {
-    tx: mpsc::UnboundedSender<WsOut>,
+    tx: mpsc::Sender<WsOut>,
     /// The actor that accepted the connection, once known.
     scope: Option<Scope>,
     /// Set when the close did not come from the client (the actor closed
@@ -61,7 +67,7 @@ struct EdgeConn {
 /// actor sends meanwhile wait in `rx`.
 pub struct Pending {
     pub offer: WsOffer,
-    rx: mpsc::UnboundedReceiver<WsOut>,
+    rx: mpsc::Receiver<WsOut>,
     closed_here: Arc<AtomicBool>,
 }
 
@@ -89,7 +95,7 @@ impl WsHub {
 
     fn register(&self, edge: WsEdge, client_of: Option<Scope>) -> Pending {
         let conn = uuid::Uuid::new_v4().simple().to_string();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(CONN_QUEUE);
         let closed_here = Arc::new(AtomicBool::new(false));
         self.conns.lock().unwrap().insert(
             conn.clone(),
@@ -127,7 +133,7 @@ impl WsHub {
         let conns = self.conns.lock().unwrap();
         for c in conns.values().filter(|c| c.client && c.scope.as_ref() == Some(scope)) {
             c.closed_here.store(true, Ordering::SeqCst);
-            let _ = c.tx.send(WsOut::Close {
+            let _ = c.tx.try_send(WsOut::Close {
                 code,
                 reason: reason.to_string(),
             });
@@ -157,12 +163,23 @@ impl WsHub {
 
     /// Queue a frame for a connection this node holds.
     pub fn deliver_local(&self, conn: &str, out: WsOut) -> bool {
-        let conns = self.conns.lock().unwrap();
+        let mut conns = self.conns.lock().unwrap();
         let Some(c) = conns.get(conn) else { return false };
         if matches!(out, WsOut::Close { .. }) {
             c.closed_here.store(true, Ordering::SeqCst);
         }
-        c.tx.send(out).is_ok()
+        match c.tx.try_send(out) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // The client stopped reading: drop the connection (its socket
+                // closes when the queue's last sender goes) and tell the
+                // actor, as for any lost connection.
+                tracing::warn!(conn, "websocket client is not reading: closing it");
+                conns.remove(conn);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -179,7 +196,7 @@ impl WsHub {
         let mut bound = Vec::new();
         for (conn, c) in drained {
             c.closed_here.store(true, Ordering::SeqCst);
-            let _ = c.tx.send(WsOut::Close {
+            let _ = c.tx.try_send(WsOut::Close {
                 code,
                 reason: reason.to_string(),
             });
@@ -279,7 +296,23 @@ impl Node {
     /// One ordered sender per edge node: batches go out one request at a
     /// time, coalescing whatever queued up meanwhile.
     async fn peer_sender(self: Arc<Self>, edge: WsEdge, mut rx: mpsc::UnboundedReceiver<PeerBatch>) {
-        while let Some(first) = rx.recv().await {
+        loop {
+            let first = match tokio::time::timeout(PEER_IDLE, rx.recv()).await {
+                Ok(Some(b)) => b,
+                Ok(None) => return,
+                Err(_) => {
+                    // Idle: leave the map (unless a batch raced in), so edges
+                    // that went away do not keep a task each.
+                    let mut peers = self.ws.peers.lock().unwrap();
+                    if let Ok(b) = rx.try_recv() {
+                        drop(peers);
+                        b
+                    } else {
+                        peers.remove(&edge);
+                        return;
+                    }
+                }
+            };
             let mut batches = vec![first];
             while let Ok(b) = rx.try_recv() {
                 batches.push(b);
@@ -461,8 +494,18 @@ pub(crate) async fn serve<S, K, M>(
                     Ok(Reply::Error { message }) => {
                         tracing::debug!(scope = %scope.display(), "websocket message handler failed: {message}")
                     }
+                    Ok(Reply::Http { resp }) if resp.status == 503 => {
+                        close_unreliable(&node, &conn, &scope, "the actor could not acknowledge a message");
+                        break;
+                    }
                     Ok(_) => {}
-                    Err(e) => tracing::warn!(scope = %scope.display(), "websocket message not delivered: {e:#}"),
+                    Err(e) => {
+                        // The message is lost: close instead of carrying on
+                        // with a gap the actor cannot see.
+                        tracing::warn!(scope = %scope.display(), "websocket message not delivered: {e:#}");
+                        close_unreliable(&node, &conn, &scope, "a message could not be delivered");
+                        break;
+                    }
                 }
             }
             close
@@ -513,3 +556,14 @@ pub(crate) async fn serve<S, K, M>(
     }
 }
 
+/// Close a client connection whose message stream has a gap (1011).
+fn close_unreliable(node: &Node, conn: &str, scope: &Scope, why: &str) {
+    tracing::debug!(scope = %scope.display(), conn, "{why}: closing the websocket");
+    node.ws.deliver_local(
+        conn,
+        WsOut::Close {
+            code: 1011,
+            reason: why.to_string(),
+        },
+    );
+}

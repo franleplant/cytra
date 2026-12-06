@@ -56,6 +56,8 @@ pub struct NodeConfig {
     /// Fault injection for tests: while set, this node's LTX uploads fail
     /// (a bucket outage seen from one node).
     pub fail_uploads: Option<Arc<AtomicBool>>,
+    /// Refuse application requests to private addresses (see `egress`).
+    pub deny_private_egress: bool,
 }
 
 impl NodeConfig {
@@ -79,6 +81,7 @@ impl NodeConfig {
             rebalance: true,
             trace_dir: None,
             fail_uploads: None,
+            deny_private_egress: false,
         }
     }
 }
@@ -749,6 +752,7 @@ impl Node {
     async fn tick_loop(self: Arc<Self>) {
         let mut shutdown = self.shutdown_rx();
         let mut cron_from = now_ms();
+        let mut last_claim_gc = 0i64;
         let mut alarms_in_flight: Arc<Mutex<HashSet<String>>> = Default::default();
         loop {
             tokio::select! {
@@ -776,6 +780,14 @@ impl Node {
                 tracing::warn!("cron: {e:#}");
             }
             cron_from = now;
+            // Claims only guard against a second run of the same occurrence;
+            // a day later nobody can race for it.
+            if now - last_claim_gc >= 600_000 {
+                last_claim_gc = now;
+                if let Err(e) = self.gc_cron_claims(now - 86_400_000).await {
+                    tracing::debug!("cron claim GC: {e:#}");
+                }
+            }
         }
     }
 
@@ -808,7 +820,9 @@ impl Node {
     async fn scan_alarms(self: &Arc<Self>, in_flight: &mut Arc<Mutex<HashSet<String>>>) -> Result<()> {
         let now = now_ms();
         for (key, _) in self.bucket.list("wake/").await? {
-            let Some((scope_enc, at)) = key.trim_start_matches("wake/").rsplit_once('@') else { continue };
+            // `wake/<cell>/<at>` (and the older `wake/<cell>@<at>`).
+            let rest = key.trim_start_matches("wake/");
+            let Some((scope_enc, at)) = rest.rsplit_once('/').or_else(|| rest.rsplit_once('@')) else { continue };
             let Ok(at) = at.parse::<i64>() else { continue };
             if at > now {
                 continue;
@@ -828,6 +842,17 @@ impl Node {
                 }
                 set.lock().unwrap().remove(&k);
             });
+        }
+        Ok(())
+    }
+
+    /// Delete cron claims for occurrences before `before` (Unix ms).
+    async fn gc_cron_claims(&self, before: i64) -> Result<()> {
+        for (key, _) in self.bucket.list("cron/").await? {
+            let at = key.rsplit('/').next().and_then(|a| a.parse::<i64>().ok());
+            if at.is_some_and(|at| at < before) {
+                self.bucket.delete(&key).await?;
+            }
         }
         Ok(())
     }

@@ -102,7 +102,7 @@ every state the run reached.
   the simulator's full knowledge of the bucket, every step's `own`,
   `prefix` (or `bucket`) and `acked` are logged.
 - `tests/protocol.rs::fleet_traces_conform_to_the_specs` runs a two-node
-  fleet in trace mode (`NodeConfig::trace_dir`), with a bucket outage at an
+  fleet in trace mode (`NodeConfig::trace_dir`), with an upload outage at an
   owner, fleet-acknowledged writes, a crash and a takeover, and checks every
   cell's trace against both specs. In trace mode the nodes serialize their
   protocol requests on one lock, so the file order is the bucket's order.
@@ -136,13 +136,23 @@ Conformance found four disagreements between the code and the fleet spec:
 `cargo test --workspace` also runs real wasm components on in-process
 fleets: single ownership under concurrent writes, failover after a crash,
 a fenced owner never acknowledging, idle eviction and restore, fleet
-durability through a bucket outage and an owner crash, epoch GC bounding
+durability through an owner's upload outage and its crash, epoch GC bounding
 the bucket, paged restore serving before hydration, re-entrant calls on
 one node and across nodes, placement, shedding and rebalancing, plus the
 platform surface (KV, R2, D1, queues, workflows, WebSockets, streams,
 static assets, cron, alarms).
 
 ## What is not covered
+
+- A full bucket outage: the fleet proof keeps acknowledging while one
+  node's uploads fail (peer calls use cached addresses), but no node can
+  renew its lease without the bucket, so after the lease TTL every node
+  fences itself, as in celld.
+- Follower disks are assumed durable (frames and seal marks are fsynced);
+  recovery seals every follower that answers and takes the longest
+  fragment, which tolerates one follower losing its disk but not all.
+- Reads by a deposed owner are bounded by its lease (plus a 1 s guard
+  band at takeover), not by the protocol.
 
 - The models grant a linearizable store and atomic listings. Real S3 is
   strongly consistent for objects and listings, but a chain build is
