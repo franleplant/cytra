@@ -58,13 +58,6 @@ async fn recv(ws: &mut Ws) -> String {
     }
 }
 
-/// Assert that no message arrives for `d`.
-async fn silent(ws: &mut Ws, d: Duration) {
-    if let Ok(m) = tokio::time::timeout(d, ws.next()).await {
-        panic!("expected silence, got {m:?}");
-    }
-}
-
 async fn json(n: &Running, path: &str) -> serde_json::Value {
     let (s, body) = get(n, path).await;
     assert_eq!(s, 200, "{body}");
