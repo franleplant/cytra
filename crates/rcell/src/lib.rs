@@ -16,6 +16,7 @@ pub mod cell;
 pub mod config;
 pub mod d1;
 pub mod deploy;
+pub mod egress;
 pub mod engine;
 pub mod follower;
 pub mod node;

@@ -88,7 +88,7 @@ async fn wf_create(n: &Running, id: &str, params: Value) {
 }
 
 fn has_wake_hint(hints: &[String], scope: &Scope) -> bool {
-    let prefix = format!("wake/{}@", enc(&scope.key()));
+    let prefix = format!("wake/{}/", enc(&scope.key()));
     hints.iter().any(|h| h.starts_with(&prefix))
 }
 

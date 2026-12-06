@@ -1088,6 +1088,7 @@ impl rcell::app::env::Host for HostState {
         self.output_point().await?;
         let node = self.node()?;
         let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
+        crate::egress::check(&node, &req.url).await?;
         let mut rb = node.http.request(method, &req.url);
         for (k, v) in &req.headers {
             rb = rb.header(k, v);
@@ -1099,7 +1100,19 @@ impl rcell::app::env::Host for HostState {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
-        let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        // Buffered responses are bounded (stream::fetch streams larger ones).
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            if body.len() + chunk.len() > body::MAX_BUFFERED {
+                return Err(format!(
+                    "the response is larger than {} bytes; use stream::fetch for large bodies",
+                    body::MAX_BUFFERED
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(HttpResponse { status, headers, body })
     }
 
@@ -1554,6 +1567,7 @@ impl rcell::app::streams::Host for HostState {
             None => None,
         };
         let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
+        crate::egress::check(&node, &req.url).await?;
         let mut rb = node.http_stream.request(method, &req.url);
         for (k, v) in &req.headers {
             rb = rb.header(k, v);
@@ -1622,6 +1636,7 @@ impl rcell::app::websocket_client::Host for HostState {
         attachment: Option<Vec<u8>>,
     ) -> Result<String, String> {
         check_ws_meta(&tags, attachment.as_deref())?;
+        crate::egress::check(&*self.node()?, &url).await?;
         if self.conn.is_none() {
             return Err("connect is only available inside an actor; a worker uses dial".into());
         }
@@ -1662,6 +1677,7 @@ impl rcell::app::websocket_client::Host for HostState {
             return Err("an actor dials with connect: its connection is held by the owner node and messages arrive as events".into());
         }
         let node = self.node()?;
+        crate::egress::check(&node, &url).await?;
         let socket = crate::ws_client::dial(&node, &url, &headers).await?;
         self.touch();
         let s = crate::ws_client::ClientSocket::new(socket, node.rt.clone());

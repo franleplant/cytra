@@ -217,6 +217,10 @@ struct ProtocolArgs {
     /// Write spec traces of every protocol step here (everystate conform).
     #[arg(long, env = "RCELL_TRACE_DIR")]
     trace_dir: Option<PathBuf>,
+    /// Refuse application fetches and WebSocket dials to private addresses
+    /// (loopback, RFC 1918, link-local, cloud metadata).
+    #[arg(long, env = "RCELL_DENY_PRIVATE_EGRESS")]
+    deny_private_egress: bool,
 }
 
 impl ProtocolArgs {
@@ -229,6 +233,7 @@ impl ProtocolArgs {
         cfg.max_memory = self.max_memory_mb << 20;
         cfg.rebalance = !self.no_rebalance;
         cfg.trace_dir = self.trace_dir.clone();
+        cfg.deny_private_egress = self.deny_private_egress;
     }
 }
 

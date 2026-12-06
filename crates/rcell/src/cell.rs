@@ -1208,7 +1208,9 @@ fn retry_alarm(c: &rusqlite::Connection, fired: Option<(i64, i64)>) -> Result<()
 
 /// Make the bucket's wake hints for a cell match its SQLite alarm.
 async fn publish_wake(bucket: crate::bucket::Bucket, scope: Scope, epoch: u64, alarm: Option<i64>) -> Result<()> {
-    let base = format!("wake/{}@", enc(&scope.key()));
+    // One directory per cell: listing a cell's hints lists only them
+    // (object_store lists whole path segments).
+    let base = format!("wake/{}/", enc(&scope.key()));
     let existing = bucket.list(&base).await?;
     let want = alarm.map(|at| format!("{base}{at}"));
     if let Some(w) = &want {
