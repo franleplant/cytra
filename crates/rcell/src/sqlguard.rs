@@ -101,15 +101,24 @@ pub fn configure(conn: &Connection) {
 /// limit is not connection-wide: the host's own statements (a KV value up
 /// to Cloudflare's 25 MiB, say) must not be bound by it.
 pub fn guarded<T>(conn: &Connection, f: impl FnOnce() -> T) -> T {
+    /// Removes the guard when dropped, so a panic inside `f` cannot leave
+    /// the authorizer on the host's own statements.
+    struct Reset<'c> {
+        conn: &'c Connection,
+        length: i32,
+    }
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.conn.progress_handler(0, None::<fn() -> bool>);
+            self.conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, self.length);
+            self.conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        }
+    }
     conn.authorizer(Some(authorize));
-    let length = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES);
+    let _reset = Reset { conn, length: conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES) };
     let deadline = Instant::now() + STATEMENT_TIME_LIMIT;
     conn.progress_handler(10_000, Some(move || Instant::now() > deadline));
-    let out = f();
-    conn.progress_handler(0, None::<fn() -> bool>);
-    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, length);
-    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    out
+    f()
 }
 
 /// A readable error for a refused or interrupted statement.

@@ -177,17 +177,21 @@ fn run_one(c: &Connection, sql: &str, params: &[SqlVal]) -> Result<D1Result, Str
 
 /// Several statements without parameters, one result each.
 fn run_many(c: &Connection, sql: &str) -> Result<Vec<D1Result>, String> {
-    crate::sqlguard::guarded(c, || {
-        let mut results = Vec::new();
-        let mut batch = rusqlite::Batch::new(c, sql);
-        loop {
-            match batch.next() {
-                Ok(Some(mut stmt)) => results.push(execute(c, &mut stmt, &[])?),
-                Ok(None) => return Ok(results),
-                Err(e) => return Err(sql_error(e)),
-            }
+    let mut results = Vec::new();
+    let mut batch = rusqlite::Batch::new(c, sql);
+    // Each statement is guarded on its own, so the time limit applies per
+    // statement rather than to the whole script (a migration, say).
+    loop {
+        let next = crate::sqlguard::guarded(c, || match batch.next() {
+            Ok(Some(mut stmt)) => execute(c, &mut stmt, &[]).map(Some),
+            Ok(None) => Ok(None),
+            Err(e) => Err(sql_error(e)),
+        });
+        match next? {
+            Some(r) => results.push(r),
+            None => return Ok(results),
         }
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
