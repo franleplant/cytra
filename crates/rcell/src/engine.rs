@@ -1132,7 +1132,7 @@ impl rcell::app::env::Host for HostState {
         let node = self.node()?;
         let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
         crate::egress::check(&node, &req.url).await?;
-        let mut rb = node.http.request(method, &req.url);
+        let mut rb = node.app_http.request(method, &req.url);
         for (k, v) in &req.headers {
             rb = rb.header(k, v);
         }
@@ -1619,7 +1619,7 @@ impl rcell::app::streams::Host for HostState {
         };
         let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
         crate::egress::check(&node, &req.url).await?;
-        let mut rb = node.http_stream.request(method, &req.url);
+        let mut rb = node.app_http_stream.request(method, &req.url);
         for (k, v) in &req.headers {
             rb = rb.header(k, v);
         }

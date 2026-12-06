@@ -95,3 +95,31 @@ async fn a_host_call_cannot_outlive_the_event_deadline() {
     }
     panic!("the actor never served again: {last}");
 }
+
+/// With private egress denied, an application cannot reach a private
+/// address, not even through a redirect from a public-looking URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn private_egress_is_refused_even_through_a_redirect() {
+    // A local server that redirects to another local address.
+    let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = srv.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = srv.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    let fleet = Fleet::new(&[]).await;
+    let n = fleet.node("a", |c| c.deny_private_egress = true).await;
+    let (s, body) = get(&n, &format!("/counter/e/fetch?url=http://{addr}/")).await;
+    assert!(s >= 400 && body.contains("private"), "a private address was reachable: {s} {body}");
+    // Without the flag the request goes out (and the redirect is followed
+    // until it fails or answers), so local development keeps working.
+    let m = fleet.node("b", |c| c.limits.event_timeout = Duration::from_secs(2)).await;
+    let (_, body) = get(&m, &format!("/counter/e2/fetch?url=http://{addr}/")).await;
+    assert!(!body.contains("deny_private_egress"), "{body}");
+}
