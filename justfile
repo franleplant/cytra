@@ -32,6 +32,15 @@ fuzz-smoke:
 example:
     cd examples/counter && cargo build --release --target wasm32-wasip2
     cd examples/queues-workflows && cargo build --release --target wasm32-wasip2
+    cd examples/chat-app && cargo build --release --target wasm32-wasip2
+
+# The chat app (examples/chat-app) on the dev loop.
+chat:
+    cargo run -p rcell --release -- dev examples/chat-app
+
+# Correctness and latency run against a running chat app.
+chat-check BASE="http://127.0.0.1:9876" *ARGS="--rooms 4 --clients 8 --messages 30 --chaos 0.15":
+    node examples/chat-app/tools/check.mjs --base {{BASE}} {{ARGS}}
 
 # Local development loop for the example (embedded S3, hot redeploy).
 dev:
