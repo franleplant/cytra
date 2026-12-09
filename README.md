@@ -512,7 +512,8 @@ and refuses a store that ignores conditions.
 | `crates/ltx` | celld's LTX replication crate, vendored unchanged (Apache-2.0) |
 | `examples/counter` | an example application |
 | `examples/assets-d1` | static assets plus a D1 database |
-| `examples/chat` | WebSocket chat rooms and streamed bodies |
+| `examples/chat` | WebSocket chat rooms and streamed bodies (test fixture) |
+| `examples/chat-app` | a complete chat app with a web UI, plus a correctness and latency harness |
 | `examples/queues-workflows` | a queue consumer and a workflow |
 
 ## License

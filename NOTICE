@@ -21,6 +21,11 @@ crates/ltx/README.md and crates/ltx/LICENSE*:
   - LTX format and reference implementation (Copyright (c) Superfly, Inc.), Apache-2.0
   - pierrec/lz4 block compressor (Copyright (c) 2015 Pierre Curto), BSD-3-Clause
 
+examples/chat-app/public/vendor/ui-sdk is the browser bundle of @ui-sdk/web
+0.1.0-beta.23 (https://ui-sdk.dev/, https://github.com/vercel-labs/ui),
+included unchanged under the Apache License 2.0; its license is in that
+directory.
+
 Adapted code
 ------------
 
