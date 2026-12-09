@@ -19,13 +19,17 @@ export class RoomClient extends EventTarget {
   /**
    * @param {object} o
    * @param {string} o.base     http(s) origin, e.g. "http://127.0.0.1:9876"
+   * @param {string[]} [o.bases] several origins (fleet nodes): each reconnect
+   *                             tries the next one, so a dead node is skipped
    * @param {string} o.room
    * @param {string} o.user
    * @param {(entry: object) => void} [o.trace] called with every frame received
    */
-  constructor({ base, room, user, trace }) {
+  constructor({ base, bases, room, user, trace }) {
     super();
-    this.base = base.replace(/\/$/, "");
+    this.bases = (bases ?? [base]).map((b) => b.replace(/\/$/, ""));
+    this.baseIndex = 0;
+    this.reconnects = 0;
     this.room = room;
     this.user = user;
     this.trace = trace ?? (() => {});
@@ -46,6 +50,11 @@ export class RoomClient extends EventTarget {
   /** The room version the view reflects. */
   get v() {
     return this.upto;
+  }
+
+  /** The origin the next connection goes to. */
+  get base() {
+    return this.bases[this.baseIndex % this.bases.length];
   }
 
   get state() {
@@ -74,6 +83,8 @@ export class RoomClient extends EventTarget {
       this.synced = false;
       this.emit("status");
       if (this.closed) return;
+      this.reconnects++;
+      this.baseIndex++;
       const delay = BACKOFF_MS[Math.min(this.attempt++, BACKOFF_MS.length - 1)];
       setTimeout(() => !this.closed && this.connect(), delay);
     };
