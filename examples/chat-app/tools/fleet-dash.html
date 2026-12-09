@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rcell fleet</title>
+<style>
+  :root {
+    --bg: #0f1b2d; --panel: #16243a; --line: #24364f; --text: #f4f1ea; --soft: #9fb0c6;
+    --a: #3f7de8; --b: #e8833a; --c: #2fb58c; --bad: #e5484d; --good: #2fb58c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 15px/1.35 system-ui, -apple-system, sans-serif; }
+  .wrap { display: grid; grid-template-columns: 1fr 380px; grid-template-rows: auto auto 1fr; gap: 14px; padding: 18px; height: 100%; }
+  header { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 16px; }
+  header h1 { margin: 0; font-size: 26px; letter-spacing: -0.5px; }
+  header .sub { color: var(--soft); }
+  header .clock { margin-left: auto; color: var(--soft); font-variant-numeric: tabular-nums; }
+  .nodes { grid-column: 1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .node { background: var(--panel); border-radius: 12px; padding: 12px 14px; display: flex; align-items: center; gap: 12px; border: 2px solid transparent; transition: border-color .3s, opacity .3s; }
+  .node .sw { width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; font-weight: 700; font-size: 18px; color: var(--bg); }
+  .node .name { font-weight: 600; }
+  .node .meta { color: var(--soft); font-size: 13px; }
+  .node .owned { margin-left: auto; font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .node.down { border-color: var(--bad); opacity: .65; }
+  .node.down .meta { color: var(--bad); font-weight: 600; }
+  .grid { grid-column: 1; grid-row: 3; display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; align-content: start; }
+  .room { position: relative; border-radius: 10px; padding: 10px 12px; height: 92px; color: var(--bg); transition: background-color .5s, box-shadow .15s; overflow: hidden; }
+  .room .id { font-weight: 700; font-size: 14px; }
+  .room .n { position: absolute; bottom: 8px; left: 12px; font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .room .own { font-weight: 600; font-size: 12px; opacity: .75; }
+  .room.orphan { background: repeating-linear-gradient(45deg, #3a4a60, #3a4a60 8px, #2c3a4e 8px, #2c3a4e 16px) !important; color: var(--text); }
+  .room.ping { box-shadow: 0 0 0 3px #f4f1ea inset; }
+  aside { grid-column: 2; grid-row: 2 / 4; display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+  .card { background: var(--panel); border-radius: 12px; padding: 12px 14px; }
+  .big { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .metric .v { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .metric .k { color: var(--soft); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
+  .metric.bad .v { color: var(--bad); }
+  .metric.good .v { color: var(--good); }
+  svg { display: block; width: 100%; height: 70px; }
+  .log { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; gap: 4px; font-size: 13px; }
+  .log div { color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .log .move { color: var(--text); }
+  .log .bad { color: var(--bad); font-weight: 600; }
+  .log .good { color: var(--good); font-weight: 600; }
+  .log time { color: #6f819a; margin-right: 6px; font-variant-numeric: tabular-nums; }
+  .verdict { display: none; grid-column: 1 / -1; border-radius: 12px; padding: 14px 18px; font-size: 22px; font-weight: 700; }
+  .verdict.show { display: block; }
+  .verdict.ok { background: var(--good); color: var(--bg); }
+  .verdict.fail { background: var(--bad); }
+  .verdict.run { background: var(--panel); color: var(--soft); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>rcell fleet</h1>
+    <span class="sub" id="sub"></span>
+    <span class="clock" id="clock"></span>
+  </header>
+  <section class="nodes" id="nodes"></section>
+  <aside>
+    <div class="card big">
+      <div class="metric"><div class="v" id="rate">0</div><div class="k">messages / s</div></div>
+      <div class="metric"><div class="v" id="lat">–</div><div class="k">confirm p50 · p99 ms</div></div>
+      <div class="metric"><div class="v" id="confirmed">0</div><div class="k">confirmed</div></div>
+      <div class="metric"><div class="v" id="pending">0</div><div class="k">in flight</div></div>
+      <div class="metric"><div class="v" id="reconnects">0</div><div class="k">reconnects</div></div>
+      <div class="metric" id="vio-box"><div class="v" id="violations">0</div><div class="k">violations</div></div>
+    </div>
+    <div class="card"><svg id="spark" viewBox="0 0 300 70" preserveAspectRatio="none"></svg></div>
+    <div class="card log" id="log"></div>
+  </aside>
+  <section class="grid" id="grid"></section>
+</div>
+<div class="verdict" id="verdict" style="position:fixed; left:18px; right:416px; bottom:18px;"></div>
+<script>
+const COLORS = { a: "var(--a)", b: "var(--b)", c: "var(--c)" };
+const $ = (id) => document.getElementById(id);
+let last = {};
+
+function render(s) {
+  const rooms = Object.entries(s.rooms);
+  const bots = rooms.length * 3;
+  $("sub").textContent = `${Object.keys(s.nodes).length} nodes · ${rooms.length} rooms · one cell each · ${bots} chatting clients`;
+  const t = Math.floor((Date.now() - s.started) / 1000);
+  $("clock").textContent = `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`;
+
+  const owned = {};
+  for (const [, r] of rooms) if (r.owner) owned[r.owner] = (owned[r.owner] ?? 0) + 1;
+  $("nodes").innerHTML = Object.entries(s.nodes).map(([id, n]) => `
+    <div class="node ${n.up ? "" : "down"}">
+      <div class="sw" style="background:${COLORS[id]}">${id}</div>
+      <div><div class="name">node ${id}</div><div class="meta">${n.up ? n.url.replace("http://", "") : "DOWN · killed"}</div></div>
+      <div class="owned" title="rooms owned">${owned[id] ?? 0}</div>
+    </div>`).join("");
+
+  $("grid").innerHTML = rooms.map(([room, r]) => {
+    const orphan = r.owner && !s.nodes[r.owner]?.up;
+    const ping = last[room] !== undefined && r.messages > last[room];
+    return `<div class="room ${orphan ? "orphan" : ""} ${ping ? "ping" : ""}" style="background:${COLORS[r.owner] ?? "#3a4a60"}">
+      <div class="id">${room.replace("fleet-", "room ")}</div>
+      <div class="own">${orphan ? "moving…" : r.owner ? `node ${r.owner} · e${r.epoch}` : "…"}</div>
+      <div class="n">${r.messages}</div>
+    </div>`;
+  }).join("");
+  last = Object.fromEntries(rooms.map(([room, r]) => [room, r.messages]));
+
+  const st = s.stats;
+  $("rate").textContent = s.rate.at(-1) ?? 0;
+  $("lat").textContent = st.p50 ? `${st.p50} · ${st.p99}` : "–";
+  $("confirmed").textContent = st.confirmed.toLocaleString();
+  $("pending").textContent = st.pending;
+  $("reconnects").textContent = st.reconnects;
+  $("violations").textContent = st.violations;
+  $("vio-box").className = `metric ${st.violations ? "bad" : "good"}`;
+
+  const r = s.rate.slice(-60), max = Math.max(10, ...r);
+  const pts = r.map((v, i) => `${(i / 59) * 300},${70 - (v / max) * 64}`).join(" ");
+  $("spark").innerHTML = `<polyline points="${pts}" fill="none" stroke="#3f7de8" stroke-width="2"/>`;
+
+  $("log").innerHTML = s.events.slice(-14).map((e) => {
+    const d = new Date(e.at);
+    return `<div class="${e.kind}"><time>${d.toLocaleTimeString([], { hour12: false })}</time>${e.text}</div>`;
+  }).join("");
+
+  const v = s.verify, el = $("verdict");
+  if (!v) el.className = "verdict";
+  else if (v.running) { el.className = "verdict show run"; el.textContent = "Verifying: every room’s history against every client…"; }
+  else if (v.ok) { el.className = "verdict show ok"; el.textContent = `✓ ${v.messages.toLocaleString()} messages in ${v.rooms} rooms · ${v.confirmed.toLocaleString()} confirmed · 0 lost · 0 duplicated · every client’s view identical`; }
+  else { el.className = "verdict show fail"; el.textContent = `✗ lost ${v.lost} · duplicated ${v.duplicated} · unknown ${v.unknown} · divergent views ${v.divergent} · pending ${v.pending}`; }
+}
+
+async function tick() {
+  try { render(await (await fetch("/state")).json()); } catch {}
+  setTimeout(tick, 400);
+}
+tick();
+</script>
+</body>
+</html>

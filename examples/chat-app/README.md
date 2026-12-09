@@ -79,3 +79,26 @@ catch-up paging. The script then checks:
 
 It prints confirm latency (send to own message seen) and throughput, and
 exits 1 on any failure. `--json` prints one JSON line for scripting.
+
+## Fleet demo
+
+`tools/fleet-demo.mjs` starts local S3 and three nodes with 3 s leases,
+deploys the app, and runs bots in 30 rooms, three per room. Each bot can
+reconnect through any node. A dashboard at http://127.0.0.1:9200 shows
+which node owns each room, plus message rate, confirm latency, reconnects
+and violations.
+
+```sh
+cargo build -p rcell --release
+(cd examples/chat-app && cargo build --release --target wasm32-wasip2)
+node examples/chat-app/tools/fleet-demo.mjs
+
+curl -X POST 'http://127.0.0.1:9200/kill?node=b'    # kill -9 a node
+curl -X POST 'http://127.0.0.1:9200/start?node=b'   # bring it back
+curl -X POST  http://127.0.0.1:9200/verify          # stop the bots and check every room
+```
+
+After a kill, the dead node's rooms are taken over by the others within a
+few seconds, each under a new epoch. Bots connected through other nodes
+stay connected. `verify` checks that every confirmed message is stored
+exactly once and that every bot's view equals the room's history.
