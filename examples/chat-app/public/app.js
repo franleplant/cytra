@@ -96,10 +96,15 @@ function markRead() {
   }, 500);
 }
 
+// Set when the view should jump to the newest message on the next render:
+// the room was just opened, or this user sent something.
+let stickToBottom = true;
+
 function renderMessages() {
   const c = state.client;
   const list = $("#messages");
-  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  const atBottom = stickToBottom || list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  if (c.messages.size || c.pending.size) stickToBottom = false;
   const committed = c.list().map((m) => `
     <li data-seq="${m.seq}">
       <span class="who">${esc(m.user)}<span class="when">${time(m.at)}</span></span>
@@ -136,6 +141,7 @@ setInterval(renderTyping, 1000);
 
 function openRoom(room) {
   state.client?.close();
+  stickToBottom = true;
   typers.clear();
   const c = new RoomClient({ base: location.origin, room, user: state.user, trace: (e) => state.trace.push(e) });
   state.client = c;
@@ -179,6 +185,7 @@ composer.addEventListener("submit", (e) => {
   e.preventDefault();
   const text = input.value.trim();
   if (!text || !state.client) return;
+  stickToBottom = true;
   state.client.send(text);
   input.value = "";
 });
