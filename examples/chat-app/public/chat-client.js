@@ -10,10 +10,18 @@
 //
 // Invariants each client checks on what it receives:
 //   - monotonic: `seen` never goes down, across reconnects;
-//   - no-gap:    once synced, live messages arrive as upto+1, upto+2, ...;
 //   - no-dup:    no seq is delivered live twice, and a cid has one seq.
+//
+// Live frames are at most once: an owner that dies after a commit but before
+// its frames leave loses them, while clients on other nodes stay connected.
+// So a gap in live seqs is expected, not a violation: the client syncs from
+// `upto` to fill it. An idle check does the same when nothing arrives for a
+// while, or a send waits too long for its ack, so a missed last message is
+// fetched too.
 
 const BACKOFF_MS = [250, 500, 1000, 2000, 5000];
+const IDLE_SYNC_MS = 10_000;  // sync when no frame arrived for this long
+const ACK_WAIT_MS = 4_000;    // resend and sync when an ack is this late
 
 export class RoomClient extends EventTarget {
   /**
@@ -41,6 +49,9 @@ export class RoomClient extends EventTarget {
     this.pending = new Map();   // cid -> { text, sentAt }
     this.online = [];
     this.violations = [];
+    this.gaps = 0;              // live gaps filled by a sync
+    this.lastFrame = 0;
+    this.timer = null;
     this.ws = null;
     this.closed = false;
     this.attempt = 0;
@@ -76,7 +87,15 @@ export class RoomClient extends EventTarget {
       for (const [cid, p] of this.pending) ws.send(JSON.stringify({ t: "send", cid, text: p.text }));
       this.emit("status");
     };
-    ws.onmessage = (ev) => this.ws === ws && this.#frame(JSON.parse(ev.data));
+    ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
+      this.lastFrame = Date.now();
+      this.#frame(JSON.parse(ev.data));
+    };
+    if (!this.timer) {
+      this.timer = setInterval(() => this.#idleCheck(), 1000);
+      this.timer.unref?.();
+    }
     ws.onclose = () => {
       if (this.ws !== ws) return;
       this.ws = null;
@@ -91,7 +110,28 @@ export class RoomClient extends EventTarget {
     ws.onerror = () => {};
   }
 
+  /** Catch up from `upto` on the open connection and resend what is unacked. */
+  resync() {
+    if (this.ws?.readyState !== 1) return;
+    this.synced = false;
+    this.lastFrame = Date.now();
+    this.ws.send(JSON.stringify({ t: "sync", after: this.upto }));
+    for (const [cid, p] of this.pending) this.ws.send(JSON.stringify({ t: "send", cid, text: p.text }));
+  }
+
+  #idleCheck() {
+    if (!this.synced || this.ws?.readyState !== 1) return;
+    const now = performance.now();
+    const late = [...this.pending.values()].some((p) => now - (p.resentAt ?? p.sentAt) > ACK_WAIT_MS);
+    if (late || Date.now() - this.lastFrame > IDLE_SYNC_MS) {
+      for (const p of this.pending.values()) p.resentAt = now;
+      this.resync();
+    }
+  }
+
   close() {
+    clearInterval(this.timer);
+    this.timer = null;
     this.closed = true;
     this.ws?.close(1000, "bye");
     this.ws = null;
@@ -180,10 +220,14 @@ export class RoomClient extends EventTarget {
         this.#saw(f.v, f.t);
         if (this.synced) {
           if (f.msg.seq === this.upto + 1) this.upto = f.msg.seq;
-          else if (f.msg.seq > this.upto + 1) this.#violation("gap", { from: this.upto, to: f.msg.seq });
-          else this.#violation("dup-delivery", { seq: f.msg.seq });
+          else if (f.msg.seq <= this.upto) this.#violation("dup-delivery", { seq: f.msg.seq });
         }
         this.#store(f.msg);
+        if (this.synced && f.msg.seq > this.upto + 1) {
+          this.gaps++;
+          this.emit("gap", { from: this.upto, to: f.msg.seq });
+          this.resync();
+        }
         break;
       case "ack":
         this.#saw(f.v, f.t);
