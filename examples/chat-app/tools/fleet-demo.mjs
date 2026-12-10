@@ -6,7 +6,11 @@
 //   (cd examples/chat-app && cargo build --release --target wasm32-wasip2)
 //   node examples/chat-app/tools/fleet-demo.mjs [--rooms 30] [--bots 3] [--port 9200]
 //
-// Open http://127.0.0.1:9200 for the dashboard. Control it over HTTP:
+// Open http://127.0.0.1:9200 for the dashboard, and the chat itself through
+// the front door, http://127.0.0.1:8100/r/fleet-00?user=you. The front door is
+// what a load balancer does in production: it sends each request and each
+// WebSocket to a live node, so a browser whose node dies reconnects through
+// another one at once. Control the demo over HTTP:
 //   POST /kill?node=b     kill -9 a node
 //   POST /start?node=b    start it again
 //   POST /verify          stop the bots, then check every room: each confirmed
@@ -16,7 +20,8 @@
 //
 // Nodes use a 3 s lease, so a dead owner's rooms move within a few seconds.
 import { spawn, execFile } from "node:child_process";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
+import { connect as tcpConnect } from "node:net";
 import { mkdirSync, readFileSync, openSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,6 +37,7 @@ const ROOMS = Number(args.rooms ?? 30);
 const BOTS = Number(args.bots ?? 3);
 const PORT = Number(args.port ?? 9200);
 const S3_PORT = 9100;
+const DOOR_PORT = Number(args.door ?? 8100);
 const STATE = join(ROOT, `.rcell/fleet-demo-${Date.now().toString(36)}`);
 const NODES = [
   { id: "a", port: 8101 },
@@ -177,7 +183,10 @@ for (const [i, room] of rooms.entries()) {
       latencies.push({ at: Date.now(), ms: e.detail.ms });
       confirmedThisSecond++;
     });
-    c.addEventListener("violation", (e) => event(`violation in ${room}: ${e.detail.kind}`, "bad"));
+    c.addEventListener("gap", (e) =>
+      event(`${room}: ${c.user} missed live seq ${e.detail.from + 1}${e.detail.to - 1 > e.detail.from + 1 ? `–${e.detail.to - 1}` : ""}, synced to fill it`, "gap"));
+    c.addEventListener("violation", (e) =>
+      event(`violation in ${room}: ${c.user} via ${c.base.slice(-4)} ${e.detail.kind} ${JSON.stringify(e.detail.detail ?? e.detail)}`, "bad"));
     c.connect();
     bots.push(c);
   }
@@ -206,6 +215,7 @@ setInterval(() => {
   s.pending = bots.reduce((n, c) => n + c.pending.size, 0);
   s.reconnects = bots.reduce((n, c) => n + c.reconnects, 0);
   s.violations = bots.reduce((n, c) => n + c.violations.length, 0);
+  s.gaps = bots.reduce((n, c) => n + c.gaps, 0);
   s.p50 = pct(0.5);
   s.p99 = pct(0.99);
   for (const room of rooms) {
@@ -215,6 +225,56 @@ setInterval(() => {
 
 pollCells();
 pollHealth();
+
+// ----- front door -----------------------------------------------------------
+
+// Round-robin over the nodes that are up, skipping any that refuse a connection.
+let turn = 0;
+function liveNodes() {
+  const up = NODES.filter((n) => state.nodes[n.id].up);
+  const order = up.length ? up : NODES;
+  turn++;
+  return order.map((_, i) => order[(turn + i) % order.length]);
+}
+
+function proxyHttp(req, res, tries = liveNodes()) {
+  const n = tries[0];
+  if (!n) return res.writeHead(502).end("no live node");
+  const up = httpRequest({ host: "127.0.0.1", port: n.port, method: req.method, path: req.url, headers: req.headers }, (r) => {
+    res.writeHead(r.statusCode, r.headers);
+    r.pipe(res);
+  });
+  // Retrying is safe only before the body was sent: GETs and HEADs.
+  up.on("error", () => (req.method === "GET" || req.method === "HEAD" ? proxyHttp(req, res, tries.slice(1)) : res.writeHead(502).end()));
+  req.pipe(up);
+}
+
+function proxyUpgrade(req, socket, head, tries = liveNodes()) {
+  const n = tries[0];
+  if (!n) return socket.destroy();
+  const up = tcpConnect(n.port, "127.0.0.1");
+  up.once("error", () => proxyUpgrade(req, socket, head, tries.slice(1)));
+  up.once("connect", () => {
+    up.removeAllListeners("error");
+    const lines = [`${req.method} ${req.url} HTTP/1.1`];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+    up.write(lines.join("\r\n") + "\r\n\r\n");
+    if (head?.length) up.write(head);
+    up.pipe(socket).pipe(up);
+    const close = () => { up.destroy(); socket.destroy(); };
+    up.on("error", close).on("close", close);
+    socket.on("error", close).on("close", close);
+    const u = new URL(req.url, "http://x");
+    const room = u.pathname.split("/")[3];
+    const user = u.searchParams.get("user");
+    if (user) event(`front door: ${user} → node ${n.id} (${room})`, "door");
+  });
+}
+
+const door = createServer(proxyHttp);
+door.on("upgrade", proxyUpgrade);
+door.listen(DOOR_PORT, "127.0.0.1", () => console.log(`front door on http://127.0.0.1:${DOOR_PORT}`));
+state.door = `http://127.0.0.1:${DOOR_PORT}`;
 
 // ----- verification ---------------------------------------------------------
 
@@ -243,7 +303,9 @@ async function verify() {
   event("verification: bots stopped, waiting for every send to confirm", "info");
   const until = Date.now() + 60_000;
   while (bots.some((c) => c.pending.size) && Date.now() < until) await sleep(200);
-  await sleep(1500);
+  // Every client catches up, as it would on its next idle check.
+  for (const c of bots) c.resync();
+  while (bots.some((c) => !c.synced) && Date.now() < until) await sleep(200);
   const result = { rooms: rooms.length, messages: 0, confirmed: 0, lost: 0, duplicated: 0, unknown: 0, divergent: 0, pending: 0 };
   for (const room of rooms) {
     const server = await history(room);
@@ -264,6 +326,7 @@ async function verify() {
     for (const c of mine) if (c.list().map((m) => `${m.seq}|${m.cid}`).join(",") !== truth) result.divergent++;
   }
   result.violations = state.stats.violations;
+  result.gaps = state.stats.gaps;
   result.ok = !result.lost && !result.duplicated && !result.unknown && !result.divergent && !result.pending && !result.violations;
   state.verify = result;
   event(result.ok

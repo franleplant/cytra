@@ -54,8 +54,15 @@ messages after a reconnect, pages forward until caught up, and checks what
 it receives:
 
 - **monotonic:** the room version it has seen never goes down;
-- **no gap:** once caught up, live messages arrive as `upto+1, upto+2, …`;
 - **no duplicate:** no seq is delivered live twice, and a cid maps to one seq.
+
+Live frames are at most once. If a room's owner dies after committing a
+message but before its frames leave, clients connected through other
+nodes stay connected and never get that frame. The message itself is
+durable. So the client treats a gap in live seqs as a signal, not an
+error: it syncs from `upto` to fetch what it missed. It also syncs when
+nothing has arrived for 10 s, or when an ack is 4 s late, so a missed
+last message or a lost ack is recovered too.
 
 `window.chat` in the page exposes `join`, `send`, `messages`, `pending`,
 `violations` and `trace`, for browser automation and agents.
@@ -84,7 +91,10 @@ exits 1 on any failure. `--json` prints one JSON line for scripting.
 
 `tools/fleet-demo.mjs` starts local S3 and three nodes with 3 s leases,
 deploys the app, and runs bots in 30 rooms, three per room. Each bot can
-reconnect through any node. A dashboard at http://127.0.0.1:9200 shows
+reconnect through any node. A front door at http://127.0.0.1:8100 plays the
+load balancer: it sends each request and WebSocket to a live node, so a
+browser whose node dies reconnects through another one at once. Open
+http://127.0.0.1:8100/r/fleet-00?user=you to chat in the fleet. A dashboard at http://127.0.0.1:9200 shows
 which node owns each room, plus message rate, confirm latency, reconnects
 and violations.
 
@@ -100,5 +110,5 @@ curl -X POST  http://127.0.0.1:9200/verify          # stop the bots and check ev
 
 After a kill, the dead node's rooms are taken over by the others within a
 few seconds, each under a new epoch. Bots connected through other nodes
-stay connected. `verify` checks that every confirmed message is stored
+stay connected. `verify` has every bot catch up, then checks that every confirmed message is stored
 exactly once and that every bot's view equals the room's history.

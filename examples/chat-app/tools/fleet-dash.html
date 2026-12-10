@@ -44,6 +44,8 @@
   .log .move { color: var(--text); }
   .log .bad { color: var(--bad); font-weight: 600; }
   .log .good { color: var(--good); font-weight: 600; }
+  .log .door { color: #e8c36a; }
+  .log .gap { color: #c9a7f0; }
   .log time { color: #6f819a; margin-right: 6px; font-variant-numeric: tabular-nums; }
   .verdict { display: none; grid-column: 1 / -1; border-radius: 12px; padding: 14px 18px; font-size: 22px; font-weight: 700; }
   .verdict.show { display: block; }
@@ -128,7 +130,7 @@ function render(s) {
   const v = s.verify, el = $("verdict");
   if (!v) el.className = "verdict";
   else if (v.running) { el.className = "verdict show run"; el.textContent = "Verifying: every room’s history against every client…"; }
-  else if (v.ok) { el.className = "verdict show ok"; el.textContent = `✓ ${v.messages.toLocaleString()} messages in ${v.rooms} rooms · ${v.confirmed.toLocaleString()} confirmed · 0 lost · 0 duplicated · every client’s view identical`; }
+  else if (v.ok) { el.className = "verdict show ok"; el.textContent = `✓ ${v.messages.toLocaleString()} messages in ${v.rooms} rooms · ${v.confirmed.toLocaleString()} confirmed · 0 lost · 0 duplicated · every client’s view identical${v.gaps ? ` · ${v.gaps} missed live frames refetched` : ""}`; }
   else { el.className = "verdict show fail"; el.textContent = `✗ lost ${v.lost} · duplicated ${v.duplicated} · unknown ${v.unknown} · divergent views ${v.divergent} · pending ${v.pending}`; }
 }
 
