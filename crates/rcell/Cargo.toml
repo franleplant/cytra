@@ -51,6 +51,7 @@ wasmtime-wasi = "51"
 tokio-tungstenite = { version = "0.24", features = ["__rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots = "1"
+# fsync and F_FULLFSYNC on macOS (follower group commit).
+libc = "0.2"
 
 [dev-dependencies]
-libc = "0.2"

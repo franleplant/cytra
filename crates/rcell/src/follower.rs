@@ -14,11 +14,17 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 pub struct FollowerStore {
     root: PathBuf,
-    lock: Mutex<()>,
+    // One lock per cell: a cell's frames and state change one request at a
+    // time, while different cells, which share nothing on disk, append in
+    // parallel. (A single lock made every cell on a node wait behind each
+    // other's fsyncs.)
+    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    flusher: Flusher,
 }
 
 /// `POST /peer/frame`: hold one frame.
@@ -68,15 +74,94 @@ pub struct ForgetReq {
     pub through: Txid,
 }
 
+/// Hand a file's data to the device. On Linux that is durable. On macOS
+/// the data may still sit in the drive's cache until [`Flusher::flush`],
+/// which is what lets many writes share one cache flush.
+fn fsync(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    f.sync_all()
+}
+
 fn fsync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+    fsync(&std::fs::File::open(dir)?)
+}
+
+/// Group commit for the device cache. Every caller's writes were handed to
+/// the device (`fsync`) before it asks; the flush that answers it started
+/// after it asked, so it covers those writes. One flush answers every
+/// caller waiting when it starts.
+struct Flusher {
+    state: Mutex<FlushState>,
+    done: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct FlushState {
+    asked: u64,
+    flushed: u64,
+    running: bool,
+}
+
+impl Flusher {
+    fn new() -> Self {
+        Flusher { state: Mutex::new(FlushState::default()), done: std::sync::Condvar::new() }
+    }
+
+    fn flush(&self, root: &Path) -> std::io::Result<()> {
+        let mut g = self.state.lock().unwrap();
+        g.asked += 1;
+        let ticket = g.asked;
+        loop {
+            if g.flushed >= ticket {
+                return Ok(());
+            }
+            if !g.running {
+                g.running = true;
+                let covers = g.asked;
+                drop(g);
+                let r = device_flush(root);
+                g = self.state.lock().unwrap();
+                g.running = false;
+                if r.is_ok() {
+                    g.flushed = g.flushed.max(covers);
+                }
+                self.done.notify_all();
+                r?;
+                continue;
+            }
+            g = self.done.wait(g).unwrap();
+        }
+    }
+}
+
+/// Empty the drive's cache to stable storage (macOS `F_FULLFSYNC`). Elsewhere
+/// `fsync` already reached stable storage.
+fn device_flush(root: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(root)?;
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let _ = root;
+    Ok(())
 }
 
 fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = std::fs::File::create(&tmp)?;
     f.write_all(bytes)?;
-    f.sync_all()?;
+    fsync(&f)?;
     std::fs::rename(&tmp, path)?;
     fsync_dir(path.parent().unwrap_or(Path::new(".")))
 }
@@ -84,7 +169,12 @@ fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 impl FollowerStore {
     pub fn new(root: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&root)?;
-        Ok(FollowerStore { root, lock: Mutex::new(()) })
+        Ok(FollowerStore { root, locks: Mutex::new(HashMap::new()), flusher: Flusher::new() })
+    }
+
+    /// The lock that serializes changes to `cell`.
+    fn lock(&self, cell: &str) -> Arc<Mutex<()>> {
+        self.locks.lock().unwrap().entry(cell.to_string()).or_default().clone()
     }
 
     fn dir(&self, cell: &str) -> PathBuf {
@@ -103,6 +193,7 @@ impl FollowerStore {
         self.ensure_dir(cell)?;
         let dir = self.dir(cell);
         write_durable(&dir.join("state.json"), &serde_json::to_vec(st)?)?;
+        self.flusher.flush(&self.root)?;
         Ok(())
     }
 
@@ -124,7 +215,8 @@ impl FollowerStore {
     /// Hold frame `txid` of `epoch`: the frame is on disk before the state
     /// that claims it.
     pub fn append(&self, r: &FrameReq) -> Result<Result<Accepted, Refusal>> {
-        let _g = self.lock.lock().unwrap();
+        let lock = self.lock(&r.cell);
+        let _g = lock.lock().unwrap();
         let mut st = self.load(&r.cell)?;
         let mut probe = st.clone();
         let res = probe.accept(r.epoch, rcell_logic::fleet::owner_of(&r.owner_session), r.base, r.txid);
@@ -132,6 +224,8 @@ impl FollowerStore {
             if a.appended {
                 self.ensure_dir(&r.cell)?;
                 write_durable(&self.frame_path(&r.cell, r.epoch, r.txid), &r.data).context("writing frame")?;
+                // The frame is stable before the state that claims it.
+                self.flusher.flush(&self.root)?;
                 st = probe;
                 self.save(&r.cell, &st)?;
             }
@@ -141,7 +235,8 @@ impl FollowerStore {
 
     /// Seal through `epoch` (persisted) and report its fragment.
     pub fn seal(&self, r: &SealReq) -> Result<Option<Fragment>> {
-        let _g = self.lock.lock().unwrap();
+        let lock = self.lock(&r.cell);
+        let _g = lock.lock().unwrap();
         let mut st = self.load(&r.cell)?;
         if !r.seal {
             return Ok(st.fragments.get(&r.epoch).copied());
@@ -164,7 +259,8 @@ impl FollowerStore {
     /// cell's older epochs are covered by the bucket once a newer owner proves
     /// its own frames (that owner settled every owed recovery first).
     pub fn forget(&self, r: &ForgetReq) -> Result<()> {
-        let _g = self.lock.lock().unwrap();
+        let lock = self.lock(&r.cell);
+        let _g = lock.lock().unwrap();
         let mut st = self.load(&r.cell)?;
         let freed = st.advance(r.epoch, r.through);
         let older: Vec<(Epoch, Fragment)> = st.fragments.range(..r.epoch).map(|(e, f)| (*e, *f)).collect();
