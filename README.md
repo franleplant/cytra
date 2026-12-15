@@ -2,6 +2,12 @@
 
 Self-hosted, distributed **actors written in Rust**.
 
+[![The canvas demo: 16 actors on 3 nodes, two nodes killed with kill -9, every acknowledged paint verified](docs/media/canvas-preview.gif)](docs/media/canvas.mp4)
+
+*[examples/canvas](examples/canvas): bots and a person paint a shared canvas of
+16 actors on 3 nodes while two nodes are killed with `kill -9`. 2,381 paints,
+0 lost, 0 duplicated. [Full video (48 s)](docs/media/canvas.mp4).*
+
 rcell runs Durable-Object-style actors on your own machines, with celld's fleet
 model: nodes share nothing but an S3-compatible bucket, a conditional write gives
 one node ownership of an actor under a fencing epoch, every actor is a SQLite
