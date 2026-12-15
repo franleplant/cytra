@@ -29,12 +29,12 @@ async fn epochs(fleet: &Fleet, scope: &Scope) -> Vec<u64> {
 }
 
 /// A node whose lease writes are slow (4 s of a 9 s lease) keeps its lease:
-/// renewals start every 3 s, counted from the previous start, so each lands
-/// 7 s into the lease it extends, 2 s early. Counted from the end of the
+/// renewals are due every 3 s, counted from the previous start, so with
+/// 4 s writes each starts as the previous one ends, 4 s into the lease it
+/// extends, and lands at 8 s, 1 s early. Counted from the end of the
 /// previous write, a renewal starts 7 s into that lease and lands at 11 s,
 /// 2 s late, and the node fences itself on the next request while healthy
-/// (about 12 s in). Either way the margin is wide, so a loaded machine does
-/// not decide the outcome.
+/// (about 12 s in).
 #[tokio::test(flavor = "multi_thread")]
 async fn slow_lease_writes_do_not_fence_a_healthy_node() {
     let fleet = Fleet::new(&[]).await;
