@@ -196,17 +196,25 @@ impl HostEnv {
         Ok(lease.advertise)
     }
 
-    /// Tell followers the bucket holds `epoch` through `through`.
-    pub async fn forget(&self, followers: &[String], epoch: Epoch, through: Txid) {
-        for f in followers {
-            let Ok(addr) = self.peer_addr(f).await else { continue };
-            let req = ForgetReq {
-                cell: self.scope.key(),
-                epoch,
-                through,
-            };
-            let _: Result<()> = self.node.peer_call(&addr, "/peer/forget", &req).await;
-        }
+    /// Tell followers the bucket holds `epoch` through `through`, in the
+    /// background: storage cleanup the cell does not wait for. A late or
+    /// lost notice only keeps frames longer (followers only ever advance a
+    /// fragment's base, so notices may arrive in any order).
+    pub fn forget(&self, followers: &[String], epoch: Epoch, through: Txid) {
+        let (node, cell, followers) = (self.node.clone(), self.scope.key(), followers.to_vec());
+        self.node.rt.spawn(async move {
+            for f in followers {
+                let addr = match node.peer_addr(&f) {
+                    Some(a) => a,
+                    None => match node.bucket.get_json::<NodeLease>(&lease_key(&f)).await {
+                        Ok(Some((lease, _))) => lease.advertise,
+                        _ => continue,
+                    },
+                };
+                let req = ForgetReq { cell: cell.clone(), epoch, through };
+                let _: Result<()> = node.peer_call(&addr, "/peer/forget", &req).await;
+            }
+        });
     }
 }
 

@@ -688,9 +688,7 @@ impl ActiveCell {
         if self.untiered {
             self.proto.tier(&self.env).await?;
             self.untiered = false;
-            self.env
-                .forget(&self.proto.ensemble.followers, self.epoch, self.proto.proven)
-                .await;
+            self.env.forget(&self.proto.ensemble.followers, self.epoch, self.proto.proven);
         }
         if self.fleet_misses >= 3 {
             // A follower stopped answering: replace the dead ones (after
