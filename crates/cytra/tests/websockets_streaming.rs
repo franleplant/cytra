@@ -457,6 +457,46 @@ async fn outbound_fetch_timeout() {
     a.node.shutdown().await;
 }
 
+/// A timeout at or past what is left of the event deadline is cut to that
+/// remainder (less a margin) and still reports a timeout the guest can act
+/// on, instead of the event trapping at the deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn outbound_fetch_timeout_never_outlives_the_event_deadline() {
+    let origin = axum::Router::new().route(
+        "/slow",
+        axum::routing::get(|| async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            "late"
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
+
+    let fleet = chat().await;
+    let a = fleet.node("a", |c| c.limits.event_timeout = Duration::from_secs(2)).await;
+    for ms in [2000, 5000] {
+        let started = std::time::Instant::now();
+        let (s, body) = get(&a, &format!("/fetch-within?url=http://{addr}/slow&ms={ms}")).await;
+        assert_eq!(s, 200, "ms={ms}: {body}");
+        assert!(body.starts_with("timeout=true error=timeout:"), "ms={ms}: {body}");
+        assert!(body.contains("the rest of the event's deadline"), "ms={ms}: {body}");
+        assert!(started.elapsed() < Duration::from_secs(2), "ms={ms}: took {:?}", started.elapsed());
+    }
+    a.node.shutdown().await;
+}
+
+/// Private-egress denial applies to `fetch_with`, as a failure, not a timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn outbound_fetch_with_respects_egress_denial() {
+    let fleet = chat().await;
+    let a = fleet.node("a", |c| c.deny_private_egress = true).await;
+    let (s, body) = get(&a, "/fetch-within?url=http://127.0.0.1:9/x&ms=1000").await;
+    assert_eq!(s, 200, "{body}");
+    assert!(body.starts_with("timeout=false") && body.contains("private"), "{body}");
+    a.node.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn streaming_outbound_fetch_and_worker_streams() {
     // An origin that streams 150 MB.

@@ -1151,16 +1151,36 @@ impl cytra::app::env::Host for HostState {
     }
 
     async fn http_fetch(&mut self, req: HttpRequest) -> Result<HttpResponse, String> {
-        self.fetch_buffered(req, None).await
+        self.fetch_buffered(req).await
     }
 
     async fn http_fetch_with(
         &mut self,
         req: HttpRequest,
         options: cytra::app::env::FetchOptions,
-    ) -> Result<HttpResponse, String> {
-        self.fetch_buffered(req, options.timeout_ms.map(|ms| Duration::from_millis(ms.into())))
-            .await
+    ) -> Result<HttpResponse, cytra::app::env::FetchError> {
+        use cytra::app::env::FetchError;
+        // The output point and the egress check come first; the timeout
+        // counts from after them.
+        let rb = self.fetch_prepare(req).await.map_err(FetchError::Failed)?;
+        // Never past the event deadline, which counts from the last
+        // progress: the host would cut the call off there and trap the
+        // event instead of returning an error the guest can act on. The
+        // margin leaves it time to do so.
+        let left = self
+            .event_timeout
+            .saturating_sub(self.progress.elapsed())
+            .saturating_sub(FETCH_DEADLINE_MARGIN);
+        let wanted = options.timeout_ms.map(|ms| Duration::from_millis(ms.into()));
+        let timeout = wanted.map_or(left, |t| t.min(left));
+        match tokio::time::timeout(timeout, fetch_exchange(rb)).await {
+            Ok(r) => r.map_err(FetchError::Failed),
+            Err(_) => Err(FetchError::Timeout(format!(
+                "no complete response within {} ms{}",
+                timeout.as_millis(),
+                if wanted.is_some_and(|w| w <= timeout) { "" } else { " (the rest of the event's deadline)" }
+            ))),
+        }
     }
     async fn now_ms(&mut self) -> i64 {
         now_ms()
@@ -1265,7 +1285,9 @@ impl cytra::app::d1::Host for HostState {
 impl HostState {
     /// Outbound HTTP with a buffered response: `http-fetch` and
     /// `http-fetch-with`. `timeout` bounds the whole exchange, body included.
-    async fn fetch_buffered(&mut self, req: HttpRequest, timeout: Option<Duration>) -> Result<HttpResponse, String> {
+    /// The output point and the egress check of an outbound request, and the
+    /// request ready to send.
+    async fn fetch_prepare(&mut self, req: HttpRequest) -> Result<reqwest::RequestBuilder, String> {
         self.output_point().await?;
         let node = self.node()?;
         let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
@@ -1274,37 +1296,45 @@ impl HostState {
         for (k, v) in &req.headers {
             rb = rb.header(k, v);
         }
-        let exchange = async move {
-            let resp = rb.body(req.body).send().await.map_err(|e| e.to_string())?;
-            let status = resp.status().as_u16();
-            let headers = resp
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect();
-            // Buffered responses are bounded (stream::fetch streams larger ones).
-            let mut body = Vec::new();
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-                let chunk = chunk.map_err(|e| e.to_string())?;
-                if body.len() + chunk.len() > body::MAX_BUFFERED {
-                    return Err(format!(
-                        "the response is larger than {} bytes; use stream::fetch for large bodies",
-                        body::MAX_BUFFERED
-                    ));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(HttpResponse { status, headers, body })
-        };
-        match timeout {
-            None => exchange.await,
-            Some(t) => tokio::time::timeout(t, exchange)
-                .await
-                .unwrap_or_else(|_| Err(format!("timeout: no complete response within {} ms", t.as_millis()))),
-        }
+        Ok(rb.body(req.body))
+    }
+
+    /// Outbound HTTP with a buffered response (`http-fetch`).
+    async fn fetch_buffered(&mut self, req: HttpRequest) -> Result<HttpResponse, String> {
+        let rb = self.fetch_prepare(req).await?;
+        fetch_exchange(rb).await
     }
 }
+
+/// Send a prepared request and buffer its response (bounded; stream::fetch
+/// streams larger ones).
+async fn fetch_exchange(rb: reqwest::RequestBuilder) -> Result<HttpResponse, String> {
+    let resp = rb.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    // Buffered responses are bounded (stream::fetch streams larger ones).
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if body.len() + chunk.len() > body::MAX_BUFFERED {
+            return Err(format!(
+                "the response is larger than {} bytes; use stream::fetch for large bodies",
+                body::MAX_BUFFERED
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(HttpResponse { status, headers, body })
+}
+
+/// What `http-fetch-with` keeps of the event deadline for the guest to act
+/// on a timeout.
+const FETCH_DEADLINE_MARGIN: Duration = Duration::from_millis(500);
 
 impl HostState {
     fn d1(&self, binding: &str, op: types::D1Op) -> impl std::future::Future<Output = Result<Reply, String>> + Send + 'static {

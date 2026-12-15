@@ -638,6 +638,11 @@ pub struct FetchOptions {
     /// time, as `AbortSignal.timeout(ms)` does on Cloudflare. The error
     /// then has [`Error::is_timeout`] true. The request may still have
     /// reached the server: retry with an idempotency key.
+    ///
+    /// The timeout never runs past the event's deadline (less a margin to
+    /// act on the error), which counts from the event's last progress;
+    /// `None` means exactly that remainder. Sub-millisecond timeouts round
+    /// up to a millisecond.
     pub timeout: Option<std::time::Duration>,
 }
 
@@ -647,15 +652,37 @@ impl FetchOptions {
     }
 }
 
-/// [`fetch`] with options.
+/// [`fetch`] with options, for a buffered response (`stream::fetch` has no
+/// timeout).
+///
+/// Like every outbound call it is an output point: the event's earlier
+/// writes commit and are proven durable, and the egress check runs, before
+/// the timeout starts. A timeout or any other error after that does not
+/// undo those writes.
 pub fn fetch_with(req: Request, options: FetchOptions) -> Result<Response> {
-    let opts = wit_env::FetchOptions {
-        timeout_ms: options.timeout.map(|t| t.as_millis().min(u32::MAX as u128) as u32),
-    };
+    let opts = wit_env::FetchOptions { timeout_ms: options.timeout.map(timeout_ms) };
     match wit_env::http_fetch_with(&req.into(), opts) {
         Ok(r) => Ok(r.into()),
-        Err(e) if e.starts_with("timeout:") => Err(Error::with_kind(e, ErrorKind::FetchTimeout)),
-        Err(e) => Err(Error::new(e)),
+        Err(wit_env::FetchError::Timeout(e)) => Err(Error::with_kind(format!("timeout: {e}"), ErrorKind::FetchTimeout)),
+        Err(wit_env::FetchError::Failed(e)) => Err(Error::new(e)),
+    }
+}
+
+/// Whole milliseconds, rounded up (a 0.4 ms timeout is 1 ms, not none).
+fn timeout_ms(t: std::time::Duration) -> u32 {
+    t.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128) as u32
+}
+
+#[cfg(test)]
+mod fetch_tests {
+    #[test]
+    fn timeouts_round_up_to_milliseconds() {
+        use std::time::Duration;
+        assert_eq!(super::timeout_ms(Duration::ZERO), 0);
+        assert_eq!(super::timeout_ms(Duration::from_micros(400)), 1);
+        assert_eq!(super::timeout_ms(Duration::from_millis(1500)), 1500);
+        assert_eq!(super::timeout_ms(Duration::from_micros(1500_001)), 1501);
+        assert_eq!(super::timeout_ms(Duration::from_secs(u64::MAX / 4)), u32::MAX);
     }
 }
 
