@@ -252,9 +252,12 @@ renews a batch's lease before running it and skips the batch (answering
 runs a batch that has been redelivered. While a handler runs, its node
 renews the lease by the queue owner's visibility; when a renewal is
 refused, or none gets through before the lease may have expired (the owner
-crashed and the takeover is slower than the lease), it stops the handler
-and does not settle, so a redelivered batch never runs beside its first
-handler. A batch is due when `max_batch_size`
+crashed and the takeover is slower than the lease), it stops the handler's
+wasm instance and does not settle, so a redelivered batch does not run
+beside its first handler. A host call the stopped handler had already made
+(a call to an actor, a queue send) may still complete: delivery stays at
+least once. A node still starting answers peers with 503 until it has
+loaded the deployment, so they run the cell or the batch themselves. A batch is due when `max_batch_size`
 messages are visible or `max_batch_timeout` seconds after the oldest one
 became visible; delayed and retried messages wake the queue through the same
 alarm and `wake/` hints actors use. A message that fails `max_retries + 1`

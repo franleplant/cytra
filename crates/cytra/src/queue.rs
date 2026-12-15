@@ -564,13 +564,20 @@ async fn keep_lease(node: Arc<Node>, d: &Delivery, mut clock: LeaseClock) -> Str
         }
         let sent = tokio::time::Instant::now();
         let left = clock.until - sent;
-        match tokio::time::timeout(left, renew(&node, d)).await {
-            Ok(Renewal::Renewed { visibility }) => clock = LeaseClock::renewed(sent, visibility),
+        let renewed = match tokio::time::timeout(left, renew(&node, d)).await {
+            Ok(Renewal::Renewed { visibility }) => {
+                clock = LeaseClock::renewed(sent, visibility);
+                true
+            }
             Ok(Renewal::Refused) => return "the queue refused a renewal (settled or expired)".into(),
-            Ok(Renewal::Failed(e)) => tracing::warn!(queue = %d.queue, "lease renewal failed, will retry: {e}"),
-            Err(_) => {}
-        }
-        next = tokio::time::Instant::now() + clock.every;
+            Ok(Renewal::Failed(e)) => {
+                tracing::warn!(queue = %d.queue, "lease renewal failed, will retry: {e}");
+                false
+            }
+            Err(_) => false,
+        };
+        // A failed renewal is tried again soon, not a whole period later.
+        next = tokio::time::Instant::now() + if renewed { clock.every } else { Duration::from_millis(300) };
     }
 }
 
@@ -663,6 +670,9 @@ pub async fn hand_over(node: &Node, addr: &str, d: &Delivery) -> HandOver {
     for (k, v) in node.signed(addr, PATH, &body) {
         rb = rb.header(k, v);
     }
+    // A cap for this node's bookkeeping only (the task, the socket, the
+    // peer's count in `delivery_target`): the peer stops a batch by itself
+    // when it cannot renew the lease, whatever happens here.
     let visibility = Duration::from_millis(d.visibility_ms.max(1_000));
     let cap = visibility * 4;
     match tokio::time::timeout(cap, rb.header("content-type", "application/json").body(body).send()).await {
@@ -738,9 +748,12 @@ pub async fn run_delivery(node: Arc<Node>, d: Delivery, app: Arc<crate::engine::
         ms => Duration::from_millis(ms),
     };
     let left = d.expires_ms - now_ms() - LEASE_SAFETY.as_millis() as i64;
-    let clock = if local && left > 0 {
+    let every = (visibility / 3).max(Duration::from_millis(100));
+    // Only while the lease has time for a renewal before it runs out;
+    // otherwise renew first, like a peer.
+    let clock = if local && left > every.as_millis() as i64 {
         let now = tokio::time::Instant::now();
-        LeaseClock { until: now + Duration::from_millis(left as u64), every: (visibility / 3).max(Duration::from_millis(100)) }
+        LeaseClock { until: now + Duration::from_millis(left as u64), every }
     } else {
         match confirm_lease(&node, &d).await {
             Some(c) => c,

@@ -189,6 +189,9 @@ async fn workflow_status(
     headers: axum::http::HeaderMap,
 ) -> Response {
     use crate::types::{Event, Reply, Scope, WorkflowOp};
+    if let Some(resp) = not_serving(&node) {
+        return resp;
+    }
     if !node.verify_headers(&headers, uri.path(), b"") {
         return (StatusCode::UNAUTHORIZED, "bad signature").into_response();
     }
@@ -310,9 +313,22 @@ async fn peer_deliver(State(node): State<Arc<Node>>, req: Request<Body>) -> Resp
     }
 }
 
-async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+/// 503 while the node is fenced or still starting (it has not loaded the
+/// deployment): the sender treats it as not the owner and activates the
+/// cell itself, instead of this node acquiring cells it cannot run yet.
+fn not_serving(node: &Node) -> Option<Response> {
     if node.is_fenced() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response();
+        return Some((StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response());
+    }
+    if !node.is_serving() {
+        return Some((StatusCode::SERVICE_UNAVAILABLE, "starting").into_response());
+    }
+    None
+}
+
+async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+    if let Some(resp) = not_serving(&node) {
+        return resp;
     }
     let (parts, body) = req.into_parts();
     let (head, rest) = match body::read_frame(stream_of(body), MAX_FRAME_HEAD).await {
@@ -363,8 +379,8 @@ async fn peer_ws(State(node): State<Arc<Node>>, req: Request<Body>) -> Response 
 /// `cytra d1`: run a D1 operation, routed to the database's owner. Signed
 /// with the fleet secret like peer dispatch.
 async fn admin_d1(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
-    if node.is_fenced() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response();
+    if let Some(resp) = not_serving(&node) {
+        return resp;
     }
     let (parts, body) = req.into_parts();
     let Ok(body) = axum::body::to_bytes(body, MAX_PEER_JSON).await else {

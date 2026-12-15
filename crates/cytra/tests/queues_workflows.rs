@@ -1227,7 +1227,9 @@ async fn delivered_once(n: &Running, queue: &str, bodies: &[String]) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_that_refuses_leaves_its_batches_to_the_owner() {
     let fleet = qw_fleet().await;
-    let a = fleet.node("a", short_leases).await;
+    // The default event deadline: under load a 3 s one can cut a handler
+    // short, and its retry would look like a second delivery.
+    let a = fleet.node("a", |c| c.rebalance = false).await;
     let (addr, hits) = refusing_peer().await;
     fake_peer(&fleet, "0", addr, false).await;
 
@@ -1250,7 +1252,7 @@ async fn a_peer_that_refuses_leaves_its_batches_to_the_owner() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_starting_peer_is_handed_no_batches() {
     let fleet = qw_fleet().await;
-    let a = fleet.node("a", short_leases).await;
+    let a = fleet.node("a", |c| c.rebalance = false).await;
     let (addr, hits) = refusing_peer().await;
     fake_peer(&fleet, "0", addr, true).await;
 
@@ -1469,14 +1471,20 @@ async fn a_peer_stops_a_batch_whose_lease_it_lost() {
 }
 
 /// A peer that takes a batch and breaks the connection without answering
-/// (it died mid-batch, or reset): the outcome is unknown, so the owner does
-/// not run the batch itself, backs the peer off, and the batch is
-/// redelivered when its lease expires. A peer answering 410 skipped the
-/// batch (its lease had expired): the same.
+/// (it died mid-batch, or reset), or answers 500: the outcome is unknown,
+/// so the owner does not run the batch itself, backs the peer off, and the
+/// batch is redelivered when its lease expires. A peer answering 410
+/// skipped the batch (its lease had expired): the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_or_skipped_hand_over_is_left_to_the_lease() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for answer in [None, Some(&b"HTTP/1.1 410 Gone\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"[..])] {
+    // No answer (the connection breaks), 410 (skipped), and 500 (any status
+    // but 503, 400 and 401 may follow a run, so it is not "not started").
+    for answer in [
+        None,
+        Some(&b"HTTP/1.1 410 Gone\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"[..]),
+        Some(&b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"[..]),
+    ] {
         let fleet = qw_fleet().await;
         let a = fleet.node("a", short_leases).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1573,6 +1581,70 @@ async fn a_starting_node_says_so_and_refuses_batches() {
         cytra::queue::HandOver::Skipped => {}
         other => panic!("{other:?}"),
     }
+    s.shutdown().await;
+    a.node.shutdown().await;
+}
+
+/// A node that restarts within a tick: its peer still sees the previous
+/// session's lease (live, not starting) and forwards dispatches to it. The
+/// starting node answers 503 until it has loaded the deployment, so the
+/// peer runs the cells itself: actor events succeed, and no cell is
+/// acquired by a node that cannot run it yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starting_node_refuses_peer_dispatches() {
+    let fleet = qw_fleet().await;
+    let internal = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = internal.local_addr().unwrap().to_string();
+    let old = cytra::types::NodeLease {
+        node: "s".into(),
+        session: "previous".into(),
+        advertise: addr.clone(),
+        expires_ms: cytra::types::now_ms() + 600_000,
+        started_ms: cytra::types::now_ms(),
+        resident_cells: 0,
+        capacity: 0,
+        starting: false,
+    };
+    fleet.bucket.put_json(&cytra::node::lease_key("s"), &old).await.unwrap();
+    // `a` refreshes its peer view every 4 s, so it keeps the old lease.
+    let a = fleet
+        .node("a", |c| {
+            c.tick = Duration::from_secs(4);
+            c.rebalance = false;
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+
+    // The node restarts: joined (its lease says starting), deployment not
+    // loaded, internal listener serving.
+    let mut cfg = cytra::NodeConfig::new("s", fleet.dir.path().join("s"));
+    cfg.ttl = Duration::from_millis(6000);
+    cfg.tick = Duration::from_millis(100);
+    cfg.exit_on_fence = false;
+    cfg.advertise = addr.clone();
+    let s = cytra::Node::join(cfg, fleet.bucket.clone(), fleet.engine.clone()).await.unwrap();
+    let router = cytra::server::internal_router(s.clone());
+    tokio::spawn(async move { axum::serve(internal, router).await });
+    assert!(!s.is_serving());
+
+    let class = a.node.app().unwrap().classes[0].clone();
+    let mut actor_failures = vec![];
+    let mut taken = vec![];
+    for i in 0..24 {
+        let scope = Scope::actor(&class, &format!("p{i}"));
+        if let Err(e) = a.node.dispatch(scope, Event::Alarm, vec![]).await {
+            actor_failures.push(format!("{e:#}"));
+        }
+        let q = Scope::Queue { name: format!("orphan{i}") };
+        let r = a.node.dispatch(q.clone(), Event::Queue { op: QueueOp::Stats }, vec![]).await;
+        if fleet.owner(&q).await.is_some_and(|o| o.node == "s") {
+            taken.push((format!("orphan{i}"), format!("{r:?}")));
+        }
+    }
+    assert!(actor_failures.is_empty(), "actor dispatches failed: {actor_failures:?}");
+    assert!(taken.is_empty(), "the starting node took cells: {taken:?}");
+    assert!(s.resident().is_empty(), "{:?}", s.resident());
+    s.finish_start().await;
     s.shutdown().await;
     a.node.shutdown().await;
 }

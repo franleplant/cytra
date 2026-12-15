@@ -320,6 +320,11 @@ impl Node {
     /// it can take seconds), then say so in the lease and start the tick.
     pub async fn finish_start(self: &Arc<Self>) {
         let node = self;
+        // A node that finds no deployment (none published yet, or the
+        // bucket failed) serves anyway, so a fleet can start before its
+        // first deploy; the tick keeps polling. Until one loads, peers'
+        // batches are refused (no deployment) and cells it is asked to run
+        // answer "no deployment loaded".
         if let Err(e) = node.poll_deployment().await {
             tracing::warn!("no deployment loaded yet: {e:#}");
         }
@@ -917,7 +922,10 @@ impl Node {
     /// Hand idle cells whose placement target is another node back to the
     /// fleet when this node holds more than its share.
     fn rebalance(&self) {
-        let loads: Vec<_> = self.peers.read().unwrap().iter().map(|(l, _)| l.clone()).collect();
+        // A peer still starting cannot run a cell yet: hand it none.
+        let starting = self.starting_peers.read().unwrap().clone();
+        let loads: Vec<_> =
+            self.peers.read().unwrap().iter().filter(|(l, _)| !starting.contains(&l.node)).map(|(l, _)| l.clone()).collect();
         let cells: Vec<cytra_logic::placement::Resident<String>> = self
             .residents()
             .into_iter()
