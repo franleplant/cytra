@@ -2,7 +2,7 @@
 
 Tessera renders deep Mandelbrot zooms on an rcell fleet. A job is a 1024x1024
 image in 64 tiles. Each job runs as a workflow, its tiles go out on a queue,
-and consumers on every node render them in wasm (supersampled, up to 20,000
+and consumers on every node render them in wasm (supersampled, 16 samples a pixel, up to 8,000
 iterations a sample). Each tile is stored once in the job's cell, which also
 streams it to the browser as it lands. The image is assembled into a PNG in
 the R2 bucket. Tiles are deterministic, so the demo checks every image
