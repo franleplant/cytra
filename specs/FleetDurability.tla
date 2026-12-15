@@ -1,6 +1,6 @@
 --------------------------- MODULE FleetDurability ---------------------------
 (***************************************************************************)
-(* rcell's fleet durability: a write may be acknowledged when every        *)
+(* cytra's fleet durability: a write may be acknowledged when every        *)
 (* follower named in the ownership record holds it on disk (the fleet     *)
 (* proof), instead of after a bucket round trip (the bucket proof). Both   *)
 (* race; either acknowledges.                                              *)
@@ -23,7 +23,7 @@
 (* Bucket contents are simplified to a durable prefix of each epoch's log  *)
 (* (the epoch chain itself is checked in CellPersistence.tla).             *)
 (*                                                                         *)
-(* Code map (crates/rcell-logic/src/fleet.rs, crates/rcell/src/fleet.rs):  *)
+(* Code map (crates/cytra-logic/src/fleet.rs, crates/cytra/src/fleet.rs):  *)
 (*   Acquire      activate(): CAS own.json, carry owed recoveries          *)
 (*   Seal         recovery: a follower persists the seal, sends fragment *)
 (*   RecoverUpload upload the fragment read                              *)

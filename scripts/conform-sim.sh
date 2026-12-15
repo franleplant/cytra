@@ -7,15 +7,15 @@
 # CellPersistence traces come from runs without followers (FleetAck is not
 # in that spec); FleetDurability traces from runs without compaction and GC
 # (not in that spec). Every trace must conform: the code under test, the
-# protocol in crates/rcell-logic, took only steps the spec allows, and the
+# protocol in crates/cytra-logic, took only steps the spec allows, and the
 # spec's invariants held on every matched state.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SEEDS=${1:-50}
 ES=${EVERYSTATE:-everystate}
-cargo build -q --release -p rcell-sim
-SIM=target/release/rcell-sim
-OUT=$(mktemp -d "${TMPDIR:-/tmp}/rcell-conform.XXXXXX")
+cargo build -q --release -p cytra-sim
+SIM=target/release/cytra-sim
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/cytra-conform.XXXXXX")
 fail=0
 
 check() { # name spec flags...

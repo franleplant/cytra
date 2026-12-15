@@ -23,7 +23,7 @@
 //! and is not applied until `prev` is stored. Without it, a paint lost with
 //! a dying owner and resent later would land after the sender's next one.
 use crate::protocol::*;
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
 const VIEWER: &str = "viewer";

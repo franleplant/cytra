@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// The canvas demo: local S3, three rcell nodes behind a front door, and bots
+// The canvas demo: local S3, three cytra nodes behind a front door, and bots
 // painting a 256x256 canvas made of 16 tile cells. Painters work toward a
 // target picture; vandals splash paint over it; you kill nodes. (16 tiles,
 // not more: a browser opens WebSocket handshakes one at a time per host.) At the end,
 // `verify` proves the picture, the logs, every view and the leaderboard agree.
 //
-//   cargo build -p rcell --release
+//   cargo build -p cytra --release
 //   (cd examples/canvas && cargo build --release --target wasm32-wasip2)
 //   node examples/canvas/tools/demo.mjs [--port 9300] [--door 8100]
 //
@@ -27,7 +27,7 @@ import { target } from "../public/target.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, "../../..");
-const RCELL = join(ROOT, "target/release/rcell");
+const CYTRA = join(ROOT, "target/release/cytra");
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []),
 );
@@ -39,7 +39,7 @@ const INFLIGHT = Number(args.inflight ?? 1);       // a painter's unconfirmed pa
 // Kept below the fleet's capacity, so a paint waits on a commit, not a queue.
 const VANDALS = Number(args.vandals ?? 4);
 const SPLASH_MS = Number(args["splash-ms"] ?? 500);
-const STATE = join(ROOT, `.rcell/canvas-demo-${Date.now().toString(36)}`);
+const STATE = join(ROOT, `.cytra/canvas-demo-${Date.now().toString(36)}`);
 const NODES = [
   { id: "a", port: 8101 },
   { id: "b", port: 8111 },
@@ -47,12 +47,12 @@ const NODES = [
 ];
 const env = {
   ...process.env,
-  RCELL_BUCKET: "s3://canvas",
-  RCELL_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
-  RCELL_REGION: "us-east-1",
-  AWS_ACCESS_KEY_ID: "rcell",
-  AWS_SECRET_ACCESS_KEY: "rcell-local-secret",
-  RCELL_TTL_MS: "3000",
+  CYTRA_BUCKET: "s3://canvas",
+  CYTRA_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
+  CYTRA_REGION: "us-east-1",
+  AWS_ACCESS_KEY_ID: "cytra",
+  AWS_SECRET_ACCESS_KEY: "cytra-local-secret",
+  CYTRA_TTL_MS: "3000",
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const children = new Set();
@@ -60,15 +60,15 @@ const TARGET = target();
 
 function run(name, argv) {
   const log = openSync(join(STATE, `${name}.log`), "a");
-  const p = spawn(RCELL, argv, { env, stdio: ["ignore", log, log] });
+  const p = spawn(CYTRA, argv, { env, stdio: ["ignore", log, log] });
   children.add(p);
   p.on("exit", () => children.delete(p));
   return p;
 }
 
-function rcell(argv) {
+function cytra(argv) {
   return new Promise((ok, fail) =>
-    execFile(RCELL, argv, { env, cwd: ROOT, maxBuffer: 1 << 22 }, (e, out, err) => (e ? fail(new Error(err || e.message)) : ok(out))),
+    execFile(CYTRA, argv, { env, cwd: ROOT, maxBuffer: 1 << 22 }, (e, out, err) => (e ? fail(new Error(err || e.message)) : ok(out))),
   );
 }
 
@@ -96,7 +96,7 @@ mkdirSync(STATE, { recursive: true });
 console.log(`state in ${STATE}`);
 run("s3", ["s3", "--data", join(STATE, "s3"), "--listen", `127.0.0.1:${S3_PORT}`, "--create-bucket", "canvas"]);
 await sleep(500);
-await rcell(["deploy", "examples/canvas", "--no-build"]);
+await cytra(["deploy", "examples/canvas", "--no-build"]);
 
 function startNode(n) {
   n.proc = run(n.id, [
@@ -137,7 +137,7 @@ const event = (text, kind = "info") => {
 async function pollCells() {
   for (;;) {
     try {
-      const out = await rcell(["cells", "Tile"]);
+      const out = await cytra(["cells", "Tile"]);
       for (const line of out.trim().split("\n")) {
         const [scope, owner] = line.split("\t");
         const tile = scope?.split(/[:/]/).pop();

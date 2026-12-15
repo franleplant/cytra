@@ -1,7 +1,7 @@
 //! Static assets plus a D1 database.
 //!
 //! The node serves `public/` before this worker runs (see `assets` in
-//! rcell.json). The worker handles `/api/*`:
+//! cytra.json). The worker handles `/api/*`:
 //!
 //!   GET    /api/notes             -> every note (D1 `all()`)
 //!   POST   /api/notes             -> insert the body as a note (D1 `run()`)
@@ -15,7 +15,7 @@
 //!   POST   /api/tally/<name>      -> an actor that writes to D1 and its storage
 //!
 //! Any other path that reaches the worker answers `worker: <path>`.
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 use serde_json::json;
 
 fn db() -> D1 {
@@ -143,4 +143,4 @@ impl Worker for App {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [Tally]);
+cytra_sdk::app!(worker = App, actors = [Tally]);
