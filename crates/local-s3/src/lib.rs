@@ -44,6 +44,16 @@ use std::sync::Mutex;
 /// keys like `a` and `a/b` never collide as file versus directory.
 const FILE_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.');
 
+/// Object file names: like FILE_SAFE but with `.` encoded too, so no object
+/// file name contains a dot, and temporary files (`<name>.tmp-<uuid>`) and
+/// the older layout's `<name>.meta` files can never be taken for objects.
+const OBJECT_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
+
+/// The first bytes of an object file: magic, then the metadata's length
+/// (u32 LE), the metadata (JSON) and the body. One file per object, so one
+/// rename commits an object, metadata and body together.
+const MAGIC: &[u8; 4] = b"LS3\x01";
+
 #[derive(Clone)]
 pub struct LocalS3 {
     root: Arc<PathBuf>,
@@ -73,6 +83,10 @@ struct Meta {
     content_type: Option<String>,
     #[serde(default)]
     user: BTreeMap<String, String>,
+    /// Stored in the older two-file layout (`<name>` + `<name>.meta`, with
+    /// dots kept in the name); read as such until the next write.
+    #[serde(skip)]
+    legacy: bool,
 }
 
 impl LocalS3 {
@@ -140,8 +154,20 @@ impl LocalS3 {
             m.lock().unwrap().entry(bucket.to_string()).or_default().insert(key.to_string(), body);
             return Ok(());
         }
-        let (path, meta) = (self.object_path(bucket, key), meta.clone());
-        io(move || write_object(&path, &body, &meta)).await
+        let (path, legacy, meta) = (self.object_path(bucket, key), self.legacy_path(bucket, key), meta.clone());
+        io(move || {
+            write_object(&path, &body, &meta)?;
+            // A key the older layout held: its files go once the new one is
+            // committed (a crash in between leaves both; the new one wins).
+            if legacy != path {
+                let _ = std::fs::remove_file(meta_path(&legacy));
+                let _ = std::fs::remove_file(&legacy);
+            } else {
+                let _ = std::fs::remove_file(meta_path(&legacy));
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// An object's body. The caller holds the key's lock.
@@ -155,8 +181,14 @@ impl LocalS3 {
                 .cloned()
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, key.to_string()));
         }
+        if self.meta(bucket, key).is_some_and(|m| m.legacy) {
+            let path = self.legacy_path(bucket, key);
+            return io(move || std::fs::read(&path)).await.map(Bytes::from);
+        }
         let path = self.object_path(bucket, key);
-        io(move || std::fs::read(&path)).await.map(Bytes::from)
+        let file = io(move || std::fs::read(&path)).await?;
+        let (_, at) = parse_header(&file).ok_or_else(|| std::io::Error::other("corrupt object file"))?;
+        Ok(Bytes::from(file).slice(at..))
     }
 
     /// Remove an object's body. The caller holds the key's lock.
@@ -167,10 +199,11 @@ impl LocalS3 {
             }
             return;
         }
-        let p = self.object_path(bucket, key);
+        let (p, legacy) = (self.object_path(bucket, key), self.legacy_path(bucket, key));
         io(move || {
-            let _ = std::fs::remove_file(meta_path(&p));
             let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(meta_path(&legacy));
+            let _ = std::fs::remove_file(&legacy);
         })
         .await;
     }
@@ -246,8 +279,11 @@ impl LocalS3 {
         self.bucket_dir(bucket).join("uploads")
     }
     fn object_path(&self, bucket: &str, key: &str) -> PathBuf {
-        self.objects_dir(bucket)
-            .join(utf8_percent_encode(key, FILE_SAFE).to_string())
+        self.objects_dir(bucket).join(utf8_percent_encode(key, OBJECT_SAFE).to_string())
+    }
+    /// Where the older layout kept `key`'s body (its metadata: `<path>.meta`).
+    fn legacy_path(&self, bucket: &str, key: &str) -> PathBuf {
+        self.objects_dir(bucket).join(utf8_percent_encode(key, FILE_SAFE).to_string())
     }
 }
 
@@ -265,24 +301,81 @@ fn meta_path(data: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn read_meta(data: &Path) -> Option<Meta> {
+/// An older-layout object's metadata.
+fn read_legacy_meta(data: &Path) -> Option<Meta> {
     let bytes = std::fs::read(meta_path(data)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let mut m: Meta = serde_json::from_slice(&bytes).ok()?;
+    m.legacy = true;
+    Some(m)
 }
 
-/// Write data and metadata via temp files and renames. The metadata rename is
-/// the commit point: an object without a `.meta` file does not exist.
-fn write_object(data_path: &Path, body: &[u8], meta: &Meta) -> std::io::Result<()> {
-    let tmp_data = data_path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let tmp_meta = data_path.with_extension(format!("tmpm-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp_data, body)?;
-    std::fs::write(&tmp_meta, serde_json::to_vec(meta).unwrap())?;
-    // Remove the old commit marker first so a crash between the renames
-    // leaves "absent", never new metadata over old data.
-    let _ = std::fs::remove_file(meta_path(data_path));
-    std::fs::rename(&tmp_data, data_path)?;
-    std::fs::rename(&tmp_meta, meta_path(data_path))?;
-    Ok(())
+/// The metadata in an object file's header, and where its body starts.
+fn parse_header(file: &[u8]) -> Option<(Meta, usize)> {
+    if file.len() < 8 || &file[..4] != MAGIC {
+        return None;
+    }
+    let n = u32::from_le_bytes(file[4..8].try_into().ok()?) as usize;
+    let meta = serde_json::from_slice(file.get(8..8 + n)?).ok()?;
+    Some((meta, 8 + n))
+}
+
+/// An object file's metadata, reading only its header.
+fn read_header(path: &Path) -> Option<Meta> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    if &head[..4] != MAGIC {
+        return None;
+    }
+    let n = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
+    let mut meta = vec![0u8; n];
+    f.read_exact(&mut meta).ok()?;
+    serde_json::from_slice(&meta).ok()
+}
+
+/// Write an object (header and body) to a temporary file, flush it to the
+/// device, and rename it over the object's path: the rename is the commit
+/// point, so the object is either the old one or the new one, whole, even
+/// across a crash or an error part way.
+fn write_object(path: &Path, body: &[u8], meta: &Meta) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let meta = serde_json::to_vec(meta).unwrap();
+    let result = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(MAGIC)?;
+        f.write_all(&(meta.len() as u32).to_le_bytes())?;
+        f.write_all(&meta)?;
+        f.write_all(body)?;
+        fsync(&f)?;
+        std::fs::rename(&tmp, path)?;
+        // The rename itself reaches the device with the directory.
+        if let Some(dir) = path.parent() {
+            fsync(&std::fs::File::open(dir)?)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Hand a file's data to the device (`fsync`, not a full cache flush: this
+/// is a development server, and a full flush per write is what makes disks
+/// stall for everyone else).
+fn fsync(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    f.sync_data()
 }
 
 /// Run file IO on the blocking pool. Under disk pressure (another process
@@ -417,6 +510,13 @@ async fn serve(s3: LocalS3, parts: axum::http::request::Parts, body: Bytes) -> R
     if !bucket_exists {
         return error(StatusCode::NOT_FOUND, "NoSuchBucket", &bucket);
     }
+    // Upload ids are ours (32 hex digits) and name a directory: refuse any
+    // other, such as `../x`.
+    if let Some(id) = q.get("uploadId") {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return error(StatusCode::NOT_FOUND, "NoSuchUpload", id);
+        }
+    }
     match *m {
         Method::PUT if q.contains_key("uploadId") => upload_part(&s3, &bucket, &q, body).await,
         Method::PUT => {
@@ -498,6 +598,7 @@ async fn put_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, body: 
         last_modified: now_millis(),
         content_type: header(h, "content-type").map(String::from),
         user: user_meta(h),
+        legacy: false,
     };
     if let Err(e) = s3.store(bucket, key, body, &meta).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
@@ -515,6 +616,9 @@ async fn copy_object(s3: &LocalS3, bucket: &str, key: &str, src: &str, h: &Heade
     };
     // The source as one committed version (under its lock), then the
     // destination under its own: never two key locks at once.
+    if !s3.ensure_bucket(src_bucket).await {
+        return error(StatusCode::NOT_FOUND, "NoSuchBucket", src_bucket);
+    }
     let (src_meta, data) = {
         let _k = s3.key_lock(src_bucket, src_key).await;
         let Some(src_meta) = s3.meta(src_bucket, src_key) else {
@@ -531,6 +635,7 @@ async fn copy_object(s3: &LocalS3, bucket: &str, key: &str, src: &str, h: &Heade
     }
     let meta = Meta {
         last_modified: now_millis(),
+        legacy: false,
         ..src_meta
     };
     if let Err(e) = s3.store(bucket, key, data, &meta).await {
@@ -619,14 +724,28 @@ async fn get_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, head: 
 fn all_keys_from_disk(s3: &LocalS3, bucket: &str) -> Vec<(String, Meta)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(s3.objects_dir(bucket)) else { return out };
+    let mut current = HashMap::new();
+    let mut legacy = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let Some(stem) = name.strip_suffix(".meta") else { continue };
-        let key = percent_decode_str(stem).decode_utf8_lossy().to_string();
-        if let Some(meta) = read_meta(&entry.path().with_file_name(stem)) {
-            out.push((key, meta));
+        if let Some(stem) = name.strip_suffix(".meta") {
+            // The older layout: `<stem>` holds the body (dots kept).
+            let key = percent_decode_str(stem).decode_utf8_lossy().to_string();
+            if let Some(meta) = read_legacy_meta(&entry.path().with_file_name(stem)) {
+                legacy.push((key, meta));
+            }
+        } else if !name.contains('.') {
+            if let Some(meta) = read_header(&entry.path()) {
+                current.insert(percent_decode_str(&name).decode_utf8_lossy().to_string(), meta);
+            }
         }
     }
+    // An object in both layouts (a crash after the new write committed,
+    // before the old files went): the new one.
+    for (key, meta) in legacy {
+        current.entry(key).or_insert(meta);
+    }
+    out.extend(current);
     out
 }
 
@@ -871,6 +990,7 @@ async fn complete_multipart(
         last_modified: now_millis(),
         content_type: info.content_type,
         user: info.user,
+        legacy: false,
     };
     if let Err(e) = s3.store(bucket, key, Bytes::from(data), &meta).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());

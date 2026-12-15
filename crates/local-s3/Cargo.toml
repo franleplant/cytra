@@ -29,6 +29,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 httpdate = "1"
+libc = "0.2"
 
 [dev-dependencies]
 object_store = { workspace = true, features = ["aws"] }
