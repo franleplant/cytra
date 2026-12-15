@@ -7,7 +7,7 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-rcell-sdk = { path = "../../crates/rcell-sdk" }
+cytra-sdk = { path = "../../crates/cytra-sdk" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

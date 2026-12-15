@@ -2,7 +2,7 @@
 //!
 //! An invoice is the plan's monthly price plus overage: every started
 //! block of 100 events beyond the plan's included events costs 5 cents.
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 
 pub struct Plan {
     pub name: &'static str,

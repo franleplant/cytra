@@ -1,4 +1,4 @@
-//! Ferrylog: a small multi-tenant subscription SaaS on rcell (hosted log
+//! Ferrylog: a small multi-tenant subscription SaaS on cytra (hosted log
 //! search, billed per plan plus events ingested).
 //!
 //! Cells:
@@ -23,8 +23,8 @@ mod directory;
 mod plans;
 mod tenant;
 
-use rcell_sdk::prelude::*;
-use rcell_sdk::serde_json::{json, Value};
+use cytra_sdk::prelude::*;
+use cytra_sdk::serde_json::{json, Value};
 use serde::Deserialize;
 
 fn var_num<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -164,4 +164,4 @@ impl Worker for App {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [tenant::Tenant], workflows = [billing::BillingFlow]);
+cytra_sdk::app!(worker = App, actors = [tenant::Tenant], workflows = [billing::BillingFlow]);

@@ -1,6 +1,6 @@
 # saas
 
-Ferrylog, a small multi-tenant subscription SaaS on rcell: hosted log
+Ferrylog, a small multi-tenant subscription SaaS on cytra: hosted log
 search, billed per plan plus events ingested. Every tenant's billing, from
 signup to its last renewal, is a durable workflow. The demo runs it on three
 nodes against a mock payment provider that fails 30% of charges and a mock
@@ -33,7 +33,7 @@ signup ──▶ worker ──▶ workflow billing/<id> ──▶ Tenant:<id>   
   ```
 
   The trial is 6 s, the card wait 10 s, a billing period 10 s and there are
-  3 invoices (`vars` in `rcell.json`). A charge that fails 13 times makes
+  3 invoices (`vars` in `cytra.json`). A charge that fails 13 times makes
   the tenant `past_due`.
 - **The D1 directory** (`src/directory.rs`) has one row per tenant for the
   admin view. Writers send each new summary to the `directory-updates`
@@ -76,7 +76,7 @@ So every side effect is made safe to repeat:
 ```sh
 just saas-demo
 # or:
-cargo build -p rcell --release
+cargo build -p cytra --release
 (cd examples/saas && cargo build --release --target wasm32-wasip2)
 node examples/saas/tools/demo.mjs
 ```
@@ -149,7 +149,7 @@ idempotent replays the provider saw, and the kills and workflow moves.
 
 ## Local S3 in memory
 
-The demo runs `rcell s3 --memory`. With three nodes on one laptop, each
+The demo runs `cytra s3 --memory`. With three nodes on one laptop, each
 follower flushes the drive cache on its commits (`F_FULLFSYNC`), and a
 file-backed local S3 on the same disk then stalls for seconds at a time,
 longer than a 3 s lease survives. The S3 process is never killed in the

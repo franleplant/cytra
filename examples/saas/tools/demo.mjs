@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The SaaS demo: Ferrylog on three rcell nodes behind a front door, with a
+// The SaaS demo: Ferrylog on three cytra nodes behind a front door, with a
 // mock payment provider and a mock email service as the outside world.
 // A signup storm creates hundreds of tenants; each one's billing runs as a
 // workflow instance (provision, welcome email, trial, wait for a card,
@@ -8,7 +8,7 @@
 // responses after charging. You kill nodes. `verify` checks the
 // application against the provider's and the email service's ledgers.
 //
-//   cargo build -p rcell --release
+//   cargo build -p cytra --release
 //   (cd examples/saas && cargo build --release --target wasm32-wasip2)
 //   node examples/saas/tools/demo.mjs [--tenants 240] [--signup-ms 120]
 //
@@ -30,22 +30,22 @@ import { paymentProvider, emailService } from "./mocks.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, "../../..");
-const RCELL = join(ROOT, "target/release/rcell");
+const CYTRA = join(ROOT, "target/release/cytra");
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]?.startsWith("--") ? "1" : all[i + 1] ?? "1"]] : acc), []),
 );
 const PORT = Number(args.port ?? 9400);
 const DOOR_PORT = Number(args.door ?? 8400);
 const S3_PORT = Number(args.s3 ?? 9410);
-// The application's vars (examples/saas/rcell.json) name these two ports.
+// The application's vars (examples/saas/cytra.json) name these two ports.
 const PAY_PORT = 9401;
 const MAIL_PORT = 9402;
 const TENANTS = Number(args.tenants ?? 200);
 const SIGNUP_MS = Number(args["signup-ms"] ?? 150);    // between two signups in the storm
 const CARD_SHARE = Number(args["card-share"] ?? 0.8);  // tenants that add a card in time
 const USAGE_MS = Number(args["usage-ms"] ?? 3000);     // mean pause between a tenant's usage posts
-const STATE = join(ROOT, `.rcell/saas-demo-${Date.now().toString(36)}`);
-const APP = JSON.parse(readFileSync(join(here, "../rcell.json"), "utf8"));
+const STATE = join(ROOT, `.cytra/saas-demo-${Date.now().toString(36)}`);
+const APP = JSON.parse(readFileSync(join(here, "../cytra.json"), "utf8"));
 const TRIAL_MS = Number(APP.vars.TRIAL_MS);
 const CARD_TIMEOUT_MS = Number(APP.vars.CARD_TIMEOUT_MS);
 const PERIOD_MS = Number(APP.vars.PERIOD_MS);
@@ -57,12 +57,12 @@ const NODES = [
 ];
 const env = {
   ...process.env,
-  RCELL_BUCKET: "s3://saas",
-  RCELL_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
-  RCELL_REGION: "us-east-1",
-  AWS_ACCESS_KEY_ID: "rcell",
-  AWS_SECRET_ACCESS_KEY: "rcell-local-secret",
-  RCELL_TTL_MS: "3000",
+  CYTRA_BUCKET: "s3://saas",
+  CYTRA_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
+  CYTRA_REGION: "us-east-1",
+  AWS_ACCESS_KEY_ID: "cytra",
+  AWS_SECRET_ACCESS_KEY: "cytra-local-secret",
+  CYTRA_TTL_MS: "3000",
   ...(args.log ? { RUST_LOG: args.log } : {}),
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -70,15 +70,15 @@ const children = new Set();
 
 function run(name, argv) {
   const log = openSync(join(STATE, `${name}.log`), "a");
-  const p = spawn(RCELL, argv, { env, stdio: ["ignore", log, log] });
+  const p = spawn(CYTRA, argv, { env, stdio: ["ignore", log, log] });
   children.add(p);
   p.on("exit", () => children.delete(p));
   return p;
 }
 
-function rcell(argv) {
+function cytra(argv) {
   return new Promise((ok, fail) =>
-    execFile(RCELL, argv, { env, cwd: ROOT, maxBuffer: 1 << 24 }, (e, out, err) => (e ? fail(new Error(err || e.message)) : ok(out))),
+    execFile(CYTRA, argv, { env, cwd: ROOT, maxBuffer: 1 << 24 }, (e, out, err) => (e ? fail(new Error(err || e.message)) : ok(out))),
   );
 }
 
@@ -115,7 +115,7 @@ console.log(`state in ${STATE}`);
 // killed in this demo; the nodes are.)
 run("s3", ["s3", "--memory", "--data", join(STATE, "s3"), "--listen", `127.0.0.1:${S3_PORT}`, "--create-bucket", "saas"]);
 await sleep(500);
-await rcell(["deploy", "examples/saas", "--no-build"]);
+await cytra(["deploy", "examples/saas", "--no-build"]);
 
 function startNode(n) {
   n.proc = run(n.id, [
@@ -126,7 +126,7 @@ function startNode(n) {
 }
 for (const n of NODES) startNode(n);
 await Promise.all(NODES.map((n) => waitHttp(`http://127.0.0.1:${n.port + 1}/healthz`)));
-console.log(await rcell(["d1", "migrations", "apply", "DB", "--path", "examples/saas"]));
+console.log(await cytra(["d1", "migrations", "apply", "DB", "--path", "examples/saas"]));
 console.log(`fleet up: ${NODES.map((n) => `${n.id}=${n.url}`).join(" ")}`);
 
 // ----- tenants the bots sign up ---------------------------------------------
@@ -222,12 +222,12 @@ async function pollDirectory() {
 
 // Which node runs each tenant's workflow instance: every node's resident
 // cells, from its internal `/state` route (signed with the fleet secret, as
-// `rcell` signs it). Polling the nodes keeps this load off the bucket.
+// `cytra` signs it). Polling the nodes keeps this load off the bucket.
 let peerSecret = null;
 function signed(n, path) {
   const to = `127.0.0.1:${n.port + 1}`, ts = String(Date.now()), nonce = randomUUID().replaceAll("-", "");
   const sig = createHmac("sha256", peerSecret).update(`${ts}\n${nonce}\n${to}\n${path}\n`).digest("hex");
-  return { "x-rcell-ts": ts, "x-rcell-nonce": nonce, "x-rcell-to": to, "x-rcell-sig": sig };
+  return { "x-cytra-ts": ts, "x-cytra-nonce": nonce, "x-cytra-to": to, "x-cytra-sig": sig };
 }
 
 async function pollOwners() {

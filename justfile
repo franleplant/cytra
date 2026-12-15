@@ -67,6 +67,6 @@ canvas-demo:
 
 # The SaaS billing demo (examples/saas): dashboard on :9400.
 saas-demo:
-    cargo build -p rcell --release
+    cargo build -p cytra --release
     cd examples/saas && cargo build --release --target wasm32-wasip2
     node examples/saas/tools/demo.mjs

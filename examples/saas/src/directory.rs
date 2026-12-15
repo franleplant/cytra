@@ -13,8 +13,8 @@
 //! update carries the tenant's version and loses to a newer one: duplicates
 //! and late arrivals leave the row at the newest summary.
 use crate::tenant::Summary;
-use rcell_sdk::prelude::*;
-use rcell_sdk::serde_json::{Map, Value};
+use cytra_sdk::prelude::*;
+use cytra_sdk::serde_json::{Map, Value};
 use serde::{Deserialize, Serialize};
 
 const QUEUE: &str = "DIRECTORY";

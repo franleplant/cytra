@@ -151,8 +151,8 @@ async fn slow_lease_writes(req: axum::extract::Request, next: axum::middleware::
 async fn slow_lease_renewals_do_not_fence_a_healthy_node() {
     let fleet = Fleet::start_behind(|r| r.layer(axum::middleware::from_fn(slow_lease_writes))).await;
     let config = serde_json::json!({ "name": "counter", "vars": { "GREETING_TARGET": "tests" } });
-    let config: rcell::config::AppConfig = serde_json::from_value(config).unwrap();
-    rcell::deploy::publish(&fleet.bucket, &fleet.engine, config, &common::example_wasm("counter"))
+    let config: cytra::config::AppConfig = serde_json::from_value(config).unwrap();
+    cytra::deploy::publish(&fleet.bucket, &fleet.engine, config, &common::example_wasm("counter"))
         .await
         .unwrap();
     let n = fleet.node("a", |c| c.ttl = Duration::from_millis(3000)).await;
