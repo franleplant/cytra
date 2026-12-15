@@ -188,7 +188,7 @@ The platform surface, defined in [wit/cytra.wit](wit/cytra.wit):
 | Streams | `stream::request_body()` reads a request incrementally, `stream::respond()` writes a response as it is produced, `stub.fetch_streaming()` and `stream::fetch()` stream both ways, `StreamedResponse::respond()` proxies without copying |
 | Queues | `Queue::new("BINDING").send(body, opts)` / `send_batch`, acknowledged once durable; `Worker::queue(batch)` consumes with per-message `ack`/`retry`, batching, delays, retries and a dead-letter queue; at least once, each queue is a replicated cell |
 | Workflows | `WorkflowEntrypoint::run(event, step)` with durable `step.do_`, `do_with` (retries, backoff), `sleep`, `sleep_until`, `wait_for_event`; `Workflow::new("BINDING").create/get`, `status`, `pause`, `resume`, `terminate`, `send_event`; each instance is a replicated cell, replayed on resume |
-| Other | `var()`, outbound `fetch()`, `log::*`, `now_ms()` |
+| Other | `var()` (`var("CYTRA_NODE_ID")` names the node running the event, unless the app sets that variable), outbound `fetch()`, `log::*`, `now_ms()` |
 | Limits | 128 MB memory per instance; 30 s per event without progress, including time spent waiting in host calls (a streamed body resets it on progress); buffered bodies and buffered `fetch` responses up to 100 MB, streamed bodies unlimited; application SQL: one statement per call, 10 s per statement, 100,000 rows and 64 MB per result, no transaction control, ATTACH, temporary tables, virtual tables other than FTS3/4/5 and R-Tree, pragmas outside an allowlist, or `_cytra_`/`_litestream_` tables; re-entrant calls run on a second instance of the actor (shared storage, not in-memory fields), nested up to 4 deep |
 
 Application config is `cytra.json`, the analogue of `wrangler.json`:
@@ -239,8 +239,25 @@ impl Worker for App {
 ```
 
 The queue's owner node leases a batch (bumping each message's `attempts` and
-hiding it until the lease expires), makes the lease durable, runs the
-handler, and settles the batch. A batch is due when `max_batch_size`
+hiding it until the lease expires), makes the lease durable, has the
+handler run, and settles the batch. The handler runs on the live node with
+the fewest batches the owner has handed out and not seen finish (the owner
+included), so one queue's consumers spread over the fleet. A node still
+starting (compiling the deployment) gets no batches. A peer that cannot be
+reached, or refuses before starting (another deployment version, no
+consumer for the queue), leaves the batch to the owner and gets none for
+5 s; a peer that dies while running it leaves it to its lease. A peer
+renews a batch's lease before running it and skips the batch (answering
+410) if the lease expired, so a hand-over that stalls past the lease never
+runs a batch that has been redelivered. While a handler runs, its node
+renews the lease by the queue owner's visibility; when a renewal is
+refused, or none gets through before the lease may have expired (the owner
+crashed and the takeover is slower than the lease), it stops the handler's
+wasm instance and does not settle, so a redelivered batch does not run
+beside its first handler. A host call the stopped handler had already made
+(a call to an actor, a queue send) may still complete: delivery stays at
+least once. A node still starting answers peers with 503 until it has
+loaded the deployment, so they run the cell or the batch themselves. A batch is due when `max_batch_size`
 messages are visible or `max_batch_timeout` seconds after the oldest one
 became visible; delayed and retried messages wake the queue through the same
 alarm and `wake/` hints actors use. A message that fails `max_retries + 1`
@@ -521,6 +538,7 @@ and refuses a store that ignores conditions.
 | `examples/chat` | WebSocket chat rooms and streamed bodies (test fixture) |
 | `examples/chat-app` | a complete chat app with a web UI, plus a correctness and latency harness |
 | `examples/canvas` | a shared pixel canvas in 16 tile cells, with a fleet demo that kills nodes and proves the picture, logs, views and leaderboard agree |
+| `examples/render` | Tessera, a render farm: each job a workflow that fans tiles out on a queue rendered in wasm on every node, with a fleet demo that kills nodes mid-render and checks every image bit-exact against a JavaScript reference |
 | `examples/queues-workflows` | a queue consumer and a workflow |
 
 ## License

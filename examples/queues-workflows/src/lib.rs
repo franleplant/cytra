@@ -8,7 +8,8 @@
 //!   POST /wf/<BINDING>/<id>/<pause|resume|terminate>
 //!   POST /wf/<BINDING>/<id>/event/<type>   JSON payload -> sendEvent
 //!
-//! The consumer records every delivery in the `Sink` actor, then settles
+//! The consumer records every delivery in the `Sink` actor (with the node
+//! that ran it, `var("CYTRA_NODE_ID")`), then settles
 //! by body prefix: `retry...` retries the message, `throw...` makes the
 //! handler fail (unsettled messages retry), `slow...` takes 1.5 s, anything
 //! else is acknowledged. A batch holding a `hold...` message takes 600 ms
@@ -334,6 +335,7 @@ impl Worker for App {
                     "batch_size": size,
                     "timestamp": m.timestamp_ms,
                     "at": now_ms(),
+                    "node": var("CYTRA_NODE_ID"),
                 }))?,
             )?;
             if body.starts_with("slow") {

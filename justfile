@@ -34,6 +34,7 @@ example:
     cd examples/queues-workflows && cargo build --release --target wasm32-wasip2
     cd examples/chat-app && cargo build --release --target wasm32-wasip2
     cd examples/canvas && cargo build --release --target wasm32-wasip2
+    cd examples/render && cargo build --release --target wasm32-wasip2
 
 # The chat app (examples/chat-app) on the dev loop.
 chat:
@@ -63,3 +64,9 @@ canvas-demo:
     cargo build -p cytra --release
     cd examples/canvas && cargo build --release --target wasm32-wasip2
     node examples/canvas/tools/demo.mjs
+
+# The render farm demo (examples/render): dashboard on :9600.
+render-demo:
+    cargo build -p cytra --release
+    cd examples/render && cargo build --release --target wasm32-wasip2
+    node examples/render/tools/demo.mjs
