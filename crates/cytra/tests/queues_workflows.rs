@@ -386,16 +386,24 @@ async fn a_group_commit_that_cannot_be_proven_acknowledges_nothing() {
 
     let (grouped_before, _) = grouped(&[&a]);
     outage.store(true, Ordering::SeqCst);
-    let mut tasks = Vec::new();
-    for i in 0..40 {
-        let node = a.node.clone();
-        tasks.push(tokio::spawn(async move { node.dispatch(jobs(), send_op(&format!("lost-{i}")), vec![]).await }));
+    // The first send can start a proof alone and fence the cell before the
+    // rest join it, so burst until at least one group commit has formed.
+    let mut grouped_after = grouped_before;
+    for round in 0..10 {
+        let mut tasks = Vec::new();
+        for i in 0..40 {
+            let node = a.node.clone();
+            tasks.push(tokio::spawn(async move { node.dispatch(jobs(), send_op(&format!("lost-{round}-{i}")), vec![]).await }));
+        }
+        for t in tasks {
+            let r = t.await.unwrap();
+            assert!(!matches!(r, Ok(Reply::Unit)), "a send was acknowledged during the outage: {r:?}");
+        }
+        grouped_after = grouped(&[&a]).0;
+        if grouped_after > grouped_before {
+            break;
+        }
     }
-    for t in tasks {
-        let r = t.await.unwrap();
-        assert!(!matches!(r, Ok(Reply::Unit)), "a send was acknowledged during the outage: {r:?}");
-    }
-    let (grouped_after, _) = grouped(&[&a]);
     assert!(grouped_after > grouped_before, "no group commit formed during the outage");
     outage.store(false, Ordering::SeqCst);
 
