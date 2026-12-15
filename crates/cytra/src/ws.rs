@@ -354,7 +354,10 @@ impl Node {
                 tracing::debug!(edge = %edge.node, "dropping {} queued WebSocket frames: {e}", frames.len());
                 continue;
             }
-            let missing = match self.send_to_edge(&edge, frames).await {
+            // The frames may leave only while the lease holds, so the send
+            // gets no longer than what is left of it.
+            let sent = tokio::time::timeout(self.lease_left(), self.send_to_edge(&edge, frames)).await;
+            let missing = match sent.unwrap_or_else(|_| Err(anyhow::anyhow!("the lease ran out while sending"))) {
                 Ok(r) => r.missing,
                 Err(e) => {
                     tracing::debug!(edge = %edge.node, "websocket frames not delivered: {e:#}");

@@ -363,12 +363,13 @@ async fn a_restart_waits_out_the_previous_sessions_lease() {
 
 static HOLD_TOMBSTONE: AtomicBool = AtomicBool::new(false);
 static TOMBSTONE_HELD: AtomicBool = AtomicBool::new(false);
-static ARM_RELEASE: AtomicBool = AtomicBool::new(false);
 static RELEASE_TOMBSTONE: AtomicBool = AtomicBool::new(false);
+static TOMBSTONE_STATUS: AtomicU32 = AtomicU32::new(0);
 
 /// While HOLD_TOMBSTONE, the release of node a's lease (a write with
-/// `expires_ms` 0, the old session's graceful shutdown) is held until a
-/// renewal of the new session has landed (once ARM_RELEASE is set).
+/// `expires_ms` 0) is held until RELEASE_TOMBSTONE, then forwarded to the
+/// bucket by a task of its own, which goes on after the old session gave
+/// up waiting; the bucket's answer is recorded in TOMBSTONE_STATUS.
 async fn slow_release(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     if !is_lease(&req, axum::http::Method::PUT, "a") {
         return next.run(req).await;
@@ -377,26 +378,29 @@ async fn slow_release(req: axum::extract::Request, next: axum::middleware::Next)
     let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
     let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes.clone()));
     let tombstone = String::from_utf8_lossy(&bytes).contains("\"expires_ms\":0");
-    if tombstone && HOLD_TOMBSTONE.swap(false, Ordering::SeqCst) {
-        TOMBSTONE_HELD.store(true, Ordering::SeqCst);
+    if !(tombstone && HOLD_TOMBSTONE.swap(false, Ordering::SeqCst)) {
+        return next.run(req).await;
+    }
+    TOMBSTONE_HELD.store(true, Ordering::SeqCst);
+    let forward = tokio::spawn(async move {
         let until = Instant::now() + Duration::from_secs(60);
         while !RELEASE_TOMBSTONE.load(Ordering::SeqCst) && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-    }
-    let resp = next.run(req).await;
-    if !tombstone && ARM_RELEASE.load(Ordering::SeqCst) {
-        RELEASE_TOMBSTONE.store(true, Ordering::SeqCst);
-    }
-    resp
+        let resp = next.run(req).await;
+        TOMBSTONE_STATUS.store(resp.status().as_u16() as u32, Ordering::SeqCst);
+        resp
+    });
+    forward.await.unwrap()
 }
 
 /// The previous session's graceful shutdown releases only its own lease.
 /// Its release reaches the bucket after a new session of the same node id
-/// claimed the id: the release is conditional on the old record, so it
-/// fails, and the new session keeps its lease and its cells, served by one
-/// node only. (Before, the old session deleted the record unconditionally,
-/// peers took the new session's cells at once, and both answered.)
+/// claimed the id: it is conditional on the old record, so the bucket
+/// refuses it (412), and the new session keeps its lease and its cells,
+/// served by one node only. (Before, the old session deleted the record
+/// unconditionally, peers took the new session's cells at once, and both
+/// answered.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_release_by_the_old_session_leaves_the_new_sessions_lease() {
     let fleet = counter_fleet(|r| r.layer(axum::middleware::from_fn(slow_release))).await;
@@ -406,23 +410,24 @@ async fn a_late_release_by_the_old_session_leaves_the_new_sessions_lease() {
     fleet.wait_version(&old, 1).await;
     fleet.wait_version(&b, 1).await;
     HOLD_TOMBSTONE.store(true, Ordering::SeqCst);
-    let o = old.node.clone();
-    let shutdown = tokio::spawn(async move { o.shutdown().await });
-    let until = Instant::now() + Duration::from_secs(30);
-    while !TOMBSTONE_HELD.load(Ordering::SeqCst) {
-        assert!(Instant::now() < until, "the old session never released its lease (fenced first?)");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    old.node.shutdown().await; // gives up on the held release after 2 s
+    assert!(TOMBSTONE_HELD.load(Ordering::SeqCst), "the old session did not try to release its lease");
     // The node id restarts: it waits out the old lease and claims the id.
     let new = fleet.node("a", |c| c.ttl = ttl).await;
     fleet.wait_version(&new, 1).await;
     let (scope, path) = counter_on_a(&fleet, &new, "q").await;
-    ARM_RELEASE.store(true, Ordering::SeqCst);
-    shutdown.await.unwrap();
+    // Now the old release reaches the bucket.
+    RELEASE_TOMBSTONE.store(true, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(10);
+    while TOMBSTONE_STATUS.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "the held release never reached the bucket");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(TOMBSTONE_STATUS.load(Ordering::SeqCst), 412, "the old session's release applied over the new lease");
     let rec = fleet.bucket.get_json::<cytra::types::NodeLease>("nodes/a.json").await.unwrap().map(|(l, _)| l);
-    assert!(rec.as_ref().is_some_and(|l| l.expires_ms > 0), "the old session's release replaced the new lease: {:?}", rec.map(|l| l.expires_ms));
+    assert!(rec.as_ref().is_some_and(|l| l.expires_ms > 0), "the new lease is gone: {:?}", rec.map(|l| l.expires_ms));
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(4) {
+    while t0.elapsed() < Duration::from_secs(3) {
         let (sa, ba) = get(&new, &path).await;
         let (sb, bb) = get(&b, &path).await;
         assert!(!(sa == 200 && sb == 200 && value(&ba) != value(&bb)), "two nodes answer for the cell: a {ba}, b {bb}");
@@ -432,11 +437,11 @@ async fn a_late_release_by_the_old_session_leaves_the_new_sessions_lease() {
     assert_eq!(fleet.owner(&scope).await.unwrap().node, "a");
 }
 
-/// A graceful shutdown answers the events it finishes while its lease is
-/// valid; it refuses new ones. (Before, shutdown fenced the node first, and
-/// every in-flight event failed with "node is fenced".)
+/// A graceful shutdown stops serving first: an event still running when it
+/// starts is not answered (it fails, saying so), and new requests are
+/// refused. Nothing is answered after the node let go of its cells.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_graceful_shutdown_answers_the_events_it_finishes() {
+async fn a_graceful_shutdown_fails_the_events_it_interrupts_clearly() {
     let slow = slow_server().await;
     let fleet = counter_fleet(|r| r).await;
     let a = fleet.node("a", |_| {}).await;
@@ -452,10 +457,90 @@ async fn a_graceful_shutdown_answers_the_events_it_finishes() {
     let shutdown = tokio::spawn(async move { n.shutdown().await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let (refused, _) = post(&a, "/counter/g/inc").await;
-    assert_ne!(refused, 200, "a draining node took new work");
+    assert_ne!(refused, 200, "a stopping node took new work");
     let (status, body) = pending.await.unwrap();
-    assert_eq!(status, 200, "a graceful shutdown failed an event it finished: {body}");
+    assert!(status >= 500 && body.contains("fenced"), "an interrupted event got {status}: {body}");
     shutdown.await.unwrap();
+    assert!(a.node.resident().is_empty());
+}
+
+static HOLD_OWN: AtomicBool = AtomicBool::new(false);
+static OWN_HELD: AtomicU32 = AtomicU32::new(0);
+static OWN_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// While HOLD_OWN, reads of the ownership records of the `orph` counters
+/// (a dispatch's placement read) wait for OWN_RELEASE.
+async fn hold_own_reads(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let p = req.uri().path().to_string();
+    if req.method() == axum::http::Method::GET && p.contains("orph") && p.ends_with("own.json") && HOLD_OWN.load(Ordering::SeqCst) {
+        OWN_HELD.fetch_add(1, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(30);
+        while !OWN_RELEASE.load(Ordering::SeqCst) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    next.run(req).await
+}
+
+/// Dispatches admitted before a graceful shutdown (here held in their
+/// placement read) and arriving after it began spawn no cell: when the
+/// shutdown returns, no cell is resident on the node and no ownership
+/// record still names it. (Before, such cells were spawned during the
+/// drain, never stopped, and the release handed them to peers while they
+/// were still resident.)
+#[tokio::test(flavor = "multi_thread")]
+async fn no_cell_is_left_resident_after_a_graceful_shutdown() {
+    let slow = slow_server().await;
+    let fleet = counter_fleet(|r| r.layer(axum::middleware::from_fn(hold_own_reads))).await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |c| c.max_resident = 1).await;
+    fleet.wait_version(&a, 1).await;
+    fleet.wait_version(&b, 1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    // b holds one cell and is full (as a sees it after b's next renewal), so
+    // placement keeps the new cells on a.
+    let mut on_b = false;
+    for i in 0..40 {
+        post(&b, &format!("/counter/fill{i}/inc")).await;
+        if fleet.owner(&Scope::actor("Counter", &format!("fill{i}"))).await.unwrap().node == "b" {
+            on_b = true;
+            break;
+        }
+    }
+    assert!(on_b, "no counter landed on b");
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    // An event that keeps the shutdown's drain busy for a while.
+    let (_g, gpath) = counter_on_a(&fleet, &a, "g").await;
+    let a2 = a.public_addr;
+    let pending = tokio::spawn(async move { reqwest::get(format!("http://{a2}{gpath}/fetch?url=http://{slow}/")).await.map(|r| r.status().as_u16()) });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    HOLD_OWN.store(true, Ordering::SeqCst);
+    let n = 24u32;
+    let reqs: Vec<_> = (0..n)
+        .map(|i| tokio::spawn(async move { reqwest::get(format!("http://{a2}/counter/orph{i}")).await.map(|r| r.status().as_u16()) }))
+        .collect();
+    let until = Instant::now() + Duration::from_secs(10);
+    while OWN_HELD.load(Ordering::SeqCst) < n {
+        assert!(Instant::now() < until, "only {} placement reads held", OWN_HELD.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let node = a.node.clone();
+    let shutdown = tokio::spawn(async move { node.shutdown().await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    HOLD_OWN.store(false, Ordering::SeqCst);
+    OWN_RELEASE.store(true, Ordering::SeqCst);
+    for r in reqs {
+        let _ = r.await.unwrap();
+    }
+    let _ = pending.await.unwrap();
+    shutdown.await.unwrap();
+    assert!(a.node.resident().is_empty(), "cells resident on the stopped node: {:?}", a.node.resident());
+    for i in 0..n {
+        let s = Scope::actor("Counter", &format!("orph{i}"));
+        if let Some(rec) = fleet.owner(&s).await {
+            assert!(rec.node != "a" || rec.released(), "orph{i} is still owned by the stopped node");
+        }
+    }
 }
 
 static HOLD_GHOST_READ: AtomicBool = AtomicBool::new(false);
@@ -501,7 +586,8 @@ async fn a_lease_renewed_during_a_slow_read_still_counts() {
         capacity: 0,
     };
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-    let c = fleet.node("c", |_| {}).await;
+    // No tick: its peer refresh would read the ghost's lease too, and take the hold.
+    let c = fleet.node("c", |n| n.tick = Duration::from_secs(3600)).await;
     fleet.wait_version(&c, 1).await;
     fleet.bucket.put_json("nodes/ghost.json", &lease(now() + 300)).await.unwrap();
     HOLD_GHOST_READ.store(true, Ordering::SeqCst);

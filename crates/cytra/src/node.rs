@@ -139,8 +139,6 @@ pub struct Node {
     pub group_commit: GroupCommitStats,
     next_gen: AtomicU64,
     fenced: AtomicBool,
-    /// A graceful shutdown is draining the cells.
-    draining: AtomicBool,
     /// The published lease's expiry (wall clock, Unix ms) as peers judge it.
     lease_expires: AtomicI64,
     /// The same expiry on the monotonic clock (send instant + TTL), so a
@@ -261,7 +259,6 @@ impl Node {
             group_commit: GroupCommitStats::default(),
             next_gen: AtomicU64::new(1),
             fenced: AtomicBool::new(false),
-            draining: AtomicBool::new(false),
             lease_expires: AtomicI64::new(lease.expires_ms),
             lease_deadline: Mutex::new(sent_at + cfg.ttl),
             lease_etag: tokio::sync::Mutex::new(etag),
@@ -295,18 +292,14 @@ impl Node {
         self.shutdown_tx.subscribe()
     }
 
-    /// New work is accepted only while the published lease is unexpired and
-    /// the node is not shutting down.
+    /// New work is accepted only while the node may answer.
     pub(crate) fn check_live(&self) -> Result<()> {
-        if self.draining.load(Ordering::SeqCst) {
-            bail!("node is shutting down");
-        }
         self.may_answer()
     }
 
     /// Whether this node may still let an answer or other output leave: it
-    /// is not fenced and its lease is unexpired. A graceful drain still
-    /// answers the events it finishes under a valid lease.
+    /// is not fenced (a graceful shutdown fences first) and its lease is
+    /// unexpired.
     pub(crate) fn may_answer(&self) -> Result<()> {
         if self.is_fenced() {
             bail!("node is fenced");
@@ -320,7 +313,7 @@ impl Node {
 
     /// The time left on this node's lease: the earlier of the wall-clock and
     /// the monotonic deadline; zero once either passed.
-    fn lease_left(&self) -> Duration {
+    pub(crate) fn lease_left(&self) -> Duration {
         let wall = Duration::from_millis((self.lease_expires.load(Ordering::SeqCst) - now_ms()).max(0) as u64);
         let mono = self.lease_deadline.lock().unwrap().saturating_duration_since(std::time::Instant::now());
         wall.min(mono)
@@ -347,29 +340,62 @@ impl Node {
         }
     }
 
-    /// Graceful shutdown: release every cell and delete the lease so peers
-    /// can take over immediately.
+    /// Graceful shutdown: close client WebSockets, stop serving, release
+    /// every cell, and release the lease so peers can take over immediately.
+    /// Events still running fail ("node is fenced"); they are not answered.
     pub async fn shutdown(self: &Arc<Self>) {
-        // Draining: no new work, but events finishing under a valid lease
-        // are still answered, and the lease is still renewed.
-        if self.is_fenced() || self.draining.swap(true, Ordering::SeqCst) {
+        if self.is_fenced() {
             return;
         }
+        // Client WebSockets first, while the node can still dispatch: their
+        // actors get the close events.
         self.ws_shutdown().await;
-        let handles: Vec<_> = self.cells.lock().unwrap().drain().map(|(_, h)| h).collect();
-        for h in handles {
-            let (tx, rx) = oneshot::channel();
-            if h.tx.send(CellMsg::StopAndAck { reply: tx }).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+        // Then stop serving at once: no new work, and no answer leaves from
+        // here on (an event still running fails with "node is fenced").
+        // local() checks the fence under the cells lock, so no cell is
+        // spawned after this; the lease loop, the watchdog and the tick loop
+        // stop.
+        if self.fenced.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.shutdown_tx.send(true);
+        // Stop every cell, releasing it, within a deadline: a cell that does
+        // not stop in time keeps its record, and the lease is left to lapse.
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN;
+        let mut all_stopped = true;
+        loop {
+            let handles: Vec<_> = self.cells.lock().unwrap().drain().map(|(_, h)| h).collect();
+            if handles.is_empty() {
+                break;
+            }
+            for h in handles {
+                let stop = async {
+                    let (tx, rx) = oneshot::channel();
+                    h.tx.send(CellMsg::StopAndAck { reply: tx }).await.ok()?;
+                    rx.await.ok()
+                };
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !matches!(tokio::time::timeout(left.min(Duration::from_secs(10)), stop).await, Ok(Some(()))) {
+                    all_stopped = false;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                all_stopped = false;
+                break;
             }
         }
-        self.fenced.store(true, Ordering::SeqCst);
-        let _ = self.shutdown_tx.send(true);
+        let clean = all_stopped && self.cells.lock().unwrap().is_empty() && !self.lease_left().is_zero();
+        if !clean {
+            tracing::warn!(node = %self.cfg.node_id, "not every cell stopped in time (or the lease ran out); leaving the lease to lapse");
+            tracing::info!(node = %self.cfg.node_id, "node stopped");
+            return;
+        }
         // Release the lease by replacing the record this session holds with
         // an expired one: conditional on its ETag, so a new session that has
         // already claimed the node id keeps its record (an unconditional
         // delete would remove it, and peers would take its cells while it
-        // still serves them).
+        // still serves them). The lease loop has stopped, and a renewal it
+        // had in flight held this lock, so no renewal follows the release.
         let etag = self.lease_etag.lock().await;
         let tombstone = NodeLease {
             node: self.cfg.node_id.clone(),
@@ -1163,6 +1189,9 @@ enum ForwardError {
     BeforeSend(anyhow::Error),
     AfterSend(anyhow::Error),
 }
+
+/// How long a graceful shutdown waits for its cells to stop.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(30);
 
 pub fn lease_key(node_id: &str) -> String {
     format!("nodes/{}.json", enc(node_id))

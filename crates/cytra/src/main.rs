@@ -549,6 +549,11 @@ async fn diagnose(bucket: Bucket) -> Result<()> {
     let mut failures = 0;
     for (key, _) in bucket.list("nodes/").await? {
         let Some((lease, _)) = bucket.get_json::<NodeLease>(&key).await? else { continue };
+        if lease.expires_ms == 0 {
+            // A graceful shutdown's release; the next session replaces it.
+            println!("-- node {} stopped (lease released)", lease.node);
+            continue;
+        }
         if lease.expires_ms <= now_ms() {
             println!("-- node {} lease expired {}ms ago", lease.node, now_ms() - lease.expires_ms);
             continue;
