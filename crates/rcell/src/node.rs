@@ -126,6 +126,17 @@ pub struct Node {
     peers: RwLock<Vec<(rcell_logic::placement::NodeLoad, String)>>,
     app: RwLock<Option<Arc<LoadedApp>>>,
     cells: Mutex<HashMap<Scope, CellHandle>>,
+    /// Where cells owned elsewhere were last served: a routing hint, so a
+    /// dispatch goes straight to the owner instead of activating locally
+    /// (which reads own.json and the owner's lease) to find it. Only a
+    /// hint: the forward asks the peer to serve the event only if the cell
+    /// is already active there (`PeerDispatch::active_only`); otherwise the
+    /// peer answers NotOwner without activating anything, and the dispatch
+    /// takes the ordinary path. Dispatches with a streamed body skip hints,
+    /// since a refused forward may already have consumed the body.
+    owner_hints: Mutex<HashMap<Scope, String>>,
+    /// Queue group-commit counters (observability and tests).
+    pub group_commit: GroupCommitStats,
     next_gen: AtomicU64,
     fenced: AtomicBool,
     lease_expires: AtomicI64,
@@ -229,6 +240,8 @@ impl Node {
             seen_nonces: Mutex::new((HashMap::new(), 0)),
             app: RwLock::new(None),
             cells: Mutex::new(HashMap::new()),
+            owner_hints: Mutex::new(HashMap::new()),
+            group_commit: GroupCommitStats::default(),
             next_gen: AtomicU64::new(1),
             fenced: AtomicBool::new(false),
             lease_expires: AtomicI64::new(lease.expires_ms),
@@ -375,25 +388,57 @@ impl Node {
                     scope.display()
                 );
             }
+            // A cell owned elsewhere goes to where it was last served.
+            if attempt == 1 && body.is_none() {
+                if let Some(addr) = self.owner_hint(&scope) {
+                    match self.forward(&addr, &scope, &event, &chain, None, true).await {
+                        Ok((PeerOutcome::Done { reply }, s)) => return Ok((reply, s)),
+                        Ok((PeerOutcome::Failed { message }, _)) => bail!("{message}"),
+                        Ok((PeerOutcome::NotOwner, _)) | Err(ForwardError::BeforeSend(_)) => {
+                            self.forget_owner_hint(&scope, &addr);
+                        }
+                        // The owner may have run the handler; never replay it.
+                        Err(ForwardError::AfterSend(e)) => {
+                            self.forget_owner_hint(&scope, &addr);
+                            bail!("lost the connection to the owner of {}: {e:#}", scope.display())
+                        }
+                    }
+                }
+            }
             // A cell nobody owns is activated where placement puts it.
             if attempt == 1 && !chain.contains(&key) {
                 if let Some(addr) = self.placement_target(&scope).await {
-                    match self.forward(&addr, &scope, &event, &chain, body.clone()).await {
-                        Ok((PeerOutcome::Done { reply }, s)) => return Ok((reply, s)),
+                    match self.forward(&addr, &scope, &event, &chain, body.clone(), false).await {
+                        Ok((PeerOutcome::Done { reply }, s)) => {
+                            self.set_owner_hint(&scope, &addr);
+                            return Ok((reply, s));
+                        }
                         Ok((PeerOutcome::Failed { message }, _)) => bail!("{message}"),
-                        Ok((PeerOutcome::NotOwner, _)) | Err(ForwardError::BeforeSend(_)) => {}
+                        Ok((PeerOutcome::NotOwner, _)) | Err(ForwardError::BeforeSend(_)) => {
+                            // The refused forward may have consumed the body.
+                            if body.as_ref().is_some_and(|b| b.is_taken()) {
+                                bail!(
+                                    "the owner of {} changed while a streamed request body was in flight; not retried",
+                                    scope.display()
+                                );
+                            }
+                        }
                         Err(ForwardError::AfterSend(e)) => {
                             bail!("lost the connection to the placement target of {}: {e:#}", scope.display())
                         }
                     }
                 }
             }
-            match self.local(&scope, event.clone(), chain.clone(), body.clone()).await {
+            match self.local(&scope, event.clone(), chain.clone(), body.clone(), false).await {
                 CellOutcome::Done(r, s) => return Ok((r, s)),
                 CellOutcome::Failed(m) => bail!("{m}"),
-                CellOutcome::Retry => continue,
-                CellOutcome::Remote { addr } => match self.forward(&addr, &scope, &event, &chain, body.clone()).await {
-                    Ok((PeerOutcome::Done { reply }, s)) => return Ok((reply, s)),
+                // Not asked for here (the local path may activate).
+                CellOutcome::Retry | CellOutcome::NotActive => continue,
+                CellOutcome::Remote { addr } => match self.forward(&addr, &scope, &event, &chain, body.clone(), false).await {
+                    Ok((PeerOutcome::Done { reply }, s)) => {
+                        self.set_owner_hint(&scope, &addr);
+                        return Ok((reply, s));
+                    }
                     Ok((PeerOutcome::Failed { message }, _)) => bail!("{message}"),
                     Ok((PeerOutcome::NotOwner, _)) => continue,
                     Err(ForwardError::BeforeSend(e)) => {
@@ -424,19 +469,35 @@ impl Node {
     }
 
     /// Deliver to the local cell task for `scope`, starting it if needed.
-    async fn local(self: &Arc<Self>, scope: &Scope, event: Event, chain: Vec<String>, body: Option<SharedBody>) -> CellOutcome {
+    /// Deliver `event` to this node's task for `scope`, starting one unless
+    /// `active_only` (then a cell not active here is `NotActive`).
+    async fn local(
+        self: &Arc<Self>,
+        scope: &Scope,
+        event: Event,
+        chain: Vec<String>,
+        body: Option<SharedBody>,
+        active_only: bool,
+    ) -> CellOutcome {
         let handle = {
             let mut cells = self.cells.lock().unwrap();
             if self.is_fenced() {
                 return CellOutcome::Failed("node is fenced".into());
             }
-            cells
-                .entry(scope.clone())
-                .or_insert_with(|| {
-                    let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
-                    cell::spawn(self.clone(), scope.clone(), gen)
-                })
-                .clone()
+            if active_only {
+                match cells.get(scope) {
+                    Some(h) => h.clone(),
+                    None => return CellOutcome::NotActive,
+                }
+            } else {
+                cells
+                    .entry(scope.clone())
+                    .or_insert_with(|| {
+                        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+                        cell::spawn(self.clone(), scope.clone(), gen)
+                    })
+                    .clone()
+            }
         };
         handle.last_used.store(now_ms(), Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -463,14 +524,19 @@ impl Node {
         if let Err(e) = self.check_live() {
             return (PeerOutcome::Failed { message: e.to_string() }, None);
         }
+        // A hinted dispatch never activates a cell here: that would undo a
+        // shed, rebalance or release, or repopulate a draining node. The
+        // check is made under the cells lock on every attempt, so a cell that
+        // leaves the map while a hinted event waits (and is answered Retry)
+        // is not started again by the next attempt.
         for _ in 0..5 {
             if body.as_ref().is_some_and(|b| b.is_taken()) {
                 break;
             }
-            match self.local(&d.scope, d.event.clone(), d.chain.clone(), body.clone()).await {
+            match self.local(&d.scope, d.event.clone(), d.chain.clone(), body.clone(), d.active_only).await {
                 CellOutcome::Done(reply, s) => return (PeerOutcome::Done { reply }, s),
                 CellOutcome::Failed(message) => return (PeerOutcome::Failed { message }, None),
-                CellOutcome::Remote { .. } => return (PeerOutcome::NotOwner, None),
+                CellOutcome::Remote { .. } | CellOutcome::NotActive => return (PeerOutcome::NotOwner, None),
                 CellOutcome::Retry => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         }
@@ -488,12 +554,14 @@ impl Node {
         event: &Event,
         chain: &[String],
         body: Option<SharedBody>,
+        active_only: bool,
     ) -> Result<(PeerOutcome, Option<BodyStream>), ForwardError> {
         let head = serde_json::to_vec(&PeerDispatch {
             scope: scope.clone(),
             event: event.clone(),
             chain: chain.to_vec(),
             stream: body.is_some(),
+            active_only,
         })
         .map_err(|e| ForwardError::BeforeSend(e.into()))?;
         let signed = self.signed(addr, "/peer/dispatch", &head);
@@ -636,6 +704,29 @@ impl Node {
     }
 
     /// Where an unowned cell should activate, when that is another node.
+    /// The peer that last served `scope`, unless the cell is resident here.
+    fn owner_hint(&self, scope: &Scope) -> Option<String> {
+        if self.cells.lock().unwrap().contains_key(scope) {
+            return None;
+        }
+        self.owner_hints.lock().unwrap().get(scope).cloned()
+    }
+
+    fn set_owner_hint(&self, scope: &Scope, addr: &str) {
+        let mut h = self.owner_hints.lock().unwrap();
+        if h.len() >= MAX_OWNER_HINTS && !h.contains_key(scope) {
+            h.clear();
+        }
+        h.insert(scope.clone(), addr.to_string());
+    }
+
+    fn forget_owner_hint(&self, scope: &Scope, addr: &str) {
+        let mut h = self.owner_hints.lock().unwrap();
+        if h.get(scope).is_some_and(|a| a == addr) {
+            h.remove(scope);
+        }
+    }
+
     async fn placement_target(&self, scope: &Scope) -> Option<String> {
         if self.cells.lock().unwrap().contains_key(scope) {
             return None;
@@ -929,6 +1020,18 @@ pub fn lease_key(node_id: &str) -> String {
 
 /// A cell's channel capacity; senders wait when it is full (backpressure).
 pub(crate) const CELL_QUEUE: usize = 1024;
+
+/// Queue group commits on this node's queue cells.
+#[derive(Default, Debug)]
+pub struct GroupCommitStats {
+    /// Sends committed in one transaction with at least one other send.
+    pub grouped_sends: AtomicU64,
+    /// Messages taken while gathering a batch and served after it.
+    pub held: AtomicU64,
+}
+
+/// Most owner hints a node keeps (the map is cleared when full).
+const MAX_OWNER_HINTS: usize = 100_000;
 
 pub(crate) fn cell_channel() -> (mpsc::Sender<CellMsg>, mpsc::Receiver<CellMsg>) {
     mpsc::channel(CELL_QUEUE)

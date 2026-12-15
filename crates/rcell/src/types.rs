@@ -459,6 +459,11 @@ pub struct PeerDispatch {
     /// The event's request body follows the frame head as a stream.
     #[serde(default)]
     pub stream: bool,
+    /// Serve only if the cell is already active on the receiving node;
+    /// otherwise answer NotOwner without activating it (a dispatch routed
+    /// by an owner hint, which may be stale).
+    #[serde(default)]
+    pub active_only: bool,
 }
 
 /// Head of a peer dispatch response frame.

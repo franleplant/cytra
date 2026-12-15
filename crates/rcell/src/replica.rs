@@ -64,7 +64,12 @@ pub struct HostEnv {
     /// its step is reported.
     order: RefCell<Option<tokio::sync::OwnedMutexGuard<()>>>,
     acquired: std::cell::Cell<bool>,
+    /// The latest forget notice (followers, epoch, through), read by this
+    /// cell's one forget task; started on first use, it ends with the cell.
+    forget_tx: RefCell<Option<tokio::sync::watch::Sender<ForgetNotice>>>,
 }
+
+type ForgetNotice = Option<(Vec<String>, Epoch, Txid)>;
 
 impl HostEnv {
     pub fn new(node: Arc<Node>, scope: Scope, dir: PathBuf, schema: String) -> Self {
@@ -88,6 +93,7 @@ impl HostEnv {
             }),
             order: RefCell::new(None),
             acquired: std::cell::Cell::new(false),
+            forget_tx: RefCell::new(None),
             node,
         }
     }
@@ -196,17 +202,41 @@ impl HostEnv {
         Ok(lease.advertise)
     }
 
-    /// Tell followers the bucket holds `epoch` through `through`.
-    pub async fn forget(&self, followers: &[String], epoch: Epoch, through: Txid) {
-        for f in followers {
-            let Ok(addr) = self.peer_addr(f).await else { continue };
-            let req = ForgetReq {
-                cell: self.scope.key(),
-                epoch,
-                through,
-            };
-            let _: Result<()> = self.node.peer_call(&addr, "/peer/forget", &req).await;
+    /// Tell followers the bucket holds `epoch` through `through`, in the
+    /// background: storage cleanup the cell does not wait for. One task per
+    /// cell sends the notices, and a newer notice replaces one not yet sent,
+    /// so a busy cell never piles up tasks. A late, skipped or lost notice
+    /// only keeps frames longer (followers only ever advance a fragment's
+    /// base, and a later notice covers an earlier one).
+    pub fn forget(&self, followers: &[String], epoch: Epoch, through: Txid) {
+        let notice = Some((followers.to_vec(), epoch, through));
+        let mut tx = self.forget_tx.borrow_mut();
+        if let Some(tx) = tx.as_ref() {
+            if tx.send(notice.clone()).is_ok() {
+                return;
+            }
         }
+        let (sender, mut rx) = tokio::sync::watch::channel(notice);
+        rx.mark_changed();
+        *tx = Some(sender);
+        let (node, cell) = (self.node.clone(), self.scope.key());
+        self.node.rt.spawn(async move {
+            // Ends when the cell drops its sender.
+            while rx.changed().await.is_ok() {
+                let Some((followers, epoch, through)) = rx.borrow_and_update().clone() else { continue };
+                for f in followers {
+                    let addr = match node.peer_addr(&f) {
+                        Some(a) => a,
+                        None => match node.bucket.get_json::<NodeLease>(&lease_key(&f)).await {
+                            Ok(Some((lease, _))) => lease.advertise,
+                            _ => continue,
+                        },
+                    };
+                    let req = ForgetReq { cell: cell.clone(), epoch, through };
+                    let _: Result<()> = node.peer_call(&addr, "/peer/forget", &req).await;
+                }
+            }
+        });
     }
 }
 

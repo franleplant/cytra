@@ -17,7 +17,7 @@ use crate::body::{BodyStream, SharedBody};
 use crate::engine::{self, EventCtx, Instance, LoadedApp};
 use crate::node::{cell_channel, Node};
 use crate::replica::{own_key, HostEnv};
-use crate::types::{enc, now_ms, Event, HttpResp, KvOp, NodeLease, OwnRecord, Reply, Scope};
+use crate::types::{enc, now_ms, Event, HttpResp, KvOp, NodeLease, OwnRecord, QueueOp, Reply, Scope};
 use crate::ws::{OutFrame, UNKNOWN_WS};
 use anyhow::{anyhow, bail, Result};
 use rcell_logic::env::Env;
@@ -61,6 +61,9 @@ pub enum CellOutcome {
     Remote { addr: String },
     /// This task stopped; dispatch again.
     Retry,
+    /// The cell is not active here and the caller asked not to activate it
+    /// (`PeerDispatch::active_only`).
+    NotActive,
     Failed(String),
 }
 
@@ -78,6 +81,24 @@ impl SharedReply {
         if let Some(tx) = self.0.lock().unwrap().take() {
             let _ = tx.send(out);
         }
+    }
+}
+
+/// Most queue sends one transaction (and one durability proof) covers.
+const MAX_SEND_BATCH: usize = 256;
+
+/// Most message bytes one group commit covers: its frame must stay well
+/// under what a follower accepts in one peer request (`MAX_PEER_JSON`,
+/// after base64), or fleet proofs of that frame fail.
+const MAX_SEND_BATCH_BYTES: usize = 4 << 20;
+
+/// The message bytes of a queue send that may join a group commit.
+fn batchable_send(m: &CellMsg) -> Option<usize> {
+    match m {
+        CellMsg::Event { event: Event::Queue { op: QueueOp::Send { messages } }, body: None, .. } => {
+            Some(messages.iter().map(|m| m.body.len() + m.content_type.len()).sum())
+        }
+        _ => None,
     }
 }
 
@@ -164,6 +185,20 @@ async fn drain(node: &Node, scope: &Scope, gen: u64, mut rx: mpsc::Receiver<Cell
     }
 }
 
+/// Answer a message taken from the queue but not served, once the cell
+/// has stopped: an event is dispatched again, a stop is acknowledged.
+fn answer_held(held: &mut Option<CellMsg>) {
+    match held.take() {
+        Some(CellMsg::Event { reply, .. }) => {
+            let _ = reply.send(CellOutcome::Retry);
+        }
+        Some(CellMsg::StopAndAck { reply }) => {
+            let _ = reply.send(());
+        }
+        Some(CellMsg::Stop { .. }) | None => {}
+    }
+}
+
 /// Answer both of a stopping cell's queues.
 async fn drain_all(node: &Node, scope: &Scope, gen: u64, rx: mpsc::Receiver<CellMsg>, cell: &mut ActiveCell) {
     let reentry = std::mem::replace(&mut cell.reentry_rx, mpsc::channel(1).1);
@@ -203,6 +238,8 @@ async fn run(
     if matches!(scope, Scope::Actor { .. }) {
         report_stale_clients(&node, &scope, cell.conn());
     }
+    // A message taken while gathering a batch of queue sends, served next.
+    let mut held: Option<CellMsg> = None;
     loop {
         // Work that waits for no one: upload what the fleet acknowledged,
         // notice a finished hydration, compact, collect old epochs.
@@ -212,18 +249,25 @@ async fn run(
         if cell.fenced {
             node.remove_cell(&scope, gen);
             cell.stop(&node, false).await;
+            answer_held(&mut held);
             drain_all(&node, &scope, gen, rx, &mut cell).await;
             return;
         }
         // Re-entrant calls normally arrive while an event waits (and are
         // served inside it); one that arrives late is an ordinary event.
-        let next = async {
-            tokio::select! {
-                m = rx.recv() => m,
-                Some(m) = cell.reentry_rx.recv() => Some(m),
+        let msg = match held.take() {
+            Some(m) => Ok(Some(m)),
+            None => {
+                let next = async {
+                    tokio::select! {
+                        m = rx.recv() => m,
+                        Some(m) = cell.reentry_rx.recv() => Some(m),
+                    }
+                };
+                tokio::time::timeout(node.cfg.idle_evict, next).await
             }
         };
-        let msg = match tokio::time::timeout(node.cfg.idle_evict, next).await {
+        let msg = match msg {
             Ok(Some(m)) => m,
             Ok(None) => break,
             // An actor with outbound connections open stays resident: the
@@ -246,6 +290,55 @@ async fn run(
             }
         };
         match msg {
+            CellMsg::Event { event: Event::Queue { op: QueueOp::Send { messages } }, body: None, reply, .. }
+                if matches!(cell.kind, Kind::Queue { .. }) =>
+            {
+                // Sends queued behind this one join it (group commit): the
+                // queue cell is one writer for every producer in the fleet.
+                let mut bytes: usize = messages.iter().map(|m| m.body.len() + m.content_type.len()).sum();
+                let mut sends = vec![messages];
+                let mut replies = vec![reply];
+                while sends.len() < MAX_SEND_BATCH {
+                    let Ok(m) = rx.try_recv() else { break };
+                    match batchable_send(&m) {
+                        Some(n) if bytes + n <= MAX_SEND_BATCH_BYTES => {
+                            let CellMsg::Event { event: Event::Queue { op: QueueOp::Send { messages } }, reply, .. } = m else {
+                                unreachable!("batchable_send matched a send")
+                            };
+                            bytes += n;
+                            sends.push(messages);
+                            replies.push(reply);
+                        }
+                        // Not a send, or over the byte budget: served next
+                        // (an over-budget send starts the next batch).
+                        _ => {
+                            held = Some(m);
+                            break;
+                        }
+                    }
+                }
+                tracing::trace!(scope = %scope.display(), sends = sends.len(), "queue sends in one transaction");
+                if sends.len() > 1 {
+                    node.group_commit.grouped_sends.fetch_add(sends.len() as u64, Ordering::Relaxed);
+                }
+                if held.is_some() {
+                    node.group_commit.held.fetch_add(1, Ordering::Relaxed);
+                }
+                let outs = cell.handle_sends(&node, sends).await;
+                if cell.fenced {
+                    node.remove_cell(&scope, gen);
+                }
+                for (reply, out) in replies.into_iter().zip(outs) {
+                    let _ = reply.send(out);
+                }
+                if cell.fenced {
+                    tracing::error!(scope = %scope.display(), epoch = cell.epoch, "cell fenced: lost ownership or durability");
+                    cell.stop(&node, false).await;
+                    answer_held(&mut held);
+                    drain_all(&node, &scope, gen, rx, &mut cell).await;
+                    return;
+                }
+            }
             CellMsg::Event { event, chain, body, reply } => {
                 let reply = SharedReply::new(reply);
                 let out = cell.handle(&node, event, chain, body, &reply).await;
@@ -364,6 +457,9 @@ pub(crate) struct ActiveCell {
     /// A wake hint that failed to publish: the alarm to publish (retried in
     /// `background`; activation sets it to reconcile the hints).
     wake_dirty: Option<Option<i64>>,
+    /// The alarm could not be read after a durable write: re-read it and
+    /// reconcile the hints in `background`.
+    wake_recheck: bool,
     /// Writes in a row the fleet could not prove (a follower stopped
     /// answering): past a few, the cell replaces dead followers.
     fleet_misses: u32,
@@ -511,6 +607,7 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
         untiered: false,
         fleet_misses: 0,
         wake_dirty,
+        wake_recheck: false,
         frames_since_snapshot: 0,
         last_gc_ms: now_ms(),
         hydrated,
@@ -640,9 +737,7 @@ impl ActiveCell {
         if self.untiered {
             self.proto.tier(&self.env).await?;
             self.untiered = false;
-            self.env
-                .forget(&self.proto.ensemble.followers, self.epoch, self.proto.proven)
-                .await;
+            self.env.forget(&self.proto.ensemble.followers, self.epoch, self.proto.proven);
         }
         if self.fleet_misses >= 3 {
             // A follower stopped answering: replace the dead ones (after
@@ -671,6 +766,15 @@ impl ActiveCell {
                 self.hydrated = name.map(|n| Hydration::start(n, path));
             }
             _ => {}
+        }
+        if self.wake_recheck {
+            match engine::read_alarm(self.conn()) {
+                Ok(a) => {
+                    self.wake_dirty = Some(a.map(|a| a.0));
+                    self.wake_recheck = false;
+                }
+                Err(e) => tracing::debug!(scope = %self.scope.display(), "alarm still unreadable: {e:#}"),
+            }
         }
         if let Some(alarm) = self.wake_dirty {
             // A hint that still cannot be published must not hold up the
@@ -762,23 +866,57 @@ impl ActiveCell {
             }
         };
         let _ = (d1_wrote, before);
+        let alarm_before = alarm_before.map(|a| a.0);
+        match self.finish(node, has_alarm, is_alarm, is_actor, alarm_before, effects, outbox).await? {
+            Some(why) => Ok(not_acked(why)),
+            None => Ok(reply),
+        }
+    }
+
+    /// After an event's (or a batch's) writes: prove them durable (the output
+    /// gate), keep the wake hints in step with the alarm, start the effects,
+    /// and release WebSocket output. `Some(why)` when the writes are not
+    /// acknowledged (the cell is fenced).
+    #[allow(clippy::too_many_arguments)]
+    async fn finish(
+        &mut self,
+        node: &Arc<Node>,
+        has_alarm: bool,
+        is_alarm: bool,
+        is_actor: bool,
+        alarm_before: Option<i64>,
+        mut effects: Vec<Effect>,
+        outbox: Vec<OutFrame>,
+    ) -> Result<Option<String>> {
         if self.fenced {
             // A commit point inside the event could not prove durability.
-            return Ok(not_acked("write not acknowledged: durability was not proven".into()));
+            return Ok(Some("write not acknowledged: durability was not proven".into()));
         }
         // Whatever the event committed (including schema changes) shows up
         // as captured frames.
-        {
-            if let Err(e) = self.make_durable(node).await {
-                self.fenced = true;
-                // Never acknowledge (and start nothing): the write may not
-                // survive.
-                return Ok(not_acked(format!("write not acknowledged: {e:#}")));
-            }
+        if let Err(e) = self.make_durable(node).await {
+            self.fenced = true;
+            // Never acknowledge (and start nothing): the write may not
+            // survive.
+            return Ok(Some(format!("write not acknowledged: {e:#}")));
         }
-        if has_alarm {
-            let alarm_after = engine::read_alarm(self.conn())?.map(|a| a.0);
-            let changed = alarm_after != alarm_before.map(|a| a.0);
+        // The writes are durable from here on: whatever fails below is a
+        // wake-hint problem, never a reason to fail (and have the caller
+        // retry) an event whose writes stand.
+        let alarm_after = if has_alarm {
+            match engine::read_alarm(self.conn()) {
+                Ok(a) => Some(a.map(|a| a.0)),
+                Err(e) => {
+                    tracing::warn!(scope = %self.scope.display(), "reading the alarm after a durable write failed, will retry: {e:#}");
+                    self.wake_recheck = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(alarm_after) = alarm_after {
+            let changed = alarm_after != alarm_before;
             // Service cells reconcile their hints on every alarm event, as an
             // actor does for a stale one.
             if changed || (is_alarm && !is_actor) {
@@ -803,7 +941,41 @@ impl ActiveCell {
         }
         // The output gate is open: the event's writes are durable.
         node.ws_flush(&self.scope, outbox);
-        Ok(reply)
+        Ok(None)
+    }
+
+    /// Queue sends that waited behind one another: one transaction, one
+    /// frame and one durability proof for all of them. Each reply is sent
+    /// only after that proof, as for a single send.
+    async fn handle_sends(&mut self, node: &Arc<Node>, sends: Vec<Vec<crate::types::QueueSend>>) -> Vec<CellOutcome> {
+        let n = sends.len();
+        let failed = |scope: &Scope, e: &anyhow::Error| CellOutcome::Failed(format!("{}: {e:#}", scope.display()));
+        let alarm_before = match engine::read_alarm(self.conn()) {
+            Ok(a) => a.map(|a| a.0),
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                return (0..n).map(|_| failed(&self.scope, &e)).collect();
+            }
+        };
+        let results = {
+            let Kind::Queue { name, conn } = &self.kind else { unreachable!("sends batched for a queue cell only") };
+            crate::queue::send_batch(conn, node, name, &sends)
+        };
+        let results = match results {
+            Ok(r) => r,
+            Err(e) => return (0..n).map(|_| failed(&self.scope, &e)).collect(),
+        };
+        match self.finish(node, true, false, false, alarm_before, Vec::new(), Vec::new()).await {
+            Ok(None) => results
+                .into_iter()
+                .map(|r| match r {
+                    Ok(()) => CellOutcome::Done(Reply::Unit, None),
+                    Err(e) => failed(&self.scope, &e),
+                })
+                .collect(),
+            Ok(Some(why)) => (0..n).map(|_| CellOutcome::Done(Reply::Error { message: why.clone() }, None)).collect(),
+            Err(e) => (0..n).map(|_| failed(&self.scope, &e)).collect(),
+        }
     }
 
     fn kv_event(&mut self, op: KvOp) -> Result<Reply> {
