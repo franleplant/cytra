@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rcell canvas</title>
+<style>
+  :root {
+    --bg: #07040f; --panel: #120b22; --line: #2a1d45; --text: #f6f0ff; --soft: #a99cc4; --dim: #6c5e88;
+    --a: #3f8cff; --b: #ff8a3d; --c: #2fe0a0; --bad: #ff4d6d; --good: #2fe0a0; --pink: #ff2bd6; --cyan: #3df5ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.35 ui-sans-serif, system-ui, -apple-system, sans-serif; overflow: hidden; }
+  .wrap { display: grid; grid-template-columns: 664px 1fr; gap: 16px; padding: 14px 16px; height: 100%; }
+  .stage { position: relative; display: flex; flex-direction: column; gap: 10px; }
+  header { display: flex; align-items: baseline; gap: 12px; }
+  header h1 { margin: 0; font-size: 24px; letter-spacing: -0.5px; background: linear-gradient(90deg, var(--cyan), var(--pink)); -webkit-background-clip: text; color: transparent; }
+  header .sub { color: var(--soft); }
+  header .flags { margin-left: auto; display: flex; gap: 6px; }
+  .flag { padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--panel); color: var(--dim); }
+  .flag.on.paint { background: rgba(61,245,255,.15); color: var(--cyan); }
+  .flag.on.vandal { background: rgba(255,43,214,.18); color: var(--pink); }
+  .art { position: relative; width: 640px; height: 640px; margin-left: 12px; border-radius: 6px; box-shadow: 0 0 0 1px var(--line), 0 20px 80px rgba(255,43,214,.12); }
+  .art canvas { position: absolute; inset: 0; width: 640px; height: 640px; image-rendering: pixelated; border-radius: 6px; }
+  .verdict { position: absolute; left: 12px; right: 0; bottom: 0; display: none; border-radius: 0 0 6px 6px; padding: 12px 16px; font-size: 17px; font-weight: 700; line-height: 1.3; }
+  .verdict.show { display: block; }
+  .verdict.ok { background: rgba(47,224,160,.94); color: #04120c; }
+  .verdict.fail { background: rgba(255,77,109,.95); }
+  .verdict.run { background: rgba(18,11,34,.92); color: var(--soft); }
+  aside { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .card { background: var(--panel); border-radius: 12px; padding: 11px 13px; }
+  .nodes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .node { background: var(--panel); border-radius: 12px; padding: 9px 11px; display: flex; align-items: center; gap: 10px; border: 2px solid transparent; transition: border-color .3s, opacity .3s; }
+  .node .sw { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; font-weight: 800; font-size: 16px; color: var(--bg); }
+  .node .meta { color: var(--soft); font-size: 12px; }
+  .node .owned { margin-left: auto; font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .node.down { border-color: var(--bad); opacity: .7; }
+  .node.down .meta { color: var(--bad); font-weight: 700; }
+  .progress .row { display: flex; align-items: baseline; gap: 10px; }
+  .progress .pct { font-size: 34px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .progress .k { color: var(--soft); }
+  .progress .off { margin-left: auto; color: var(--soft); font-variant-numeric: tabular-nums; }
+  .bar { height: 8px; border-radius: 99px; background: var(--line); overflow: hidden; margin-top: 6px; }
+  .bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--cyan), var(--pink)); width: 0; transition: width .4s; }
+  .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px 10px; }
+  .metric .v { font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .metric .k { color: var(--soft); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+  .metric.good .v { color: var(--good); }
+  .metric.bad .v { color: var(--bad); }
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; flex: 1; min-height: 0; }
+  .board { display: flex; flex-direction: column; gap: 5px; overflow: hidden; }
+  .board h3, .log h3 { margin: 0 0 4px; font-size: 11px; color: var(--soft); text-transform: uppercase; letter-spacing: .5px; font-weight: 600; }
+  .who { display: grid; grid-template-columns: 70px 1fr 54px; align-items: center; gap: 8px; font-size: 12px; }
+  .who .b { height: 7px; border-radius: 99px; }
+  .who .n { text-align: right; color: var(--soft); font-variant-numeric: tabular-nums; }
+  .log { display: flex; flex-direction: column; justify-content: flex-end; gap: 3px; overflow: hidden; font-size: 12px; }
+  .log div { color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .log .bad { color: var(--bad); font-weight: 600; }
+  .log .good { color: var(--good); font-weight: 600; }
+  .log .move { color: var(--text); }
+  .log .gap { color: #c9a7f0; }
+  .log time { color: var(--dim); margin-right: 5px; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="stage">
+    <header>
+      <h1>rcell canvas</h1>
+      <span class="sub">16 tiles · one cell each · 3 nodes</span>
+      <span class="flags"><span class="flag paint" id="f-paint">painters</span><span class="flag vandal" id="f-vandal">vandals</span></span>
+    </header>
+    <div class="art">
+      <canvas id="pic" width="256" height="256"></canvas>
+      <canvas id="fx" width="640" height="640"></canvas>
+    </div>
+    <div class="verdict" id="verdict"></div>
+  </section>
+  <aside>
+    <div class="nodes" id="nodes"></div>
+    <div class="card progress">
+      <div class="row"><span class="pct" id="pct">0%</span><span class="k">of the picture in place</span><span class="off" id="off"></span></div>
+      <div class="bar"><i id="bar"></i></div>
+    </div>
+    <div class="card metrics">
+      <div class="metric"><div class="v" id="rate">0</div><div class="k">paints / s</div></div>
+      <div class="metric"><div class="v" id="lat">–</div><div class="k">confirm p50 · p99</div></div>
+      <div class="metric"><div class="v" id="paints">0</div><div class="k">paints confirmed</div></div>
+      <div class="metric"><div class="v" id="reconnects">0</div><div class="k">reconnects</div></div>
+      <div class="metric"><div class="v" id="gaps">0</div><div class="k">missed frames refetched</div></div>
+      <div class="metric" id="vio-box"><div class="v" id="violations">0</div><div class="k">violations</div></div>
+    </div>
+    <div class="split">
+      <div class="card board" id="board"><h3>leaderboard · via queue</h3></div>
+      <div class="card log" id="log"></div>
+    </div>
+  </aside>
+</div>
+<script type="module">
+import { TileClient, TILE, GRID, SIZE, allTiles } from "/canvas-client.js";
+import { target } from "/target.js";
+
+const NODE = { a: "#3f8cff", b: "#ff8a3d", c: "#2fe0a0" };
+const SCALE = 640 / SIZE;
+const $ = (id) => document.getElementById(id);
+const pic = $("pic").getContext("2d");
+const fx = $("fx").getContext("2d");
+const img = pic.createImageData(SIZE, SIZE);
+const goal = target();
+let state = await (await fetch("/state")).json();
+
+// The screen is a client too: every tile, through the front door.
+const tiles = allTiles().map((t) => new TileClient({ bases: [state.door], tile: t, user: "screen" }));
+const flashes = [];
+let dirty = true;
+function blit(c) {
+  for (let y = 0; y < TILE; y++)
+    for (let x = 0; x < TILE; x++) {
+      const p = c.px[y * TILE + x], o = ((c.y * TILE + y) * SIZE + c.x * TILE + x) * 4;
+      img.data[o] = p >> 16; img.data[o + 1] = (p >> 8) & 255; img.data[o + 2] = p & 255; img.data[o + 3] = 255;
+    }
+  dirty = true;
+}
+for (const c of tiles) {
+  c.addEventListener("change", (e) => {
+    blit(c);
+    const px = e.detail?.px;
+    if (!px?.length) return;
+    let x0 = TILE, y0 = TILE, x1 = 0, y1 = 0;
+    for (const [i] of px) { const x = i % TILE, y = Math.floor(i / TILE); x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+    flashes.push({ at: performance.now(), vandal: e.detail.by.startsWith("vandal"),
+      x: c.x * TILE + x0, y: c.y * TILE + y0, w: x1 - x0 + 1, h: y1 - y0 + 1 });
+  });
+  c.connect();
+}
+
+function frame(now) {
+  if (dirty) { pic.putImageData(img, 0, 0); dirty = false; }
+  fx.clearRect(0, 0, 640, 640);
+  const T = TILE * SCALE;
+  for (const c of tiles) {
+    const t = state.tiles[c.tile], x = c.x * T, y = c.y * T;
+    const down = t.owner && !state.nodes[t.owner]?.up;
+    if (down) {
+      // The owner is dead: the tile waits for a new one.
+      fx.fillStyle = "rgba(7,4,15,.62)";
+      fx.fillRect(x, y, T, T);
+      fx.strokeStyle = "rgba(255,77,109,.55)";
+      fx.lineWidth = 2;
+      fx.save(); fx.beginPath(); fx.rect(x, y, T, T); fx.clip();
+      const off = (now / 40) % 16;
+      for (let k = -T; k < T * 2; k += 16) { fx.beginPath(); fx.moveTo(x + k + off, y); fx.lineTo(x + k + off - T, y + T); fx.stroke(); }
+      fx.restore();
+    }
+    const col = NODE[t.owner] ?? "#555";
+    const fresh = t.movedAt && Date.now() - t.movedAt < 1500 && Date.now() - state.started > 8000;
+    fx.globalAlpha = fresh ? 1 : 0.5;
+    fx.strokeStyle = col;
+    fx.lineWidth = fresh ? 4 : 1;
+    fx.strokeRect(x + 0.5, y + 0.5, T - 1, T - 1);
+    fx.globalAlpha = 1;
+    // Owner badge.
+    fx.fillStyle = down ? "#ff4d6d" : col;
+    fx.fillRect(x + 5, y + 5, 20, 20);
+    fx.fillStyle = "#07040f";
+    fx.font = "bold 14px ui-sans-serif, system-ui";
+    fx.fillText(t.owner ?? "·", x + 10.5, y + 20);
+  }
+  // Each paint flashes where it landed: white for painters, pink for vandals.
+  while (flashes.length && now - flashes[0].at > 600) flashes.shift();
+  for (const f of flashes) {
+    const a = 1 - (now - f.at) / 600;
+    fx.strokeStyle = f.vandal ? `rgba(255,43,214,${a})` : `rgba(255,255,255,${a * 0.85})`;
+    fx.lineWidth = 2;
+    fx.strokeRect(f.x * SCALE, f.y * SCALE, f.w * SCALE, f.h * SCALE);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+function render() {
+  const owned = {};
+  for (const t of Object.values(state.tiles)) if (t.owner) owned[t.owner] = (owned[t.owner] ?? 0) + 1;
+  $("nodes").innerHTML = Object.entries(state.nodes).map(([id, n]) => `
+    <div class="node ${n.up ? "" : "down"}">
+      <div class="sw" style="background:${NODE[id]}">${id}</div>
+      <div><div>node ${id}</div><div class="meta">${n.up ? "up" : "DOWN · kill -9"}</div></div>
+      <div class="owned" title="tiles owned">${owned[id] ?? 0}</div>
+    </div>`).join("");
+  let off = 0;
+  for (const c of tiles)
+    for (let i = 0; i < c.px.length; i++)
+      if (c.px[i] !== goal[(c.y * TILE + Math.floor(i / TILE)) * SIZE + c.x * TILE + (i % TILE)]) off++;
+  const pct = 100 * (1 - off / (SIZE * SIZE));
+  $("pct").textContent = `${pct >= 99.95 && off ? "99.9" : pct.toFixed(off ? 1 : 0)}%`;
+  $("off").textContent = off ? `${off.toLocaleString()} pixels off` : "pixel-perfect";
+  $("bar").style.width = `${pct}%`;
+  const s = state.stats;
+  $("rate").textContent = state.rate.at(-1) ?? 0;
+  $("lat").textContent = s.p50 ? `${s.p50} · ${s.p99}` : "–";
+  $("paints").textContent = s.paints.toLocaleString();
+  $("reconnects").textContent = s.reconnects;
+  $("gaps").textContent = s.gaps;
+  $("violations").textContent = s.violations;
+  $("vio-box").className = `metric ${s.violations ? "bad" : "good"}`;
+  $("f-paint").className = `flag paint ${state.painting ? "on" : ""}`;
+  $("f-vandal").className = `flag vandal ${state.vandals ? "on" : ""}`;
+  const top = state.board?.top ?? [];
+  const max = Math.max(1, ...top.map((t) => t.pixels));
+  $("board").innerHTML = `<h3>leaderboard · fed by a queue</h3>` + top.slice(0, 12).map((t) => `
+    <div class="who"><span>${t.by}</span><span class="b" style="width:${(100 * t.pixels) / max}%;background:${t.by.startsWith("vandal") ? "var(--pink)" : "var(--cyan)"}"></span><span class="n">${t.pixels.toLocaleString()}</span></div>`).join("");
+  $("log").innerHTML = `<h3>events</h3>` + state.events.slice(-13).map((e) =>
+    `<div class="${e.kind}"><time>${new Date(e.at).toLocaleTimeString([], { hour12: false })}</time>${e.text}</div>`).join("");
+  const v = state.verify, el = $("verdict");
+  if (!v) el.className = "verdict";
+  else if (v.running) { el.className = "verdict show run"; el.textContent = `Verifying: ${v.step}…`; }
+  else if (v.ok) {
+    el.className = "verdict show ok";
+    el.textContent = `✓ Pixel-perfect after ${v.paints.toLocaleString()} paints · 0 lost · 0 duplicated · ${v.tiles} logs replay exactly · all ${v.views} views identical · leaderboard = logs`;
+  } else {
+    el.className = "verdict show fail";
+    el.textContent = `✗ lost ${v.lost} · dup ${v.duplicated} · unknown ${v.unknown} · replay ${v.replay} · off ${v.off} · divergent ${v.divergent} · pending ${v.pending} · board ${v.boardOk ? "ok" : v.board}`;
+  }
+}
+
+async function tick() {
+  try { state = await (await fetch("/state")).json(); render(); } catch {}
+  setTimeout(tick, 400);
+}
+tick();
+</script>
+</body>
+</html>

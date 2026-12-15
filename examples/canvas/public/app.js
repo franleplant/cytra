@@ -1,0 +1,101 @@
+// The canvas page: 16 tile connections, drawn into one 256x256 bitmap, and
+// painting with the mouse. Strokes are cut per tile and sent once per frame.
+import { TileClient, TILE, GRID, SIZE, allTiles } from "/canvas-client.js";
+
+const COLORS = [0x000000, 0xffffff, 0xff2bd6, 0x3df5ff, 0x7dff4d, 0xffe53d, 0xff7a1a, 0xff4d6d,
+  0x6c3cff, 0x1d0838, 0x2fe0a0, 0x3f8cff];
+const params = new URLSearchParams(location.search);
+const user = /^[A-Za-z0-9_-]{1,32}$/.test(params.get("user") ?? "") ? params.get("user") : `guest${Math.floor(Math.random() * 1000)}`;
+const $ = (id) => document.getElementById(id);
+$("who").textContent = `as ${user}`;
+
+const pic = $("pic").getContext("2d");
+const img = pic.createImageData(SIZE, SIZE);
+let dirty = false;
+const tiles = Object.fromEntries(allTiles().map((t) => [t, new TileClient({ bases: [location.origin], tile: t, user })]));
+for (const c of Object.values(tiles)) {
+  c.addEventListener("change", () => {
+    for (let y = 0; y < TILE; y++)
+      for (let x = 0; x < TILE; x++) {
+        const p = c.px[y * TILE + x], o = ((c.y * TILE + y) * SIZE + c.x * TILE + x) * 4;
+        img.data[o] = p >> 16; img.data[o + 1] = (p >> 8) & 255; img.data[o + 2] = p & 255; img.data[o + 3] = 255;
+      }
+    dirty = true;
+  });
+  c.addEventListener("status", status);
+  c.connect();
+}
+window.canvas = { tiles, user }; // for automation and checks
+
+function status() {
+  const open = Object.values(tiles).filter((c) => c.open).length;
+  $("status").textContent = open === GRID * GRID ? "live" : `${open}/${GRID * GRID} tiles connected`;
+  $("status").className = `status ${open === GRID * GRID ? "live" : ""}`;
+}
+
+let color = COLORS[2], size = 3;
+const swatch = (c) => `#${c.toString(16).padStart(6, "0")}`;
+$("palette").innerHTML = COLORS.map((c, i) => `<button data-i="${i}" style="background:${swatch(c)}" aria-label="colour ${swatch(c)}" aria-pressed="${c === color}"></button>`).join("");
+$("palette").onclick = (e) => {
+  const i = e.target.dataset?.i;
+  if (i === undefined) return;
+  color = COLORS[i];
+  for (const b of $("palette").children) b.setAttribute("aria-pressed", b === e.target);
+};
+$("sizes").innerHTML = [1, 3, 6].map((s) => `<button data-s="${s}" aria-pressed="${s === size}">${s}</button>`).join("");
+$("sizes").onclick = (e) => {
+  const s = Number(e.target.dataset?.s);
+  if (!s) return;
+  size = s;
+  for (const b of $("sizes").children) b.setAttribute("aria-pressed", b === e.target);
+};
+
+// Pixels under the brush, grouped by tile, flushed once per animation frame.
+const stroke = new Map(); // tile -> Map(index, colour)
+function dab(px, py) {
+  const r = (size - 1) / 2;
+  for (let y = Math.round(py - r); y <= Math.round(py + r); y++)
+    for (let x = Math.round(px - r); x <= Math.round(px + r); x++) {
+      if (x < 0 || y < 0 || x >= SIZE || y >= SIZE) continue;
+      if (size > 2 && Math.hypot(x - px, y - py) > r + 0.5) continue;
+      const t = `${Math.floor(x / TILE)}-${Math.floor(y / TILE)}`;
+      if (!stroke.has(t)) stroke.set(t, new Map());
+      stroke.get(t).set((y % TILE) * TILE + (x % TILE), color);
+    }
+}
+function flush() {
+  for (const [t, px] of stroke) {
+    const list = [...px];
+    for (let i = 0; i < list.length; i += 256) tiles[t].paint(list.slice(i, i + 256));
+  }
+  stroke.clear();
+}
+
+const cur = $("cursor");
+let last = null;
+const at = (e) => {
+  const r = cur.getBoundingClientRect();
+  return [((e.clientX - r.left) / r.width) * SIZE, ((e.clientY - r.top) / r.height) * SIZE];
+};
+cur.addEventListener("pointerdown", (e) => {
+  cur.setPointerCapture(e.pointerId);
+  last = at(e);
+  dab(...last);
+});
+cur.addEventListener("pointermove", (e) => {
+  if (!last) return;
+  const p = at(e), steps = Math.ceil(Math.hypot(p[0] - last[0], p[1] - last[1]));
+  for (let s = 1; s <= steps; s++) dab(last[0] + ((p[0] - last[0]) * s) / steps, last[1] + ((p[1] - last[1]) * s) / steps);
+  last = p;
+});
+const up = () => { last = null; };
+cur.addEventListener("pointerup", up);
+cur.addEventListener("pointercancel", up);
+
+(function loop() {
+  if (stroke.size) flush();
+  if (dirty) { pic.putImageData(img, 0, 0); dirty = false; }
+  const n = Object.values(tiles).reduce((s, c) => s + c.pending.size, 0);
+  $("pending").textContent = n ? `${n} paint${n > 1 ? "s" : ""} sending…` : "";
+  requestAnimationFrame(loop);
+})();

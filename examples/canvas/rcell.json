@@ -1,0 +1,15 @@
+{
+  "name": "canvas",
+  "main": "target/wasm32-wasip2/release/canvas.wasm",
+  "build": "cargo build --release --target wasm32-wasip2",
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": false
+  },
+  "queues": {
+    "producers": [{ "binding": "CREDITS", "queue": "canvas-credits" }],
+    "consumers": [{ "queue": "canvas-credits", "max_batch_size": 100, "max_batch_timeout": 1, "max_retries": 20 }]
+  }
+}

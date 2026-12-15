@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rcell canvas</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main class="app">
+  <header>
+    <h1>canvas</h1>
+    <span id="who"></span>
+    <span class="status" id="status">connecting…</span>
+  </header>
+  <div class="board">
+    <canvas id="pic" width="256" height="256"></canvas>
+    <canvas id="cursor" width="768" height="768"></canvas>
+  </div>
+  <footer>
+    <div class="palette" id="palette"></div>
+    <div class="sizes" id="sizes"></div>
+    <span class="pending" id="pending"></span>
+  </footer>
+</main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
