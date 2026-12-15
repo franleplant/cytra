@@ -514,6 +514,7 @@ and refuses a store that ignores conditions.
 | `examples/assets-d1` | static assets plus a D1 database |
 | `examples/chat` | WebSocket chat rooms and streamed bodies (test fixture) |
 | `examples/chat-app` | a complete chat app with a web UI, plus a correctness and latency harness |
+| `examples/canvas` | a shared pixel canvas in 16 tile cells, with a fleet demo that kills nodes and proves the picture, logs, views and leaderboard agree |
 | `examples/queues-workflows` | a queue consumer and a workflow |
 
 ## License
