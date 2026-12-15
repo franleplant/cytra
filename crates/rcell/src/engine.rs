@@ -1151,37 +1151,17 @@ impl rcell::app::env::Host for HostState {
     }
 
     async fn http_fetch(&mut self, req: HttpRequest) -> Result<HttpResponse, String> {
-        self.output_point().await?;
-        let node = self.node()?;
-        let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
-        crate::egress::check(&node, &req.url).await?;
-        let mut rb = node.app_http.request(method, &req.url);
-        for (k, v) in &req.headers {
-            rb = rb.header(k, v);
-        }
-        let resp = rb.body(req.body).send().await.map_err(|e| e.to_string())?;
-        let status = resp.status().as_u16();
-        let headers = resp
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect();
-        // Buffered responses are bounded (stream::fetch streams larger ones).
-        let mut body = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-            let chunk = chunk.map_err(|e| e.to_string())?;
-            if body.len() + chunk.len() > body::MAX_BUFFERED {
-                return Err(format!(
-                    "the response is larger than {} bytes; use stream::fetch for large bodies",
-                    body::MAX_BUFFERED
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(HttpResponse { status, headers, body })
+        self.fetch_buffered(req, None).await
     }
 
+    async fn http_fetch_with(
+        &mut self,
+        req: HttpRequest,
+        options: rcell::app::env::FetchOptions,
+    ) -> Result<HttpResponse, String> {
+        self.fetch_buffered(req, options.timeout_ms.map(|ms| Duration::from_millis(ms.into())))
+            .await
+    }
     async fn now_ms(&mut self) -> i64 {
         now_ms()
     }
@@ -1278,6 +1258,50 @@ impl rcell::app::d1::Host for HostState {
                 duration_ms: results.iter().map(|r| r.meta.duration_ms).sum(),
             }),
             other => Err(format!("unexpected reply {other:?}")),
+        }
+    }
+}
+
+impl HostState {
+    /// Outbound HTTP with a buffered response: `http-fetch` and
+    /// `http-fetch-with`. `timeout` bounds the whole exchange, body included.
+    async fn fetch_buffered(&mut self, req: HttpRequest, timeout: Option<Duration>) -> Result<HttpResponse, String> {
+        self.output_point().await?;
+        let node = self.node()?;
+        let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
+        crate::egress::check(&node, &req.url).await?;
+        let mut rb = node.app_http.request(method, &req.url);
+        for (k, v) in &req.headers {
+            rb = rb.header(k, v);
+        }
+        let exchange = async move {
+            let resp = rb.body(req.body).send().await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let headers = resp
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            // Buffered responses are bounded (stream::fetch streams larger ones).
+            let mut body = Vec::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                let chunk = chunk.map_err(|e| e.to_string())?;
+                if body.len() + chunk.len() > body::MAX_BUFFERED {
+                    return Err(format!(
+                        "the response is larger than {} bytes; use stream::fetch for large bodies",
+                        body::MAX_BUFFERED
+                    ));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(HttpResponse { status, headers, body })
+        };
+        match timeout {
+            None => exchange.await,
+            Some(t) => tokio::time::timeout(t, exchange)
+                .await
+                .unwrap_or_else(|_| Err(format!("timeout: no complete response within {} ms", t.as_millis()))),
         }
     }
 }

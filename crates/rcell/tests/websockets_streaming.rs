@@ -403,6 +403,61 @@ async fn streamed_upload_through_a_peer_hop() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn outbound_fetch_timeout() {
+    // An origin that answers at once on /fast, after 5 s on /slow, and on
+    // /drip sends its head at once and the body after 5 s.
+    let origin = axum::Router::new()
+        .route("/fast", axum::routing::get(|| async { "quick" }))
+        .route(
+            "/slow",
+            axum::routing::get(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "late"
+            }),
+        )
+        .route(
+            "/drip",
+            axum::routing::get(|| async {
+                let body = futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"late body"))
+                });
+                axum::body::Body::from_stream(body)
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
+
+    let fleet = chat().await;
+    let a = fleet.node("a", |_| {}).await;
+
+    let (s, body) = get(&a, &format!("/fetch-within?url=http://{origin_addr}/fast&ms=2000")).await;
+    assert_eq!((s, body.as_str()), (200, "status=200 body=quick"));
+
+    // The timeout covers the head ...
+    let started = std::time::Instant::now();
+    let (s, body) = get(&a, &format!("/fetch-within?url=http://{origin_addr}/slow&ms=300")).await;
+    assert_eq!(s, 200, "{body}");
+    assert!(body.starts_with("timeout=true error=timeout:"), "{body}");
+    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+
+    // ... and the body.
+    let started = std::time::Instant::now();
+    let (s, body) = get(&a, &format!("/fetch-within?url=http://{origin_addr}/drip&ms=300")).await;
+    assert_eq!(s, 200, "{body}");
+    assert!(body.starts_with("timeout=true error=timeout:"), "{body}");
+    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+
+    // A refused connection is an error, not a timeout.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let (s, body) = get(&a, &format!("/fetch-within?url=http://{closed}/x&ms=2000")).await;
+    assert_eq!(s, 200, "{body}");
+    assert!(body.starts_with("timeout=false error="), "{body}");
+    a.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn streaming_outbound_fetch_and_worker_streams() {
     // An origin that streams 150 MB.
     let size = 150 * MB;

@@ -86,6 +86,8 @@ pub enum ErrorKind {
     /// [`WorkflowStep::wait_for_event`]'s timeout passed before an event
     /// arrived.
     WaitTimeout,
+    /// A [`fetch_with`] whose [`FetchOptions::timeout`] passed first.
+    FetchTimeout,
 }
 
 impl Error {
@@ -105,9 +107,9 @@ impl Error {
         &self.0
     }
 
-    /// A `wait_for_event` that timed out.
+    /// A `wait_for_event` or a `fetch_with` that timed out.
     pub fn is_timeout(&self) -> bool {
-        self.1 == ErrorKind::WaitTimeout
+        matches!(self.1, ErrorKind::WaitTimeout | ErrorKind::FetchTimeout)
     }
 
     /// A workflow step that failed after its last retry.
@@ -627,6 +629,34 @@ pub fn now_ms() -> i64 {
 /// Outbound HTTP request. `req.url` must be absolute here.
 pub fn fetch(req: Request) -> Result<Response> {
     Ok(wit_env::http_fetch(&req.into())?.into())
+}
+
+/// Options for [`fetch_with`].
+#[derive(Debug, Clone, Default)]
+pub struct FetchOptions {
+    /// Give up when the whole response (head and body) has not arrived in
+    /// time, as `AbortSignal.timeout(ms)` does on Cloudflare. The error
+    /// then has [`Error::is_timeout`] true. The request may still have
+    /// reached the server: retry with an idempotency key.
+    pub timeout: Option<std::time::Duration>,
+}
+
+impl FetchOptions {
+    pub fn timeout(timeout: std::time::Duration) -> Self {
+        FetchOptions { timeout: Some(timeout) }
+    }
+}
+
+/// [`fetch`] with options.
+pub fn fetch_with(req: Request, options: FetchOptions) -> Result<Response> {
+    let opts = wit_env::FetchOptions {
+        timeout_ms: options.timeout.map(|t| t.as_millis().min(u32::MAX as u128) as u32),
+    };
+    match wit_env::http_fetch_with(&req.into(), opts) {
+        Ok(r) => Ok(r.into()),
+        Err(e) if e.starts_with("timeout:") => Err(Error::with_kind(e, ErrorKind::FetchTimeout)),
+        Err(e) => Err(Error::new(e)),
+    }
 }
 
 pub mod log {
@@ -2118,8 +2148,8 @@ macro_rules! app {
 pub mod prelude {
     pub use crate::{storage, stream, websocket};
     pub use crate::{
-        actor, err, fetch, log, now_ms, params, var, Actor, ActorId, ActorStub, Assets, Backoff,
-        Bucket, D1Result, Error, ErrorKind, InstanceStatus, Kv, Message, MessageBatch, PreparedStatement,
+        actor, err, fetch, fetch_with, log, now_ms, params, var, Actor, ActorId, ActorStub, Assets, Backoff,
+        Bucket, D1Result, Error, ErrorKind, FetchOptions, InstanceStatus, Kv, Message, MessageBatch, PreparedStatement,
         Queue, QueueMessage, Request, Response, Result, RetryPolicy, SendOptions, SendRequest,
         SqlValue, StepConfig, WebSocket, Worker, Workflow, WorkflowEntrypoint, WorkflowEvent,
         WorkflowInstance, WorkflowStatus, WorkflowStep, WorkflowStepEvent, D1,

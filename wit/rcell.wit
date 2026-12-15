@@ -102,6 +102,17 @@ interface env {
   // Outbound HTTP(S) to the internet.
   http-fetch: func(req: http-request) -> result<http-response, string>;
 
+  // Options for `http-fetch-with`.
+  record fetch-options {
+    // Give up when the response (head and body) has not arrived within
+    // this many milliseconds (`AbortSignal.timeout(ms)` on Cloudflare).
+    // The error then starts with "timeout:". None: the platform's limit.
+    timeout-ms: option<u32>,
+  }
+
+  // `http-fetch` with options.
+  http-fetch-with: func(req: http-request, options: fetch-options) -> result<http-response, string>;
+
   now-ms: func() -> s64;
   log: func(level: u8, message: string);
 }
