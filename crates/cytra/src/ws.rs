@@ -245,6 +245,12 @@ impl Node {
         if frames.is_empty() {
             return;
         }
+        // A fenced node (or one whose lease ran out) sends nothing: a peer
+        // may own the actor by now.
+        if let Err(e) = self.check_live() {
+            tracing::debug!(scope = %scope.display(), "dropping {} WebSocket frames: {e}", frames.len());
+            return;
+        }
         let me = self.edge();
         let mut lost = Vec::new();
         let mut remote: Vec<(WsEdge, Vec<(String, WsOut)>)> = Vec::new();

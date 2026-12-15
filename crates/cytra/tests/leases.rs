@@ -1,0 +1,358 @@
+//! Node leases, both sides of the stale-read bound: a node serves only while
+//! its lease is valid (it fences at the expiry, refuses renewals that would
+//! land after it, and answers nothing once fenced), and a peer deposes it
+//! only when the lease had expired before the peer asked. The bucket is a
+//! local S3 behind a middleware that delays or fails chosen lease requests.
+
+mod common;
+
+use common::{get, post, Fleet};
+use cytra::types::Scope;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+fn value(body: &str) -> i64 {
+    serde_json::from_str::<serde_json::Value>(body).unwrap_or_else(|e| panic!("{e}: {body}"))["value"]
+        .as_i64()
+        .unwrap()
+}
+
+fn is_lease(req: &axum::extract::Request, method: axum::http::Method, node: &str) -> bool {
+    req.method() == method && req.uri().path() == format!("/fleet/nodes/{node}.json")
+}
+
+/// A fleet running examples/counter behind a wrapped local S3 router.
+async fn counter_fleet(wrap: impl FnOnce(axum::Router) -> axum::Router) -> Fleet {
+    let fleet = Fleet::start_behind(wrap).await;
+    let config = serde_json::json!({ "name": "counter", "vars": { "GREETING_TARGET": "tests" } });
+    let config: cytra::config::AppConfig = serde_json::from_value(config).unwrap();
+    cytra::deploy::publish(&fleet.bucket, &fleet.engine, config, &common::example_wasm("counter"))
+        .await
+        .unwrap();
+    fleet
+}
+
+/// A counter that placement puts on `a`.
+async fn counter_on_a(fleet: &Fleet, a: &cytra::Running, prefix: &str) -> (Scope, String) {
+    for i in 0..40 {
+        let id = format!("{prefix}{i}");
+        assert_eq!(post(a, &format!("/counter/{id}/inc")).await.1, "1");
+        let scope = Scope::actor("Counter", &id);
+        if fleet.owner(&scope).await.unwrap().node == "a" {
+            return (scope, format!("/counter/{id}"));
+        }
+    }
+    panic!("no counter landed on a");
+}
+
+// ----- the owner's side -------------------------------------------------------
+
+/// Lease writes of node `a`: the creation and the first renewal are fast;
+/// the second takes 2.5 s, longer than a renewal period (2 s), so it is
+/// abandoned; the later ones take 1.7 s.
+async fn slow_lease_writes(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    static PUTS: AtomicU32 = AtomicU32::new(0);
+    if is_lease(&req, axum::http::Method::PUT, "a") {
+        let ms = match PUTS.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => 0,
+            2 => 2500,
+            _ => 1700,
+        };
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+    next.run(req).await
+}
+
+/// With a 6 s lease renewed every 2 s, renewals that take most of a period
+/// keep the node alive, and one slower than a period is abandoned at the
+/// period and followed at once by the next (each renewal starts a period
+/// after the previous one started, not after it ended).
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_lease_renewals_do_not_fence_a_healthy_node() {
+    let fleet = counter_fleet(|r| r.layer(axum::middleware::from_fn(slow_lease_writes))).await;
+    let n = fleet.node("a", |c| c.ttl = Duration::from_millis(6000)).await;
+    fleet.wait_version(&n, 1).await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(12);
+    let mut served = 0;
+    while tokio::time::Instant::now() < until {
+        let (status, _) = get(&n, "/counter/lease").await;
+        assert!(!n.node.is_fenced(), "the node fenced itself after {served} requests");
+        assert_eq!(status, 200);
+        served += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(served > 3, "only {served} requests served");
+}
+
+static FAIL_RENEWALS: AtomicBool = AtomicBool::new(false);
+static LAST_GOOD_RENEWAL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Once FAIL_RENEWALS is set, node `a`'s lease writes fail at once (503).
+async fn failing_renewals(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if is_lease(&req, axum::http::Method::PUT, "a") {
+        if FAIL_RENEWALS.load(Ordering::SeqCst) {
+            return axum::response::IntoResponse::into_response((axum::http::StatusCode::SERVICE_UNAVAILABLE, "down"));
+        }
+        let received = Instant::now();
+        let resp = next.run(req).await;
+        *LAST_GOOD_RENEWAL.lock().unwrap() = Some(received);
+        return resp;
+    }
+    next.run(req).await
+}
+
+/// The watchdog alone: renewals fail fast and no request reaches the node,
+/// so neither the renewal loop nor a routed request notices the expiry;
+/// the node still fences within a few hundred milliseconds of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watchdog_fences_at_expiry_with_no_request() {
+    let fleet = counter_fleet(|r| r.layer(axum::middleware::from_fn(failing_renewals))).await;
+    let ttl = Duration::from_millis(3000);
+    let a = fleet.node("a", |c| c.ttl = ttl).await;
+    // Wait for a renewal to land, then fail every later one.
+    while LAST_GOOD_RENEWAL.lock().unwrap().is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    FAIL_RENEWALS.store(true, Ordering::SeqCst);
+    let last = LAST_GOOD_RENEWAL.lock().unwrap().unwrap();
+    // The lease it wrote runs from just before `last` for one TTL.
+    tokio::time::sleep_until((last + ttl - Duration::from_millis(400)).into()).await;
+    assert!(!a.node.is_fenced(), "fenced before the lease expired");
+    tokio::time::sleep_until((last + ttl + Duration::from_millis(350)).into()).await;
+    assert!(a.node.is_fenced(), "not fenced 350 ms after the lease expired");
+}
+
+static HOLD_ANSWERS: AtomicBool = AtomicBool::new(false);
+static LAST_ANSWERED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Once HOLD_ANSWERS is set, node `a`'s lease writes are applied at once but
+/// answered 5 s later; before that, each answered one is timed.
+async fn late_answers(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if is_lease(&req, axum::http::Method::PUT, "a") {
+        let hold = HOLD_ANSWERS.load(Ordering::SeqCst);
+        let received = Instant::now();
+        let resp = next.run(req).await;
+        if hold {
+            tokio::time::sleep(Duration::from_millis(5000)).await;
+        } else {
+            *LAST_ANSWERED.lock().unwrap() = Some(received);
+        }
+        return resp;
+    }
+    next.run(req).await
+}
+
+/// Renewals the bucket applies but answers too late do not extend the
+/// node's lease: the node keeps the expiry of the last renewal it saw
+/// answered, and fences there, although the record in the bucket names a
+/// later expiry (which only makes peers wait longer).
+#[tokio::test(flavor = "multi_thread")]
+async fn renewals_answered_too_late_do_not_extend_the_lease() {
+    let fleet = counter_fleet(|r| r.layer(axum::middleware::from_fn(late_answers))).await;
+    let ttl = Duration::from_millis(3000);
+    let a = fleet.node("a", |c| c.ttl = ttl).await;
+    while LAST_ANSWERED.lock().unwrap().is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    HOLD_ANSWERS.store(true, Ordering::SeqCst);
+    let last = LAST_ANSWERED.lock().unwrap().unwrap();
+    tokio::time::sleep_until((last + ttl + Duration::from_millis(350)).into()).await;
+    assert!(a.node.is_fenced(), "renewals whose answers never came kept the node alive past its lease");
+}
+
+static LOSE_ONE: AtomicBool = AtomicBool::new(false);
+static LOST: AtomicBool = AtomicBool::new(false);
+
+/// One renewal of node a is applied at once but its answer is held 5.3 s,
+/// past the renewal period (the lease is 10 s, renewed every 3.3 s).
+async fn one_lost_renewal_answer(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let hold = is_lease(&req, axum::http::Method::PUT, "a") && LOSE_ONE.swap(false, Ordering::SeqCst);
+    let resp = next.run(req).await;
+    if hold {
+        LOST.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(5300)).await;
+    }
+    resp
+}
+
+/// A renewal the bucket applied in time but whose answer the node never saw
+/// does not fence it: the next renewal's conditional write finds the record
+/// changed, the node reads it, recognises its own renewal, adopts the record
+/// and goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_renewal_answer_does_not_fence_a_healthy_node() {
+    let fleet = Fleet::start_behind(|r| r.layer(axum::middleware::from_fn(one_lost_renewal_answer))).await;
+    let a = fleet.node("a", |c| c.ttl = Duration::from_millis(10_000)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    LOSE_ONE.store(true, Ordering::SeqCst);
+    while !LOST.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(12_000) {
+        assert!(!a.node.is_fenced(), "fenced {} ms after a renewal that was applied in time", t0.elapsed().as_millis());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+static SLOW_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Once ARMED, every lease write of node `a` is held 5.6 s before it
+/// reaches the bucket (past a renewal period, so the node abandons each).
+async fn slow_renewals(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if is_lease(&req, axum::http::Method::PUT, "a") && ARMED.load(Ordering::SeqCst) {
+        SLOW_STARTED.lock().unwrap().get_or_insert_with(Instant::now);
+        tokio::time::sleep(Duration::from_millis(5600)).await;
+    }
+    next.run(req).await
+}
+
+/// A node whose renewals stop landing fences at its expiry and never
+/// answers for its cells again, while the peer that took one over serves
+/// it. (Before, a renewal applied after the expiry was accepted, and the old
+/// owner served the counter's old value next to the new owner, with no
+/// bound.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_whose_renewals_stop_landing_fences_and_stays_silent() {
+    let fleet = counter_fleet(|r| r.layer(axum::middleware::from_fn(slow_renewals))).await;
+    // ttl 6 s: renewals every 2 s; a takeover waits 1 s past the expiry.
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+    fleet.wait_version(&a, 1).await;
+    fleet.wait_version(&b, 1).await;
+    let (scope, path) = counter_on_a(&fleet, &a, "z").await;
+    ARMED.store(true, Ordering::SeqCst);
+    let s = loop {
+        if let Some(s) = *SLOW_STARTED.lock().unwrap() {
+            break s;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // The last renewal that landed started at most 2 s before s, so a's
+    // lease expires by about s+4.
+    let deadline = s + Duration::from_millis(4600);
+    while !a.node.is_fenced() {
+        assert!(Instant::now() < deadline, "a had not fenced 4.6 s after its renewals stopped landing");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // b takes the cell over once a's lease and the guard band have passed.
+    let mut taken = false;
+    for _ in 0..40 {
+        let (st, body) = post(&b, &format!("{path}/inc")).await;
+        if st == 200 && body == "2" {
+            taken = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(taken, "b never took the counter over");
+    assert_eq!(fleet.owner(&scope).await.unwrap().node, "b");
+    for _ in 0..3 {
+        let (status, body) = get(&a, &path).await;
+        assert_ne!(status, 200, "a answered for a cell it lost: {body}");
+        assert!(a.node.is_fenced());
+        assert_eq!(value(&get(&b, &path).await.1), 2);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// An HTTP server that answers every request after 1.5 s.
+async fn slow_server() -> std::net::SocketAddr {
+    let app = axum::Router::new().fallback(|| async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        "slow"
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    addr
+}
+
+/// Fencing stops answers, not just new events: an event that was running
+/// when the node fenced finishes, but its answer is not sent (the node is
+/// not a process that exits on fence here, as an embedder's might not be).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_node_does_not_answer_an_event_it_was_running() {
+    let slow = slow_server().await;
+    let fleet = counter_fleet(|r| r).await;
+    let a = fleet.node("a", |c| c.exit_on_fence = false).await;
+    fleet.wait_version(&a, 1).await;
+    assert_eq!(post(&a, "/counter/f/inc").await.0, 200);
+    let a2 = a.public_addr;
+    let pending = tokio::spawn(async move {
+        let r = reqwest::get(format!("http://{a2}/counter/f/fetch?url=http://{slow}/")).await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    a.node.fence("test");
+    let (status, body) = pending.await.unwrap();
+    assert_ne!(status, 200, "a fenced node answered: {body}");
+}
+
+// ----- the peer's side --------------------------------------------------------
+
+static SLOW_READS: AtomicBool = AtomicBool::new(false);
+
+/// While SLOW_READS, the answer to a read of node a's lease is held 7.5 s
+/// (the read itself is served at once; lease writes are untouched).
+async fn slow_lease_reads(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let hold = is_lease(&req, axum::http::Method::GET, "a") && SLOW_READS.load(Ordering::SeqCst);
+    let resp = next.run(req).await;
+    if hold {
+        tokio::time::sleep(Duration::from_millis(7500)).await;
+    }
+    resp
+}
+
+/// A slow read of a healthy owner's lease does not depose it: the peer
+/// judges the lease by its clock before the read (and gives up on a read
+/// that takes too long), so at no moment do two nodes answer for the cell
+/// with different values. (Before, the peer compared the lease with its
+/// clock after the 7.5 s answer, took the cell over, and the old owner,
+/// whose renewals all landed, kept serving the old value.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_lease_read_does_not_depose_a_healthy_owner() {
+    let fleet = counter_fleet(|r| r.layer(axum::middleware::from_fn(slow_lease_reads))).await;
+    let a = fleet.node("a", |_| {}).await; // ttl 6 s
+    let b = fleet.node("b", |_| {}).await;
+    fleet.wait_version(&a, 1).await;
+    fleet.wait_version(&b, 1).await;
+    let (scope, path) = counter_on_a(&fleet, &a, "y").await;
+
+    SLOW_READS.store(true, Ordering::SeqCst);
+    let _ = post(&b, &format!("{path}/inc")).await;
+    SLOW_READS.store(false, Ordering::SeqCst);
+    assert!(!a.node.is_fenced(), "a fenced (its renewals were not delayed)");
+    assert_eq!(fleet.owner(&scope).await.unwrap().node, "a", "b deposed a healthy owner");
+    for _ in 0..10 {
+        let (sa, ba) = get(&a, &path).await;
+        let (sb, bb) = get(&b, &path).await;
+        assert!(!(sa == 200 && sb == 200 && value(&ba) != value(&bb)), "two nodes answer for the cell: a {ba}, b {bb}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// A node id restarted while its previous session still holds a valid
+/// lease waits that lease out (plus the guard band) before claiming the id,
+/// and a node id whose previous session keeps renewing is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_waits_out_the_previous_sessions_lease() {
+    let fleet = counter_fleet(|r| r).await;
+    let ttl = Duration::from_millis(2000);
+    let old = fleet.node("a", |c| c.ttl = ttl).await;
+    // The previous session is alive and renewing: the new one gives up.
+    let t0 = Instant::now();
+    let err = fleet.try_node("a", |c| c.ttl = ttl).await.err().expect("a second live session for the same node id");
+    assert!(err.to_string().contains("live session"), "{err:#}");
+    assert!(t0.elapsed() >= ttl * 3, "gave up after {:?}", t0.elapsed());
+    // It stops renewing (as a hung or killed process would): the new
+    // session starts once the old lease and the guard band have passed.
+    old.node.fence("test");
+    let fenced = Instant::now();
+    let new = fleet.node("a", |c| c.ttl = ttl).await;
+    assert!(fenced.elapsed() >= Duration::from_millis(900), "claimed after {:?}", fenced.elapsed());
+    assert!(fenced.elapsed() <= ttl + Duration::from_millis(1500), "claimed after {:?}", fenced.elapsed());
+    assert!(!new.node.is_fenced());
+}

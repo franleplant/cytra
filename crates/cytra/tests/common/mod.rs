@@ -191,6 +191,11 @@ impl Fleet {
     }
 
     pub async fn node(&self, id: &str, tweak: impl FnOnce(&mut NodeConfig)) -> Running {
+        self.try_node(id, tweak).await.unwrap()
+    }
+
+    /// Like [`Fleet::node`], returning a start that failed.
+    pub async fn try_node(&self, id: &str, tweak: impl FnOnce(&mut NodeConfig)) -> anyhow::Result<Running> {
         let mut cfg = NodeConfig::new(id, self.dir.path().join(id));
         // Long enough that a renewal delayed by a loaded test machine does not
         // fence a healthy node; failover tests wait out this lease.
@@ -199,9 +204,7 @@ impl Fleet {
         cfg.exit_on_fence = false;
         tweak(&mut cfg);
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        cytra::start_node(cfg, self.bucket.clone(), self.engine.clone(), any, any)
-            .await
-            .unwrap()
+        cytra::start_node(cfg, self.bucket.clone(), self.engine.clone(), any, any).await
     }
 
     pub async fn owner(&self, scope: &Scope) -> Option<OwnRecord> {

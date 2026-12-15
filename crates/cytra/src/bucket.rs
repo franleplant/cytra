@@ -67,8 +67,9 @@ pub struct BucketOptions {
 /// The lease client's settings. The lease loop bounds each renewal by the
 /// time left on the current lease and tries again on its next tick, so the
 /// client must not retry on its own (object_store's default retries for up
-/// to 3 minutes), and one request gives up after 5 s (half the default
-/// 10 s TTL; with a shorter TTL the loop's own bound comes first).
+/// to 3 minutes). The loop abandons an attempt after a third of the TTL (or
+/// the time left on the lease, if less), so three attempts fit in a lease;
+/// the client's own 5 s timeout is only a backstop.
 pub fn lease_client(b: AmazonS3Builder) -> AmazonS3Builder {
     b.with_retry(object_store::RetryConfig {
         max_retries: 0,
