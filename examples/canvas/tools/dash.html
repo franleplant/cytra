@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rcell canvas</title>
+<style>
+  :root {
+    --bg: #07040f; --panel: #130c24; --line: #2a1d45; --text: #f6f0ff; --soft: #b3a7cc; --dim: #75689a;
+    --a: #5b8cff; --b: #f5b83d; --c: #b48cff;
+    --bad: #ff4d6d; --good: #2fe0a0; --pink: #ff2bd6; --cyan: #3df5ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 15px/1.35 ui-sans-serif, system-ui, -apple-system, sans-serif; overflow: hidden; }
+  body { transition: box-shadow .15s; }
+  body.hit { box-shadow: inset 0 0 0 5px var(--bad); }
+  .wrap { display: grid; grid-template-columns: 592px 1fr; gap: 18px; padding: 12px 16px 10px; height: 100%; }
+  .stage { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  header { display: flex; align-items: baseline; gap: 10px; }
+  header h1 { margin: 0; font-size: 22px; letter-spacing: -0.5px; background: linear-gradient(90deg, var(--cyan), var(--pink)); -webkit-background-clip: text; color: transparent; }
+  header .sub { color: var(--soft); font-size: 14px; }
+  .caption { font-size: 18px; font-weight: 650; min-height: 46px; line-height: 1.25; }
+  .art { position: relative; width: 556px; height: 556px; margin-left: 8px; border-radius: 6px; box-shadow: 0 0 0 1px var(--line); transition: box-shadow .4s; }
+  .art.ok { box-shadow: 0 0 0 3px var(--good), 0 0 90px rgba(47,224,160,.35); }
+  .art canvas { position: absolute; inset: 0; width: 556px; height: 556px; image-rendering: pixelated; border-radius: 6px; }
+  .disclose { color: var(--dim); font-size: 12px; margin-left: 8px; }
+  aside { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .card { background: var(--panel); border-radius: 12px; padding: 10px 14px; }
+  .nodes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .node { background: var(--panel); border-radius: 12px; padding: 9px 12px; display: flex; align-items: center; gap: 10px; border: 2px solid transparent; }
+  .node .sw { width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; font-weight: 800; font-size: 18px; color: var(--bg); }
+  .node .meta { color: var(--soft); font-size: 13px; }
+  .node .owned { margin-left: auto; font-size: 26px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .node.down { background: #2a0a18; border-color: var(--bad); box-shadow: 0 0 24px rgba(255,77,109,.45); }
+  .node.down .meta { color: var(--bad); font-size: 14px; font-weight: 800; }
+  .node.fresh { animation: hit .5s 3; }
+  @keyframes hit { 50% { transform: scale(1.04); } }
+  .hero { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .hero .v { font-size: 44px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; }
+  .hero .k { color: var(--soft); font-size: 14px; margin-top: 4px; }
+  .bar { height: 8px; border-radius: 99px; background: var(--line); overflow: hidden; margin-top: 8px; }
+  .bar i { display: block; height: 100%; background: var(--cyan); width: 0; transition: width .4s; }
+  .clock.run .v { color: var(--bad); }
+  .clock.done .v { color: var(--good); }
+  .mid { display: grid; grid-template-columns: 150px 1fr; gap: 10px; }
+  .mini { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 10px; }
+  .mini div { aspect-ratio: 1; border-radius: 5px; display: grid; place-items: center; font-weight: 800; font-size: 13px; color: var(--bg); transition: background-color .4s; }
+  .mini div.dead { background: repeating-linear-gradient(45deg, #5a1a2a, #5a1a2a 4px, #2a0a18 4px, #2a0a18 8px) !important; color: var(--bad); }
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; align-content: center; }
+  .metric .v { font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .metric .k { color: var(--soft); font-size: 13px; }
+  .metric.good .v { color: var(--good); }
+  .metric.bad .v { color: var(--bad); }
+  .low { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; overflow: hidden; }
+  .low h3 { margin: 0; font-size: 13px; color: var(--soft); font-weight: 600; }
+  .log { display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+  .log div { color: var(--soft); }
+  .log .bad { color: var(--bad); font-weight: 700; }
+  .log .good { color: var(--good); font-weight: 700; }
+  .log .move { color: var(--text); }
+  .log time { color: var(--dim); margin-right: 6px; font-variant-numeric: tabular-nums; }
+  .check { display: flex; flex-direction: column; gap: 3px; font-size: 15px; line-height: 1.2; }
+  .check div { display: flex; gap: 10px; align-items: baseline; opacity: 0; transform: translateX(-6px); transition: opacity .3s, transform .3s; }
+  .check div.in { opacity: 1; transform: none; }
+  .check b { width: 18px; color: var(--good); }
+  .check .x b { color: var(--bad); }
+  .check small { color: var(--soft); font-size: 12px; }
+  .board { display: grid; grid-template-columns: 90px 1fr 70px; gap: 6px 10px; align-items: center; font-size: 14px; }
+  .board i { height: 8px; border-radius: 99px; display: block; }
+  .board span:nth-child(3n) { text-align: right; color: var(--soft); font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="stage">
+    <header>
+      <h1>rcell canvas</h1>
+      <span class="sub">16 tiles · each one a cell, owned by one node at a time</span>
+    </header>
+    <div class="caption" id="caption"></div>
+    <div class="art" id="art">
+      <canvas id="pic" width="256" height="256"></canvas>
+      <canvas id="fx" width="556" height="556"></canvas>
+    </div>
+    <div class="disclose">3 rcell processes + local S3 on one machine · 3 s leases · real SIGKILL · bots connect to nodes, screen and witness through a front-door proxy</div>
+  </section>
+  <aside>
+    <div class="nodes" id="nodes"></div>
+    <div class="hero">
+      <div class="card"><div class="v" id="pct">0%</div><div class="k" id="pctk">of the picture in place</div><div class="bar"><i id="bar"></i></div></div>
+      <div class="card clock" id="clock"><div class="v" id="clockv">–</div><div class="k" id="clockk">no node killed yet</div></div>
+    </div>
+    <div class="mid">
+      <div class="card mini" id="mini"></div>
+      <div class="card metrics">
+        <div class="metric" id="audit-box"><div class="v" id="audit">–</div><div class="k" id="auditk">acknowledged paints found in the logs</div></div>
+        <div class="metric"><div class="v" id="lat">–</div><div class="k">ms from paint to stored, p50 · p99, last 5 s</div></div>
+        <div class="metric"><div class="v" id="reconnects">0</div><div class="k">reconnect attempts after a drop</div></div>
+        <div class="metric" id="vio-box"><div class="v" id="violations">0</div><div class="k">client invariant violations (versions, seqs, views)</div></div>
+      </div>
+    </div>
+    <div class="card low" id="low"></div>
+  </aside>
+</div>
+<script type="module">
+import { TileClient, TILE, GRID, SIZE, allTiles } from "/canvas-client.js";
+import { target } from "/target.js";
+
+const NODE = { a: "#5b8cff", b: "#f5b83d", c: "#b48cff" };
+const PX = 556;
+const SCALE = PX / SIZE;
+const $ = (id) => document.getElementById(id);
+const pic = $("pic").getContext("2d");
+const fx = $("fx").getContext("2d");
+const img = pic.createImageData(SIZE, SIZE);
+const goal = target();
+let state = await (await fetch("/state")).json();
+
+// The screen is a client too: every tile, through the front door.
+const tiles = allTiles().map((t) => new TileClient({ bases: [state.door], tile: t, user: "screen" }));
+let dirty = true;
+for (const c of tiles) {
+  c.addEventListener("change", () => {
+    for (let y = 0; y < TILE; y++)
+      for (let x = 0; x < TILE; x++) {
+        const p = c.px[y * TILE + x], o = ((c.y * TILE + y) * SIZE + c.x * TILE + x) * 4;
+        img.data[o] = p >> 16; img.data[o + 1] = (p >> 8) & 255; img.data[o + 2] = p & 255; img.data[o + 3] = 255;
+      }
+    dirty = true;
+  });
+  c.connect();
+}
+
+const down = (t) => t.owner && !state.nodes[t.owner]?.up;
+
+function frame(now) {
+  if (dirty) { pic.putImageData(img, 0, 0); dirty = false; }
+  fx.clearRect(0, 0, PX, PX);
+  const T = TILE * SCALE;
+  for (const c of tiles) {
+    const t = state.tiles[c.tile], x = c.x * T, y = c.y * T;
+    if (down(t)) {
+      // The owner is dead: the tile waits for a new one.
+      fx.fillStyle = "rgba(7,4,15,.6)";
+      fx.fillRect(x, y, T, T);
+      fx.save(); fx.beginPath(); fx.rect(x, y, T, T); fx.clip();
+      fx.strokeStyle = "rgba(255,77,109,.6)"; fx.lineWidth = 3;
+      const off = (now / 30) % 20;
+      for (let k = -T; k < T * 2; k += 20) { fx.beginPath(); fx.moveTo(x + k + off, y); fx.lineTo(x + k + off - T, y + T); fx.stroke(); }
+      fx.restore();
+    }
+    // A tile that just changed owner: wash it in the new owner's colour.
+    const age = t.move && !t.move.rebalance ? Date.now() - t.move.at : Infinity;
+    if (age < 2500) {
+      const a = 1 - age / 2500;
+      fx.fillStyle = NODE[t.move.to] + Math.round(a * 0x60).toString(16).padStart(2, "0");
+      fx.fillRect(x, y, T, T);
+      fx.fillStyle = `rgba(255,255,255,${a})`;
+      fx.font = "800 26px ui-sans-serif, system-ui";
+      fx.fillText(`${t.move.from} → ${t.move.to}`, x + 12, y + T - 30);
+      fx.font = "700 15px ui-sans-serif, system-ui";
+      fx.fillText(`epoch ${t.move.epoch}`, x + 12, y + T - 12);
+    }
+    fx.strokeStyle = "rgba(255,255,255,.08)"; fx.lineWidth = 1;
+    fx.strokeRect(x + 0.5, y + 0.5, T - 1, T - 1);
+    // Owner badge.
+    const col = down(t) ? "#ff4d6d" : NODE[t.owner] ?? "#555";
+    fx.fillStyle = "rgba(7,4,15,.85)"; fx.fillRect(x + 5, y + 5, 30, 30);
+    fx.fillStyle = col; fx.fillRect(x + 6, y + 6, 28, 28);
+    fx.fillStyle = "#07040f"; fx.font = "800 17px ui-sans-serif, system-ui";
+    fx.fillText(t.owner ?? "·", x + 15, y + 26);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+let lastKilled = new Set(), shown = 0;
+function caption(off) {
+  const f = state.failover, v = state.verify;
+  if (v?.running) return "Vandals off; their last paints still land. Painters finish, then every log is checked against every client.";
+  if (v) return v.ok ? "Verified." : "Verification failed.";
+  if (f && !f.done) return `kill -9 node ${f.node}: ${f.tiles.length} tiles have no owner. Their paints wait.`;
+  if (f?.done && Date.now() - f.done < 7000) return `${((f.done - f.at) / 1000).toFixed(1)} s later (3 s lease + takeover), live nodes own them, and waiting clients resend.`;
+  if (state.vandals) return `${state.bots.vandals} vandal bots wreck it. The painters repair. Every paint is logged.`;
+  if (state.painting) return off ? `${state.bots.painters} painter bots paint the picture, block by block.` : "The painters keep it pixel-perfect.";
+  return "A blank canvas: 16 tiles, each a cell owned by one of 3 nodes.";
+}
+
+function render() {
+  const owned = {};
+  for (const t of Object.values(state.tiles)) if (t.owner) owned[t.owner] = (owned[t.owner] ?? 0) + 1;
+  const killedNow = new Set(Object.entries(state.nodes).filter(([, n]) => n.killed).map(([id]) => id));
+  const fresh = [...killedNow].filter((id) => !lastKilled.has(id));
+  if (fresh.length) { document.body.classList.add("hit"); setTimeout(() => document.body.classList.remove("hit"), 600); }
+  lastKilled = killedNow;
+  $("nodes").innerHTML = Object.entries(state.nodes).map(([id, n]) => `
+    <div class="node ${n.up ? "" : "down"} ${fresh.includes(id) ? "fresh" : ""}">
+      <div class="sw" style="background:${NODE[id]}">${id}</div>
+      <div><div>node ${id}</div><div class="meta">${n.up ? "up" : n.killed ? "KILLED" : n.started ? "starting…" : "unreachable"}</div></div>
+      <div class="owned" title="tiles owned">${owned[id] ?? 0}<div class="meta" style="font-size:11px;font-weight:600;text-align:right">tiles</div></div>
+    </div>`).join("");
+
+  let off = 0;
+  for (const c of tiles)
+    for (let i = 0; i < c.px.length; i++)
+      if (c.px[i] !== goal[(c.y * TILE + Math.floor(i / TILE)) * SIZE + c.x * TILE + (i % TILE)]) off++;
+  const pct = 100 * (1 - off / (SIZE * SIZE));
+  $("pct").textContent = `${pct >= 99.95 && off ? "99.9" : pct.toFixed(off ? 1 : 0)}%`;
+  $("pctk").textContent = off ? `of the picture in place · ${off.toLocaleString()} px off` : "of the picture in place · pixel-perfect";
+  $("bar").style.width = `${pct}%`;
+
+  const f = state.failover;
+  if (!f) { $("clock").className = "card clock"; }
+  else if (!f.done) {
+    $("clock").className = "card clock run";
+    $("clockv").textContent = `${((Date.now() - f.at) / 1000).toFixed(1)} s`;
+    $("clockk").textContent = `${f.tiles.length} tiles of node ${f.node} without an owner`;
+  } else {
+    $("clock").className = "card clock done";
+    const log = state.failoverLog ?? [];
+    $("clockv").textContent = log.map((x) => `≈${x.s.toFixed(1)} s`).join(" · ");
+    $("clockv").style.fontSize = log.length > 1 ? "32px" : "";
+    $("clockk").textContent = log.map((x) => `${x.tiles} tiles of ${x.node}`).join(" · ") + " re-homed (polled every 0.5 s)";
+  }
+
+  $("mini").innerHTML = allTiles().map((id) => {
+    const t = state.tiles[id];
+    return `<div class="${down(t) ? "dead" : ""}" style="background:${NODE[t.owner] ?? "#333"}">${t.owner ?? ""}</div>`;
+  }).join("");
+
+  const s = state.stats, a = state.audit;
+  $("audit").textContent = a?.checked ? `${a.checked.toLocaleString()}${a.missing || a.wrong ? ` · ${a.missing + a.wrong} bad` : ""}` : "–";
+  const stale = a?.at && Date.now() - a.at > 20_000;
+  $("auditk").textContent = stale ? "acknowledged paints found in the logs · audit stalled" : a?.unreachable ? `acknowledged paints found in the logs · ${a.unreachable} tile${a.unreachable > 1 ? "s" : ""} unreachable, retrying` : "acknowledged paints found in the logs, re-checked every 2 s";
+  $("audit-box").className = `metric ${a?.checked ? (a.missing || a.wrong ? "bad" : "good") : ""}`;
+  $("lat").textContent = s.p50 ? `${s.p50} · ${s.p99}` : "–";
+  $("reconnects").textContent = s.reconnects;
+  $("violations").textContent = s.violations;
+  $("vio-box").className = `metric ${s.violations ? "bad" : "good"}`;
+  $("caption").textContent = caption(off);
+
+  const v = state.verify;
+  $("art").className = `art ${v?.ok ? "ok" : ""}`;
+  if (v && !v.running && v.error) {
+    $("low").innerHTML = `<h3>Verification could not finish</h3><div class="check"><div class="x in"><b>✗</b><span>${v.error}</span></div></div>`;
+  } else if (v && !v.running) {
+    const n = (x) => x.toLocaleString();
+    const items = [
+      [!v.lost && !v.wrong && !v.audit.missing && !v.audit.wrong && !v.audit.rolledBack, `${n(v.lost + v.wrong)} of ${n(v.confirmed)} acknowledged bot paints lost or altered`, `audited live every 2 s (${n(v.audit.checked)} by the end) and again now`],
+      [!v.reordered, `${n(v.reordered)} stored out of the order they were sent`, "per sender, by the seqs each paint was acknowledged at"],
+      [!v.duplicated && !v.unknown && !v.rejected, `${n(v.duplicated)} duplicated · ${n(v.unknown)} unknown · ${n(v.rejected)} refused`, `${n(v.paints)} paints in the logs = ${n(v.botPaints)} from bots + ${n(v.others)} from people`],
+      [!v.replay, `${v.tiles}/${v.tiles} logs replay to their stored pixels`, ""],
+      [!v.divergent && !v.stuck && !v.violations, `${v.views} bot connections agree with storage`, `caught up on their own: ${n(v.gaps)} gaps filled, ${n(v.snaps)} snapshots`],
+      [v.boardOk, `leaderboard = logs, for each of ${v.painters} painters`, `fed through a queue from each tile's outbox`],
+      [state.human ? state.human.equal === state.human.tiles && !state.human.pending : null, state.human ? `fran's page: ${state.human.equal}/${state.human.tiles} tiles match storage, ${state.human.pending} pending` : "fran's page: checking…", "the browser checks its own view"],
+      [!v.off, `picture restored: ${n(SIZE * SIZE - v.off)}/${n(SIZE * SIZE)} px`, "the painters finished after the vandals stopped"],
+    ];
+    if (v.timeouts?.length) items.push([false, `timed out: ${v.timeouts.join(", ")}`, ""]);
+    if (v.error) items.unshift([false, `could not finish: ${v.error}`, ""]);
+    const head = `<h3>${v.ok ? "Verified" : "Verification failed"} after ${v.kills} kill${v.kills === 1 ? "" : "s"}: ${v.failovers} tile failovers + ${v.rebalances} rebalances, ${n(v.reconnects)} reconnects</h3>`;
+    if (shown === 0) shown = performance.now();
+    $("low").innerHTML = head + `<div class="check">` + items.map(([ok, t, sub], i) =>
+      `<div class="${ok === false ? "x" : ""} ${performance.now() - shown > i * 450 ? "in" : ""}"><b>${ok === null ? "…" : ok ? "✓" : "✗"}</b><span>${t}<br><small>${sub}</small></span></div>`).join("") + `</div>`;
+  } else {
+    shown = 0;
+    const top = state.board?.top ?? [];
+    const group = (re) => top.filter((t) => re.test(t.by)).reduce((n, t) => n + t.pixels, 0);
+    const rows = [[`painters (${state.bots.painters})`, group(/^painter/), "var(--cyan)"], [`vandals (${state.bots.vandals})`, group(/^vandal/), "var(--pink)"],
+      ["people", top.filter((t) => !/^(painter|vandal)\d+$/.test(t.by)).reduce((n, t) => n + t.pixels, 0), "#fff"]];
+    const max = Math.max(1, ...rows.map((r) => r[1]));
+    $("low").innerHTML = `<h3>pixels painted · leaderboard fed by a queue</h3><div class="board">` +
+      rows.map(([k, n, c]) => `<span>${k}</span><i style="width:${(100 * n) / max}%;background:${c}"></i><span>${n.toLocaleString()}</span>`).join("") +
+      `</div><h3 style="margin-top:6px">events</h3><div class="log">` +
+      state.events.filter((e) => e.kind !== "gap").slice(-6).map((e) =>
+        `<div class="${e.kind}"><time>+${Math.round((e.at - state.started) / 1000)} s</time>${e.text}</div>`).join("") + `</div>`;
+  }
+}
+
+async function tick() {
+  try { state = await (await fetch("/state")).json(); render(); } catch {}
+  setTimeout(tick, 300);
+}
+tick();
+</script>
+</body>
+</html>
