@@ -322,10 +322,8 @@ async fn main() -> Result<()> {
             for (key, _) in b.list("cells/").await? {
                 let Some(scope_key) = key.strip_prefix("cells/").and_then(|k| k.strip_suffix("/own.json")) else { continue };
                 let Some(scope) = Scope::from_key(scope_key) else { continue };
-                if let (Some(want), Scope::Actor { class: c, .. }) = (&class, &scope) {
-                    if c != want {
-                        continue;
-                    }
+                if !in_class(&scope, class.as_deref()) {
+                    continue;
                 }
                 let rec = b.get_json::<OwnRecord>(&key).await?.map(|(r, _)| r);
                 let owner = match &rec {
@@ -505,6 +503,16 @@ async fn workflows(op: WorkflowsOp) -> Result<()> {
             }
             bail!("no live node answered (is the fleet running?)")
         }
+    }
+}
+
+/// `rcell cells [CLASS]`: with a class, only that class's actors (not the
+/// KV, D1, queue and workflow cells, which have no class).
+fn in_class(scope: &Scope, class: Option<&str>) -> bool {
+    match (class, scope) {
+        (None, _) => true,
+        (Some(want), Scope::Actor { class, .. }) => class == want,
+        (Some(_), _) => false,
     }
 }
 
@@ -723,4 +731,22 @@ async fn signed_get(http: &reqwest::Client, bucket: &Bucket, addr: &str, path: &
         rb = rb.header(k, v);
     }
     Ok(rb.send().await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_class_filter() {
+        let section = Scope::actor("Section", "fl");
+        let board = Scope::actor("Board", "main");
+        let workflow = Scope::Workflow { name: "checkout".into(), id: "o-1".into() };
+        let queue = Scope::Queue { name: "jobs".into() };
+        assert!(in_class(&section, None) && in_class(&workflow, None));
+        assert!(in_class(&section, Some("Section")));
+        assert!(!in_class(&board, Some("Section")));
+        assert!(!in_class(&workflow, Some("Section")));
+        assert!(!in_class(&queue, Some("Section")));
+    }
 }
