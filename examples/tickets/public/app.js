@@ -228,7 +228,7 @@ function draw(now) {
       ctx.fillStyle = "#8f86b3";
       ctx.font = `700 ${Math.round(k * 0.017)}px ui-sans-serif, system-ui`;
       ctx.textAlign = "center";
-      ctx.fillText(`${s.name} · $${s.price}`, s.label.x * k, s.label.y * k + k * 0.006);
+      ctx.fillText(s.ring === 0 ? `${s.name} · $${s.price}` : s.name, s.label.x * k, s.label.y * k + k * 0.006);
       ctx.textAlign = "left";
       const c = clients[si];
       s.seats.forEach((p, i) => {

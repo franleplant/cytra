@@ -8,12 +8,12 @@
 
 import { FREE, HELD, SOLD } from "./seatmap-client.js";
 
-const C = { x: 0.5, y: 0.35 };              // centre of the bowls
+const C = { x: 0.5, y: 0.395 };              // centre of the bowls
 const ARC = [205, -25];                      // degrees, left to right (y points down)
 const GAP = 3;                               // degrees between sections
 const RING = { 1: [0.268, 0.025], 2: [0.39, 0.026] }; // first row radius, row step
-const FLOOR = { top: 0.29, step: 0.024, aisle: 0.03 };
-export const STAGE = { x: 0.5, y: 0.155, w: 0.34, h: 0.075 };
+const FLOOR = { top: 0.335, step: 0.024, aisle: 0.03 };
+export const STAGE = { x: 0.5, y: 0.2, w: 0.34, h: 0.075 };
 
 const rad = (d) => (d * Math.PI) / 180;
 
