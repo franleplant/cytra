@@ -250,32 +250,92 @@ async fn queue_redelivers_after_the_owner_crashes() {
     let a = fleet.node("a", fast).await;
     let b = fleet.node("b", fast).await;
 
-    // The queue's owner (placement picks it) runs the slow handler and
-    // crashes while it runs, so the batch is never settled.
+    // The node running the slow handler (the queue's owner, or the peer
+    // it handed the batch to) crashes while it runs, so the batch is never
+    // settled.
     assert_eq!(req("POST", &a, "/send/JOBS", "slow-crash").await.0, 202);
     let queue = Scope::Queue { name: "jobs".into() };
-    let owner_id = fleet.owner(&queue).await.unwrap().node;
-    let (owner, other) = if owner_id == "a" { (&a, &b) } else { (&b, &a) };
-    assert!(owner.node.resident().contains(&queue));
+    let mut runner_id = String::new();
     eventually("first delivery started", Duration::from_secs(10), async || {
-        attempts_by_body(other, "jobs").await.contains_key("slow-crash")
+        match deliveries(&a, "jobs").await.iter().find(|d| d["body"] == "slow-crash") {
+            Some(d) => {
+                runner_id = d["node"].as_str().unwrap().to_string();
+                true
+            }
+            None => false,
+        }
     })
     .await;
-    owner.node.fence("test crash");
+    let (runner, other) = if runner_id == "a" { (&a, &b) } else { (&b, &a) };
+    let owner_id = fleet.owner(&queue).await.unwrap().node;
+    runner.node.fence("test crash");
 
-    // The other node takes the queue over once the dead owner's node lease
-    // expires and redelivers the message when its lease runs out, with the
-    // attempt counted.
+    // The survivor (taking the queue over first if the dead node owned it)
+    // redelivers the message when its lease runs out, with the attempt
+    // counted, and runs it itself: the dead node is out of the fleet.
     eventually("redelivered by the survivor", Duration::from_secs(40), async || {
         attempts_by_body(other, "jobs").await.get("slow-crash") == Some(&vec![1, 2])
     })
     .await;
-    assert_ne!(fleet.owner(&queue).await.unwrap().node, owner_id);
+    let redelivery = deliveries(other, "jobs").await.into_iter().filter(|d| d["body"] == "slow-crash").last().unwrap();
+    assert_ne!(redelivery["node"].as_str(), Some(runner_id.as_str()));
+    if owner_id == runner_id {
+        assert_ne!(fleet.owner(&queue).await.unwrap().node, owner_id);
+    }
     eventually("settled on the survivor", Duration::from_secs(10), async || {
         queue_stats(other, "jobs").await["messages"] == 0
     })
     .await;
     other.node.shutdown().await;
+}
+
+/// One queue's batches run on every live node, not only on the queue's
+/// owner, each message once.
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_batches_spread_over_the_fleet() {
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+    let c = fleet.node("c", |_| {}).await;
+    // Every node sees the other two before the first batch is leased.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // `spread`: one message per batch, six batches at once; a `hold` batch
+    // takes 600 ms, so the queue's owner hands batches to idle peers.
+    let bodies: Vec<String> = (0..18).map(|i| format!("hold-{i}")).collect();
+    let (s, body) = req("POST", &b, "/send-batch/SPREAD", &serde_json::to_string(&bodies).unwrap()).await;
+    assert_eq!(s, 202, "{body}");
+    eventually("every message delivered", Duration::from_secs(30), async || {
+        deliveries(&a, "spread").await.len() >= bodies.len()
+    })
+    .await;
+    eventually("spread drained", Duration::from_secs(10), async || {
+        queue_stats(&c, "spread").await["messages"] == 0
+    })
+    .await;
+    let seen = deliveries(&a, "spread").await;
+    let mut got: Vec<String> = seen.iter().map(|d| d["body"].as_str().unwrap().to_string()).collect();
+    got.sort();
+    let mut want = bodies.clone();
+    want.sort();
+    assert_eq!(got, want, "each message delivered once");
+    let mut per_node: HashMap<String, usize> = HashMap::new();
+    for d in &seen {
+        *per_node.entry(d["node"].as_str().unwrap().to_string()).or_default() += 1;
+    }
+    assert_eq!(per_node.len(), 3, "batches ran on {per_node:?}");
+    let counters = &sink(&a).await["counters"];
+    assert_eq!(counters["spread:in-flight"], 0, "{counters}");
+    assert!(counters["spread:peak"].as_i64().unwrap() <= 6, "max_concurrency held across nodes: {counters}");
+    for n in [&a, &b, &c] {
+        eventually("hand-overs counted down", Duration::from_secs(5), async || {
+            n.node.deliveries_running().is_empty()
+        })
+        .await;
+    }
+    for n in [a, b, c] {
+        n.node.shutdown().await;
+    }
 }
 
 fn send_op(body: &str) -> Event {

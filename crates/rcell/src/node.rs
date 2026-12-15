@@ -137,6 +137,11 @@ pub struct Node {
     owner_hints: Mutex<HashMap<Scope, String>>,
     /// Queue group-commit counters (observability and tests).
     pub group_commit: GroupCommitStats,
+    /// Queue batches this node handed out and has not seen finish, per
+    /// node that runs them (see `queue::spawn_delivery`).
+    deliveries: Arc<Mutex<HashMap<String, usize>>>,
+    /// Rotates ties between equally loaded delivery targets.
+    delivery_turn: AtomicU64,
     next_gen: AtomicU64,
     fenced: AtomicBool,
     lease_expires: AtomicI64,
@@ -147,6 +152,24 @@ pub struct Node {
     /// The runtime the node was started on: background work spawned from
     /// cell threads (deliveries, alarm kicks) runs here.
     pub rt: tokio::runtime::Handle,
+}
+
+/// Counts one queue batch in [`Node::delivery_started`] while alive.
+pub struct DeliveryGuard {
+    map: Arc<Mutex<HashMap<String, usize>>>,
+    node: String,
+}
+
+impl Drop for DeliveryGuard {
+    fn drop(&mut self) {
+        let mut m = self.map.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.node) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.node);
+            }
+        }
+    }
 }
 
 /// `fleet/peer-auth.json`: the HMAC secret for peer and operator requests.
@@ -242,6 +265,8 @@ impl Node {
             cells: Mutex::new(HashMap::new()),
             owner_hints: Mutex::new(HashMap::new()),
             group_commit: GroupCommitStats::default(),
+            deliveries: Default::default(),
+            delivery_turn: AtomicU64::new(0),
             next_gen: AtomicU64::new(1),
             fenced: AtomicBool::new(false),
             lease_expires: AtomicI64::new(lease.expires_ms),
@@ -695,6 +720,38 @@ impl Node {
         }
         *self.peers.write().unwrap() = peers;
         Ok(())
+    }
+
+    /// Where to run the next queue batch: the live node with the fewest
+    /// batches this node has handed out and not seen finish, ties rotated.
+    /// `None` for the address means this node.
+    pub fn delivery_target(&self) -> (String, Option<String>) {
+        let me = self.cfg.node_id.clone();
+        let mut live: Vec<(String, String)> =
+            self.peers.read().unwrap().iter().map(|(l, a)| (l.node.clone(), a.clone())).collect();
+        if !live.iter().any(|(n, _)| *n == me) {
+            live.push((me.clone(), String::new()));
+        }
+        live.sort();
+        let turn = self.delivery_turn.fetch_add(1, Ordering::Relaxed) as usize;
+        let running = self.deliveries.lock().unwrap();
+        let load = |n: &str| running.get(n).copied().unwrap_or(0);
+        let least = live.iter().map(|(n, _)| load(n)).min().unwrap_or(0);
+        let ties: Vec<&(String, String)> = live.iter().filter(|(n, _)| load(n) == least).collect();
+        let (node, addr) = ties[turn % ties.len()].clone();
+        let addr = (node != me).then_some(addr);
+        (node, addr)
+    }
+
+    /// Count a batch running on `target` until the guard drops.
+    pub fn delivery_started(&self, target: &str) -> DeliveryGuard {
+        *self.deliveries.lock().unwrap().entry(target.to_string()).or_insert(0) += 1;
+        DeliveryGuard { map: self.deliveries.clone(), node: target.to_string() }
+    }
+
+    /// Queue batches this node handed out and has not seen finish, per node.
+    pub fn deliveries_running(&self) -> HashMap<String, usize> {
+        self.deliveries.lock().unwrap().clone()
     }
 
     /// A live peer's internal address, from the view refreshed every tick

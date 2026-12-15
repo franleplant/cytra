@@ -9,7 +9,10 @@
 //!   plus `max_batch_timeout`. The alarm event *leases* a batch: it bumps
 //!   each message's `attempts`, hides it until the lease expires, and makes
 //!   that durable before the owner node hands the batch to the worker's
-//!   `queue` export. The handler's outcome comes back as a `Settle` event
+//!   `queue` export, on the live node with the fewest batches it has handed
+//!   out and not seen finish (itself included), so a queue's consumers
+//!   spread over the fleet ([`spawn_delivery`]). The handler's outcome
+//!   comes back as a `Settle` event
 //!   carrying the lease id: acked messages are deleted, retried ones become
 //!   visible again after their delay, and a message past `max_retries`
 //!   moves to the dead-letter queue (or is dropped with a log).
@@ -72,16 +75,19 @@ pub fn lease_visibility(limits: &crate::engine::Limits) -> Duration {
 }
 
 /// A message handed to the consumer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Delivered {
     pub id: String,
+    #[serde(with = "crate::types::b64")]
     pub body: Vec<u8>,
     pub content_type: String,
     pub timestamp_ms: i64,
     pub attempts: u32,
 }
 
-/// Work a queue event asks for once its writes are durable.
+/// Work a queue event asks for once its writes are durable. Also the body
+/// of `POST /peer/deliver`, which hands a leased batch to another node.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Delivery {
     pub queue: String,
     pub lease: String,
@@ -493,58 +499,120 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Hand a leased batch to the consumer on this node, then settle it with
-/// the queue cell, wherever that cell lives by then. While the handler
-/// runs, the lease is renewed every third of its visibility.
+/// Hand a leased batch to a consumer, then settle it with the queue cell,
+/// wherever that cell lives by then.
+///
+/// The batch runs on the live node (this one included) with the fewest
+/// batches this node has handed out and not seen finish, so one queue's
+/// consumers spread over the fleet instead of all running on the queue's
+/// owner. A peer that cannot be reached, or that refuses before starting
+/// (no deployment loaded, fenced), leaves the batch to this node. When the
+/// outcome is unknown (the connection broke while the peer ran it), the
+/// batch is left alone: the peer may still be running it, and if it is not,
+/// its lease expires and the batch is redelivered.
 pub fn spawn_delivery(node: &Arc<Node>, d: Delivery) {
     let node = node.clone();
     node.rt.clone().spawn(async move {
-        let outcome = match node.app() {
-            Some(app) => {
-                let every = lease_visibility(&app.limits) / 3;
-                // Aborted when dropped, so a delivery task that panics or is
-                // cancelled never leaves the lease renewed forever.
-                let renewal = AbortOnDrop(node.rt.spawn(renew_lease(node.clone(), d.queue.clone(), d.lease.clone(), every)));
-                let outcome = app.queue_batch(&node, &d.queue, &d.messages).await;
-                drop(renewal);
-                outcome
-            }
-            None => Err(anyhow!("no deployment loaded")),
+        let (target, addr) = node.delivery_target();
+        let _running = node.delivery_started(&target);
+        let Some(addr) = addr else {
+            return run_delivery(node.clone(), d).await;
         };
-        let mut given = match outcome {
-            Ok((s, error)) => {
-                if let Some(e) = error {
-                    tracing::warn!(queue = %d.queue, "queue handler failed: {e}");
-                }
-                s
+        match hand_over(&node, &addr, &d).await {
+            HandOver::Done => {}
+            HandOver::NotStarted(e) => {
+                tracing::debug!(queue = %d.queue, peer = %target, "peer did not take the batch, running it here: {e:#}");
+                drop(_running);
+                let _here = node.delivery_started(&node.cfg.node_id);
+                run_delivery(node.clone(), d).await;
             }
-            Err(e) => {
-                tracing::warn!(queue = %d.queue, "queue handler trapped: {e:#}");
-                Vec::new()
+            HandOver::Unknown(e) => {
+                tracing::warn!(queue = %d.queue, peer = %target, "batch handed over, outcome unknown (its lease decides): {e:#}");
             }
-        };
-        // Every delivered message is settled exactly once; missing ones retry.
-        let settlements: Vec<(String, Settle)> = d
-            .messages
-            .iter()
-            .map(|m| {
-                let s = given
-                    .iter()
-                    .position(|(id, _)| *id == m.id)
-                    .map(|i| given.swap_remove(i).1)
-                    .unwrap_or(Settle::Retry { delay_seconds: None });
-                (m.id.clone(), s)
-            })
-            .collect();
-        let scope = Scope::Queue { name: d.queue.clone() };
-        match node
-            .dispatch(scope, Event::Queue { op: QueueOp::Settle { lease: d.lease, settlements } }, vec![])
-            .await
-        {
-            Ok(Reply::Unit) => {}
-            Ok(other) => tracing::warn!(queue = %d.queue, "settle failed: {other:?}"),
-            // The lease expires and the batch is redelivered.
-            Err(e) => tracing::warn!(queue = %d.queue, "settle failed: {e:#}"),
         }
     });
+}
+
+enum HandOver {
+    /// The peer ran the batch and settled it (or tried to).
+    Done,
+    /// The peer never started it.
+    NotStarted(anyhow::Error),
+    /// The peer may have started it.
+    Unknown(anyhow::Error),
+}
+
+/// `POST /peer/deliver`: the peer answers once the batch has run. Every
+/// refusal it sends comes before it starts the batch.
+async fn hand_over(node: &Node, addr: &str, d: &Delivery) -> HandOver {
+    const PATH: &str = "/peer/deliver";
+    let body = match serde_json::to_vec(d) {
+        Ok(b) => b,
+        Err(e) => return HandOver::NotStarted(e.into()),
+    };
+    let mut rb = node.http_stream.post(format!("http://{addr}{PATH}"));
+    for (k, v) in node.signed(addr, PATH, &body) {
+        rb = rb.header(k, v);
+    }
+    match rb.header("content-type", "application/json").body(body).send().await {
+        Ok(resp) if resp.status().is_success() => HandOver::Done,
+        Ok(resp) => {
+            let status = resp.status();
+            HandOver::NotStarted(anyhow!("{PATH} answered {status}: {}", resp.text().await.unwrap_or_default()))
+        }
+        Err(e) if e.is_connect() => HandOver::NotStarted(e.into()),
+        Err(e) => HandOver::Unknown(e.into()),
+    }
+}
+
+/// Run a leased batch on this node and settle it with the queue cell. While
+/// the handler runs, the lease is renewed every third of its visibility.
+pub async fn run_delivery(node: Arc<Node>, d: Delivery) {
+    let outcome = match node.app() {
+        Some(app) => {
+            let every = lease_visibility(&app.limits) / 3;
+            // Aborted when dropped, so a delivery task that panics or is
+            // cancelled never leaves the lease renewed forever.
+            let renewal = AbortOnDrop(node.rt.spawn(renew_lease(node.clone(), d.queue.clone(), d.lease.clone(), every)));
+            let outcome = app.queue_batch(&node, &d.queue, &d.messages).await;
+            drop(renewal);
+            outcome
+        }
+        None => Err(anyhow!("no deployment loaded")),
+    };
+    let mut given = match outcome {
+        Ok((s, error)) => {
+            if let Some(e) = error {
+                tracing::warn!(queue = %d.queue, "queue handler failed: {e}");
+            }
+            s
+        }
+        Err(e) => {
+            tracing::warn!(queue = %d.queue, "queue handler trapped: {e:#}");
+            Vec::new()
+        }
+    };
+    // Every delivered message is settled exactly once; missing ones retry.
+    let settlements: Vec<(String, Settle)> = d
+        .messages
+        .iter()
+        .map(|m| {
+            let s = given
+                .iter()
+                .position(|(id, _)| *id == m.id)
+                .map(|i| given.swap_remove(i).1)
+                .unwrap_or(Settle::Retry { delay_seconds: None });
+            (m.id.clone(), s)
+        })
+        .collect();
+    let scope = Scope::Queue { name: d.queue.clone() };
+    match node
+        .dispatch(scope, Event::Queue { op: QueueOp::Settle { lease: d.lease, settlements } }, vec![])
+        .await
+    {
+        Ok(Reply::Unit) => {}
+        Ok(other) => tracing::warn!(queue = %d.queue, "settle failed: {other:?}"),
+        // The lease expires and the batch is redelivered.
+        Err(e) => tracing::warn!(queue = %d.queue, "settle failed: {e:#}"),
+    }
 }

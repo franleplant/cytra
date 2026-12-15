@@ -239,8 +239,13 @@ impl Worker for App {
 ```
 
 The queue's owner node leases a batch (bumping each message's `attempts` and
-hiding it until the lease expires), makes the lease durable, runs the
-handler, and settles the batch. A batch is due when `max_batch_size`
+hiding it until the lease expires), makes the lease durable, has the
+handler run, and settles the batch. The handler runs on the live node with
+the fewest batches the owner has handed out and not seen finish (the owner
+included), so one queue's consumers spread over the fleet; a peer that
+cannot be reached or refuses before starting (no deployment loaded) leaves
+the batch to the owner, and a peer that dies while running it leaves it to
+its lease. A batch is due when `max_batch_size`
 messages are visible or `max_batch_timeout` seconds after the oldest one
 became visible; delayed and retried messages wake the queue through the same
 alarm and `wake/` hints actors use. A message that fails `max_retries + 1`

@@ -173,6 +173,7 @@ pub fn internal_router(node: Arc<Node>) -> Router {
         .route("/peer/seal", post(peer_seal))
         .route("/peer/fetch", post(peer_fetch))
         .route("/peer/forget", post(peer_forget))
+        .route("/peer/deliver", post(peer_deliver))
         .route("/healthz", get(|| async { "ok" }))
         .route("/state", get(state))
         .route("/workflow/:name/:id", get(workflow_status))
@@ -282,6 +283,23 @@ async fn peer_forget(State(node): State<Arc<Node>>, req: Request<Body>) -> Respo
         Err(resp) => return resp,
     };
     json_or_500(tokio::task::block_in_place(|| node.follower.forget(&r)))
+}
+
+/// Run a queue batch another node leased (see `queue::spawn_delivery`).
+/// Answers once the batch has run and been settled; every refusal comes
+/// before the batch starts, so the sender may run a refused batch itself.
+/// The batch runs in its own task: if the sender goes away, it still
+/// finishes and settles.
+async fn peer_deliver(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+    let d: crate::queue::Delivery = match signed_json(&node, "/peer/deliver", req).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    if node.app().is_none() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no deployment loaded").into_response();
+    }
+    let _ = tokio::spawn(crate::queue::run_delivery(node.clone(), d)).await;
+    axum::Json(()).into_response()
 }
 
 async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
