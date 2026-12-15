@@ -57,10 +57,13 @@ pub struct LocalS3 {
     // objects. Requests on different keys run concurrently.
     stripes: Arc<Vec<tokio::sync::Mutex<()>>>,
     // Object bodies by bucket and key, when the server keeps them in memory.
-    mem: Option<Arc<Mutex<HashMap<String, HashMap<String, Bytes>>>>>,
+    mem: Option<Arc<Mutex<MemBuckets>>>,
 }
 
 const STRIPES: usize = 256;
+
+/// In-memory object bodies: bucket -> key -> body.
+type MemBuckets = HashMap<String, HashMap<String, Bytes>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Meta {
@@ -86,15 +89,47 @@ impl LocalS3 {
 
     /// Keep object bodies in memory (see the module documentation). `root`
     /// still holds multipart uploads in progress.
+    ///
+    /// Buckets already in `root` (from [`LocalS3::create_bucket`] or an
+    /// earlier run) stay, empty: objects on disk are not served, and a
+    /// warning says so.
     pub fn in_memory(mut self) -> Self {
-        self.mem = Some(Arc::new(Mutex::new(HashMap::new())));
+        let mut buckets = MemBuckets::new();
+        for e in std::fs::read_dir(&*self.root).into_iter().flatten().flatten() {
+            let objects = e.path().join("objects");
+            if !objects.is_dir() {
+                continue;
+            }
+            let name = percent_decode_str(&e.file_name().to_string_lossy()).decode_utf8_lossy().to_string();
+            if std::fs::read_dir(&objects).map(|mut d| d.next().is_some()).unwrap_or(false) {
+                tracing::warn!(bucket = %name, dir = %objects.display(), "local-s3 keeps objects in memory: the objects already in this directory are not served");
+            }
+            buckets.insert(name, HashMap::new());
+        }
+        self.mem = Some(Arc::new(Mutex::new(buckets)));
         self
     }
 
-    fn bucket_exists(&self, bucket: &str) -> bool {
-        match &self.mem {
-            Some(m) => m.lock().unwrap().contains_key(bucket),
-            None => self.objects_dir(bucket).is_dir(),
+    /// Whether `bucket` exists; on disk, the first time, this also loads the
+    /// bucket's index (off the async workers).
+    async fn ensure_bucket(&self, bucket: &str) -> bool {
+        if let Some(m) = &self.mem {
+            return m.lock().unwrap().contains_key(bucket);
+        }
+        if self.index.lock().unwrap().contains_key(bucket) {
+            return true;
+        }
+        let (s3, b) = (self.clone(), bucket.to_string());
+        match io(move || s3.objects_dir(&b).is_dir().then(|| all_keys_from_disk(&s3, &b))).await {
+            Some(keys) => {
+                self.index
+                    .lock()
+                    .unwrap()
+                    .entry(bucket.to_string())
+                    .or_insert_with(|| keys.into_iter().collect());
+                true
+            }
+            None => false,
         }
     }
 
@@ -331,6 +366,20 @@ fn etag_matches(cond: &str, etag: &str) -> bool {
 
 async fn handle(State(s3): State<LocalS3>, req: Request<Body>) -> Response {
     let (parts, body) = req.into_parts();
+    let body = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "IncompleteBody", &e.to_string()),
+    };
+    // From here a request runs to the end in its own task, even if the
+    // client goes away and the server drops this future: a write must not
+    // stop between its precondition check, its file IO and its index update
+    // (or with its key lock released while its IO still runs).
+    tokio::spawn(serve(s3, parts, body))
+        .await
+        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()))
+}
+
+async fn serve(s3: LocalS3, parts: axum::http::request::Parts, body: Bytes) -> Response {
     let raw_path = parts.uri.path().to_string();
     let path = percent_decode_str(raw_path.trim_start_matches('/'))
         .decode_utf8_lossy()
@@ -340,19 +389,20 @@ async fn handle(State(s3): State<LocalS3>, req: Request<Body>) -> Response {
         None => (path.clone(), String::new()),
     };
     let q = query_map(&parts.uri);
-    let body = match axum::body::to_bytes(body, usize::MAX).await {
-        Ok(b) => b,
-        Err(e) => return error(StatusCode::BAD_REQUEST, "IncompleteBody", &e.to_string()),
-    };
     tracing::debug!(method = %parts.method, bucket, key, "local-s3 request");
     if bucket.is_empty() {
         return list_buckets(&s3).await;
     }
-    let bucket_exists = s3.bucket_exists(&bucket);
+    let bucket_exists = s3.ensure_bucket(&bucket).await;
     let m = &parts.method;
     if key.is_empty() {
         return match *m {
-            Method::PUT => match s3.create_bucket(&bucket) {
+            Method::PUT => match io({
+                let (s3, bucket) = (s3.clone(), bucket.clone());
+                move || s3.create_bucket(&bucket)
+            })
+            .await
+            {
                 Ok(()) => empty(StatusCode::OK),
                 Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
             },
@@ -663,17 +713,25 @@ async fn list_objects(s3: &LocalS3, bucket: &str, q: &BTreeMap<String, String>) 
 
 async fn list_buckets(s3: &LocalS3) -> Response {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListAllMyBucketsResult><Buckets>");
-    if let Some(m) = &s3.mem {
-        let mut names: Vec<String> = m.lock().unwrap().keys().cloned().collect();
-        names.sort();
-        for name in names {
-            out += &format!("<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(&name), iso8601(0));
+    let mut names: Vec<String> = match &s3.mem {
+        Some(m) => m.lock().unwrap().keys().cloned().collect(),
+        None => {
+            let root = s3.root.clone();
+            io(move || {
+                std::fs::read_dir(&*root)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| percent_decode_str(&e.file_name().to_string_lossy()).decode_utf8_lossy().to_string())
+                    .collect()
+            })
+            .await
         }
-    } else if let Ok(rd) = std::fs::read_dir(&*s3.root) {
-        for e in rd.flatten().filter(|e| e.path().is_dir()) {
-            let name = percent_decode_str(&e.file_name().to_string_lossy()).decode_utf8_lossy().to_string();
-            out += &format!("<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(&name), iso8601(0));
-        }
+    };
+    names.sort();
+    for name in names {
+        out += &format!("<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(&name), iso8601(0));
     }
     out += "</Buckets></ListAllMyBucketsResult>";
     xml(StatusCode::OK, out)
