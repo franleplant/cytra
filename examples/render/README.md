@@ -35,14 +35,17 @@ queue tiles / tiles-retry ──▶ worker.queue on any node:
     running at once share the farm and render side by side instead of
     queueing behind each other.
   - **Lost tiles.** Consumers report progress to the job and beat to
-    `Beats:main` (an actor that keeps each node's last beat in memory)
+    `Beats:main` (an actor that stores each node's last beat, so it
+    survives a failover)
     about once a second while they render. A claimed tile is lost when its
     consumer has been silent for 2.5 s and so has its node (no beat from
     any of its consumers, on any job): the node is gone. A tile whose node
     still beats waits 8 s: on a loaded machine a job's cell can miss a live
     consumer for a few seconds (say, while the cell fails over), and such a
     requeue only costs a duplicate, which is dropped. A tile nobody claims
-    30 s after it was sent is lost too (its message was dropped). Lost
+    60 s after it was sent is lost too (its message was dropped; a message
+    leased to a node that died before claiming comes back by itself when
+    its lease expires after 32 s). Lost
     tiles go to
     `tiles-retry`, a second queue with its own consumers, so they do not
     wait behind fresh work.
@@ -88,7 +91,7 @@ tiles, so it decides:
 
 The farm spreads over the fleet because cytra hands each leased batch to the
 live node with the fewest batches in flight (see the root README, Queues).
-`max_concurrency` is 9 for `tiles` and 3 for `tiles-retry`.
+`max_concurrency` is 9 for `tiles` and 6 for `tiles-retry`.
 
 ## Protocol
 

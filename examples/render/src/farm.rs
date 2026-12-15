@@ -57,34 +57,44 @@ impl Actor for Farm {
 }
 
 /// `Beats:main`: when each node last showed it is alive, for the workflows'
-/// watchdogs. Consumers beat about once a second while they render. Kept in
-/// memory only (no storage write per beat): a failover of this cell forgets
-/// the beats. `up_ms` says how long this instance has been listening, so a
-/// node it has never heard from counts as silent only once that is longer
-/// than the threshold.
+/// watchdogs. Consumers beat about once a second while they render. The
+/// beats are stored, so they survive a failover of this cell (it may die
+/// with the node that was killed, and must still know that node went
+/// quiet). `up_ms` says how long this cell has existed: a node it has never
+/// heard from counts as silent only once that is longer than the threshold.
 ///
 /// Calls: `beat` node, `ages` -> {ages: {node: ms since its last beat}, up_ms}.
-pub struct Beats {
-    last: std::collections::HashMap<String, i64>,
-    since: i64,
-}
+pub struct Beats;
 
 impl Actor for Beats {
     fn new(_id: ActorId) -> Self {
-        Beats { last: Default::default(), since: now_ms() }
+        storage::sql("CREATE TABLE IF NOT EXISTS beats(node TEXT PRIMARY KEY, at INTEGER NOT NULL)", &[]).expect("beats schema");
+        Beats
     }
 
     fn call(&mut self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
         match method {
             "beat" => {
                 let node: String = serde_json::from_slice(&payload)?;
-                self.last.insert(node, now_ms());
+                if storage::get("since")?.is_none() {
+                    storage::put_json("since", &now_ms())?;
+                }
+                storage::sql(
+                    "INSERT INTO beats(node, at) VALUES (?, ?) ON CONFLICT(node) DO UPDATE SET at = excluded.at",
+                    params![node, now_ms()],
+                )?;
                 Ok(b"null".to_vec())
             }
             "ages" => {
                 let now = now_ms();
-                let ages: std::collections::HashMap<&String, i64> = self.last.iter().map(|(n, at)| (n, now - at)).collect();
-                Ok(serde_json::to_vec(&json!({ "ages": ages, "up_ms": now - self.since }))?)
+                let mut ages = serde_json::Map::new();
+                for r in storage::sql("SELECT node, at FROM beats", &[])?.rows {
+                    if let (Some(n), Some(at)) = (r[0].as_str(), r[1].as_i64()) {
+                        ages.insert(n.to_string(), json!(now - at));
+                    }
+                }
+                let since = storage::get_json::<i64>("since")?.unwrap_or(now);
+                Ok(serde_json::to_vec(&json!({ "ages": ages, "up_ms": now - since }))?)
             }
             _ => Err(err!("no method {method}")),
         }

@@ -41,8 +41,11 @@ pub const DEAD_MS: i64 = 2_500;
 /// A claimed tile whose consumer has been silent this long is lost, even
 /// though its node still beats.
 pub const SILENT_MS: i64 = 8_000;
-/// A sent tile nobody has claimed for this long is lost.
-pub const UNCLAIMED_MS: i64 = 30_000;
+/// A sent tile nobody has claimed for this long is lost. Longer than a
+/// queue lease (32 s): a message leased to a node that died before it
+/// claimed the tile comes back on its own when the lease expires, and
+/// resending it sooner only adds duplicates.
+pub const UNCLAIMED_MS: i64 = 60_000;
 /// Give up after this many rounds (half an hour).
 const MAX_ROUNDS: u32 = 1800;
 
