@@ -67,6 +67,15 @@ fn status(id: &str) -> Result<Response> {
     Response::json(&json!({ "id": id, "workflow": wf, "job": job }))
 }
 
+/// Tell `Beats:main` this node is alive. Best effort: a beat that fails
+/// (the cell failing over) only makes the node look silent for a moment,
+/// and the watchdog then waits longer before it calls a tile lost.
+fn beat(node: &str) {
+    if let Err(e) = actor("Beats", "main").call_json::<_, Value>("beat", &node) {
+        log::warn(format!("beat: {e}"));
+    }
+}
+
 /// Render one tile: claim it, render it, submit it. The job decides what
 /// is a duplicate; a failed call leaves the message to be retried.
 fn render(m: &QueueMessage, node: &str) -> Result<()> {
@@ -78,6 +87,7 @@ fn render(m: &QueueMessage, node: &str) -> Result<()> {
         return Ok(());
     }
     let started = now_ms();
+    beat(node);
     // Report progress every PROGRESS_MS, checked every BAND rows: the
     // workflow presumes a tile lost when its consumer goes quiet, not when
     // it is merely slow. Each report is a durable event in the job's cell,
@@ -90,6 +100,7 @@ fn render(m: &QueueMessage, node: &str) -> Result<()> {
             return Ok(());
         }
         last = now_ms();
+        beat(node);
         let p = Progress { i: t.i, node: node.to_string(), msg: m.id.clone(), attempt: m.attempts, rows };
         let r: Value = job.call_json("progress", &p)?;
         if r["done"] == true {
@@ -158,4 +169,4 @@ impl Worker for App {
     }
 }
 
-cytra_sdk::app!(worker = App, actors = [job::Job, farm::Farm], workflows = [flow::RenderJob]);
+cytra_sdk::app!(worker = App, actors = [job::Job, farm::Farm, farm::Beats], workflows = [flow::RenderJob]);

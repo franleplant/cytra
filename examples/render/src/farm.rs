@@ -55,3 +55,35 @@ impl Actor for Farm {
         Response::json(&json!({ "jobs": jobs }))
     }
 }
+
+/// `Beats:main`: when each node last showed it is alive, for the workflows'
+/// watchdogs. Consumers beat about once a second while they render. Kept in
+/// memory only (no storage write per beat): a failover of this cell forgets
+/// the beats, and an unknown node counts as alive.
+///
+/// Calls: `beat` node, `ages` -> {node: ms since its last beat}.
+pub struct Beats {
+    last: std::collections::HashMap<String, i64>,
+}
+
+impl Actor for Beats {
+    fn new(_id: ActorId) -> Self {
+        Beats { last: Default::default() }
+    }
+
+    fn call(&mut self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
+        match method {
+            "beat" => {
+                let node: String = serde_json::from_slice(&payload)?;
+                self.last.insert(node, now_ms());
+                Ok(b"null".to_vec())
+            }
+            "ages" => {
+                let now = now_ms();
+                let ages: std::collections::HashMap<&String, i64> = self.last.iter().map(|(n, at)| (n, now - at)).collect();
+                Ok(serde_json::to_vec(&ages)?)
+            }
+            _ => Err(err!("no method {method}")),
+        }
+    }
+}

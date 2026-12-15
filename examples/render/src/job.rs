@@ -1,7 +1,10 @@
 //! `Job:<id>`: one cell per render job. It is the one place a tile is
 //! stored, so it is where at-least-once delivery becomes exactly-once
 //! storage: the first result for a tile is kept, and every later one is a
-//! duplicate, recorded and dropped. It also decides, for the workflow, which
+//! duplicate, recorded and dropped. Every claim ends in one outcome in the
+//! log: `stored`, `discarded` (a second result), `aborted` (stopped because
+//! another delivery stored the tile), or none when the consumer died or
+//! failed (then the queue delivers the message again). It also decides, for the workflow, which
 //! tiles to send next and which are lost, holds the job's viewers'
 //! WebSockets, and keeps the log the demo audits.
 //!
@@ -135,6 +138,7 @@ impl Job {
             "sent": count("sent")?,
             "claims": count("claim")?,
             "skipped": count("skipped")?,
+            "aborted": count("aborted")?,
             "discarded": count("discarded")?,
             "differs": storage::sql("SELECT count(*) FROM events WHERE kind = 'discarded' AND info = 'differs'", &[])?.scalar_i64(),
             "nodes": nodes,
@@ -156,12 +160,22 @@ impl Job {
         let stored: HashSet<u32> =
             storage::sql("SELECT i FROM tiles", &[])?.rows.iter().filter_map(|r| r[0].as_i64()).map(|i| i as u32).collect();
         let latest = latest()?;
+        // How long since each node last beat; asked only when a tile has
+        // been silent long enough to matter.
+        let mut ages: Option<HashMap<String, i64>> = None;
         let mut lost = Vec::new();
         let mut outstanding = 0u32;
         for (&i, (kind, node, _, _, at)) in &latest {
             let age = now - at;
+            let node_silent = |ages: &mut Option<HashMap<String, i64>>| -> bool {
+                let ages = ages.get_or_insert_with(|| actor("Beats", "main").call_json("ages", &()).unwrap_or_default());
+                // An unknown node (no beat heard yet) counts as alive.
+                ages.get(node).is_some_and(|a| *a > r.dead_ms)
+            };
             if kind == "claim" && age > r.silent_ms {
                 lost.push((i, node.clone(), "silent".to_string()));
+            } else if kind == "claim" && age > r.dead_ms && node_silent(&mut ages) {
+                lost.push((i, node.clone(), "node-silent".to_string()));
             } else if kind != "claim" && age > r.unclaimed_ms {
                 lost.push((i, String::new(), "unclaimed".to_string()));
             } else {
@@ -310,6 +324,10 @@ impl Actor for Job {
                 // A sign of life from a consumer rendering a tile.
                 let p: Progress = serde_json::from_slice(&payload)?;
                 if is_stored(p.i)? {
+                    // Another delivery stored it: this one stops, and that
+                    // is its outcome.
+                    event("aborted", p.i, &p.node, &p.msg, p.attempt, "")?;
+                    broadcast(json!({ "t": "dupe", "i": p.i, "node": p.node, "kind": "aborted" }))?;
                     return Ok(serde_json::to_vec(&json!({ "done": true }))?);
                 }
                 storage::sql(

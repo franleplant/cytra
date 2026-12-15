@@ -10,9 +10,12 @@
 //!
 //! Each job keeps at most WINDOW tiles sent and not stored, so the jobs
 //! running at once share the farm instead of queueing behind each other.
-//! A tile is lost when its consumer has been silent for SILENT (consumers
-//! report progress every second while they render, so this is a dead node,
-//! not a slow tile), or when nobody has claimed it for UNCLAIMED (its
+//! A tile is lost when its consumer has been silent for DEAD and so has its
+//! node (consumers report progress to the job and beat to `Beats:main`
+//! every second while they render, so this is a dead node); when its
+//! consumer has been silent for SILENT though its node beats (on a loaded
+//! machine, a job's cell can miss a live consumer for a few seconds, so
+//! this waits longer); or when nobody has claimed it for UNCLAIMED (its
 //! message was dropped). Fresh tiles go on the `tiles` queue; lost ones on
 //! `tiles-retry`, which has its own consumers, so they do not wait.
 //!
@@ -32,8 +35,12 @@ use std::time::Duration;
 const ROUND: Duration = Duration::from_secs(1);
 /// Tiles a job keeps sent and not stored at once.
 const WINDOW: u32 = 8;
-/// A claimed tile whose consumer has been silent this long is lost.
-pub const SILENT_MS: i64 = 3_500;
+/// A claimed tile whose consumer and node have both been silent this long
+/// is lost: its node is gone.
+pub const DEAD_MS: i64 = 3_500;
+/// A claimed tile whose consumer has been silent this long is lost, even
+/// though its node still beats.
+pub const SILENT_MS: i64 = 8_000;
 /// A sent tile nobody has claimed for this long is lost.
 pub const UNCLAIMED_MS: i64 = 30_000;
 /// Give up after this many rounds (half an hour).
@@ -82,7 +89,7 @@ impl WorkflowEntrypoint for RenderJob {
                 return Err(err!("job {id} was not rendered after {MAX_ROUNDS} rounds"));
             }
             let r: Round = step.do_with("dispatch", steady(), || {
-                let req = RoundReq { window: WINDOW, silent_ms: SILENT_MS, unclaimed_ms: UNCLAIMED_MS };
+                let req = RoundReq { window: WINDOW, dead_ms: DEAD_MS, silent_ms: SILENT_MS, unclaimed_ms: UNCLAIMED_MS };
                 let r: Round = job.call_json("round", &req)?;
                 if !r.fresh.is_empty() {
                     send_tiles("TILES", &id, &spec, &r.fresh, "fan-out")?;

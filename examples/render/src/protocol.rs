@@ -51,7 +51,13 @@ pub struct SubmitHead {
 pub struct RoundReq {
     /// Tiles a job keeps sent and not stored at once.
     pub window: u32,
-    /// A claimed tile whose consumer has been silent this long is lost.
+    /// A claimed tile whose consumer has been silent this long is lost, if
+    /// its node has been silent as long too (no beat from any of its
+    /// consumers): the node is gone.
+    pub dead_ms: i64,
+    /// A claimed tile whose consumer has been silent this long is lost even
+    /// though its node still beats (the consumer is stuck, or the job's
+    /// cell could not hear it).
     pub silent_ms: i64,
     /// A sent tile nobody has claimed for this long is lost (its message
     /// was dropped, or is stuck).
@@ -59,7 +65,9 @@ pub struct RoundReq {
 }
 
 /// The job's answer: tiles not stored yet, tiles never sent that fit the
-/// window (centre first), and tiles lost, as (tile, node or "", why).
+/// window (centre first), and tiles lost, as (tile, node or "", why). Why
+/// is `node-silent` (its node stopped beating), `silent` (its consumer
+/// stopped reporting, its node did not) or `unclaimed`.
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Round {
     pub missing: u32,
