@@ -182,6 +182,20 @@ async fn drain(node: &Node, scope: &Scope, gen: u64, mut rx: mpsc::Receiver<Cell
     }
 }
 
+/// Answer a message taken from the queue but not served, once the cell
+/// has stopped: an event is dispatched again, a stop is acknowledged.
+fn answer_held(held: &mut Option<CellMsg>) {
+    match held.take() {
+        Some(CellMsg::Event { reply, .. }) => {
+            let _ = reply.send(CellOutcome::Retry);
+        }
+        Some(CellMsg::StopAndAck { reply }) => {
+            let _ = reply.send(());
+        }
+        Some(CellMsg::Stop { .. }) | None => {}
+    }
+}
+
 /// Answer both of a stopping cell's queues.
 async fn drain_all(node: &Node, scope: &Scope, gen: u64, rx: mpsc::Receiver<CellMsg>, cell: &mut ActiveCell) {
     let reentry = std::mem::replace(&mut cell.reentry_rx, mpsc::channel(1).1);
@@ -232,6 +246,7 @@ async fn run(
         if cell.fenced {
             node.remove_cell(&scope, gen);
             cell.stop(&node, false).await;
+            answer_held(&mut held);
             drain_all(&node, &scope, gen, rx, &mut cell).await;
             return;
         }
@@ -309,10 +324,8 @@ async fn run(
                 }
                 if cell.fenced {
                     tracing::error!(scope = %scope.display(), epoch = cell.epoch, "cell fenced: lost ownership or durability");
-                    if let Some(CellMsg::Event { reply, .. }) = held.take() {
-                        let _ = reply.send(CellOutcome::Retry);
-                    }
                     cell.stop(&node, false).await;
+                    answer_held(&mut held);
                     drain_all(&node, &scope, gen, rx, &mut cell).await;
                     return;
                 }
