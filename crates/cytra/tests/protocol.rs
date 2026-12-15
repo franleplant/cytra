@@ -124,6 +124,56 @@ async fn a_recovery_that_cannot_finish_keeps_its_epoch() {
     f.node.shutdown().await;
 }
 
+/// A transient full disk at the follower holds a takeover up only while it
+/// lasts: the seal cannot be written, so the recovery fails and is retried
+/// (in the same epoch); once writes succeed again, the same running nodes
+/// recover every acknowledged write, with no restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_recovers_after_a_transient_disk_full_without_a_restart() {
+    let fleet = Fleet::new(&[]).await;
+    let (oa, ob) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (oa2, ob2) = (oa.clone(), ob.clone());
+    let a = fleet.node("a", move |c| c.fail_uploads = Some(oa2)).await;
+    let b = fleet.node("b", move |c| c.fail_uploads = Some(ob2)).await;
+    let scope = Scope::actor("Counter", "full");
+    assert_eq!(post(&a, "/counter/full/inc").await.1, "1");
+    let rec = fleet.owner(&scope).await.unwrap();
+    let (owner, other, outage) = if rec.node == "a" { (&a, &b, &oa) } else { (&b, &a, &ob) };
+    outage.store(true, Ordering::SeqCst);
+    for n in 2..=3 {
+        assert_eq!(post(owner, "/counter/full/inc").await.1, n.to_string());
+    }
+    // The follower's disk fills up; then the owner dies.
+    other.node.follower.inject_write_failures(true);
+    owner.node.fence("test: simulated crash");
+
+    let mut epochs = Vec::new();
+    let until = std::time::Instant::now() + Duration::from_secs(25);
+    while std::time::Instant::now() < until && epochs.len() < 4 {
+        let (s, _) = get(other, "/counter/full").await;
+        assert_ne!(s, 200, "served without the follower's frames");
+        let rec = fleet.owner(&scope).await.unwrap();
+        if rec.node == other.node.cfg.node_id {
+            epochs.push(rec.epoch);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(epochs.len() >= 4, "no takeover was tried: {epochs:?}");
+    assert!(epochs.windows(2).all(|w| w[0] == w[1]), "the epoch advanced on retries: {epochs:?}");
+
+    // Space again: the same node recovers on its next try.
+    other.node.follower.inject_write_failures(false);
+    let mut body = String::new();
+    eventually("the takeover recovers", Duration::from_secs(20), async || {
+        let (s, b) = get(other, "/counter/full").await;
+        body = b;
+        s == 200
+    })
+    .await;
+    assert_eq!(value(&body), 3, "acknowledged writes lost: {body}");
+    assert!(fleet.owner(&scope).await.unwrap().recs.is_empty());
+}
+
 /// Writes acknowledged by the fleet proof while the owner cannot reach the
 /// bucket survive the owner's crash: the next owner seals the follower,
 /// uploads what it holds, and restores with every acknowledged write.

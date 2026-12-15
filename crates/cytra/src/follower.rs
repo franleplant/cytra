@@ -27,6 +27,9 @@ pub struct FollowerStore {
     flusher: Flusher,
     /// Cells whose directory entry this process has made durable.
     ready: Mutex<std::collections::HashSet<String>>,
+    /// Fault injection for tests: while set, every write fails as on a full
+    /// disk.
+    fail_writes: std::sync::atomic::AtomicBool,
 }
 
 /// `POST /peer/frame`: hold one frame.
@@ -221,7 +224,26 @@ impl FollowerStore {
     pub fn new(root: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&root)?;
         let flusher = Flusher::new(&root)?;
-        Ok(FollowerStore { root, locks: Mutex::new(HashMap::new()), flusher, ready: Mutex::new(Default::default()) })
+        Ok(FollowerStore {
+            root,
+            locks: Mutex::new(HashMap::new()),
+            flusher,
+            ready: Mutex::new(Default::default()),
+            fail_writes: Default::default(),
+        })
+    }
+
+    /// Fault injection for tests: while `on`, every write to the store fails
+    /// as it would on a full disk (appends, seals and forgets refuse).
+    pub fn inject_write_failures(&self, on: bool) {
+        self.fail_writes.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("No space left on device (os error 28, injected)");
+        }
+        Ok(())
     }
 
     /// Make what `load` read stable before an answer that did not just
@@ -256,6 +278,7 @@ impl FollowerStore {
     }
 
     fn save(&self, cell: &str, st: &FollowerCell) -> Result<()> {
+        self.check_writable()?;
         self.ensure_dir(cell)?;
         let dir = self.dir(cell);
         write_durable(&dir.join("state.json"), &serde_json::to_vec(st)?)?;
@@ -298,6 +321,7 @@ impl FollowerStore {
                 // stable before the answer. (A flush between the two cost a
                 // second device-cache flush per frame; on macOS each one
                 // flushes the whole drive, for every process using it.)
+                self.check_writable()?;
                 write_ordered(&self.frame_path(&r.cell, r.epoch, r.txid), &r.data).context("writing frame")?;
                 st = probe;
                 self.save(&r.cell, &st)?;
