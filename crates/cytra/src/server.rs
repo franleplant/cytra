@@ -199,7 +199,6 @@ async fn workflow_status(
         Err(e) => return (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
     }
     match node.dispatch(scope, Event::Workflow { op: WorkflowOp::Status }, vec![]).await {
-        Ok(Reply::Bytes { data }) if data.as_slice() == b"null" => (StatusCode::NOT_FOUND, "workflow instance not found").into_response(),
         Ok(Reply::Bytes { data }) => ([("content-type", "application/json")], data).into_response(),
         Ok(Reply::Error { message }) => (StatusCode::NOT_FOUND, message).into_response(),
         Ok(other) => (StatusCode::INTERNAL_SERVER_ERROR, format!("unexpected reply {other:?}")).into_response(),

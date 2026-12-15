@@ -1521,18 +1521,21 @@ impl cytra::app::workflows::Host for HostState {
     async fn status_of(&mut self, binding: String, id: String) -> Result<Option<InstanceInfo>, String> {
         self.output_point().await?;
         let Some(scope) = self.find_instance(&binding, &id).await? else { return Ok(None) };
-        match self.service(scope, Event::Workflow { op: types::WorkflowOp::Status }).await? {
-            Reply::Bytes { data } => {
-                let Some(info) = serde_json::from_slice::<Option<crate::workflow::Info>>(&data).map_err(|e| e.to_string())? else {
-                    return Ok(None);
-                };
+        // The cell answers an absent instance with workflow::NOT_FOUND (the
+        // wire shape older nodes also use and expect); only that exact error
+        // is absence, any other is a failure to find out.
+        match self.service(scope, Event::Workflow { op: types::WorkflowOp::Status }).await {
+            Ok(Reply::Bytes { data }) => {
+                let info: crate::workflow::Info = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
                 Ok(Some(InstanceInfo {
                     status: instance_status(&info.status),
                     output: info.output.map(|v| serde_json::to_vec(&v).unwrap_or_default()),
                     error: info.error,
                 }))
             }
-            other => Err(format!("unexpected reply {other:?}")),
+            Err(e) if e == crate::workflow::NOT_FOUND => Ok(None),
+            Err(e) => Err(e),
+            Ok(other) => Err(format!("unexpected reply {other:?}")),
         }
     }
 
