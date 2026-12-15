@@ -51,9 +51,9 @@ browser ── WebSocket per section ──▶ Section:<id>   seats · orders ·
 hold ──▶ wait for "pay" ──▶ charge ──▶ confirm ──▶ ticket                confirmed
              │                 │          │
              │                 │          └─ hold expired ──▶ refund               expired
-             │                 ├─ declined ─────────────────▶ release              declined
+             │                 ├─ declined or voided ───────▶ release              declined
              │                 └─ no answer after retries ──▶ release ──▶ refund   payment-failed
-             └─ no payment before the hold's last 8 s ──────▶ release              abandoned
+             └─ no payment in the payment window ──────────▶ release              abandoned
 ```
 
 Each box is a durable step: its result is in the bucket before the next
@@ -64,34 +64,47 @@ runs it again. So every step is idempotent, keyed by the order:
 
 - `hold`, `confirm` and `release` are calls to the order's section, which
   answers a repeat with the order's current state;
-- `charge` and `refund` send the order key as the provider's
-  `Idempotency-Key`. The provider charges a key at most once, answers a
-  repeat with the first outcome, and answers 409 while a request with that
-  key is still being processed. The saga treats that 409 as "no answer
-  yet" and retries; only a 402 decline is a final no;
+- `charge` sends the order key as the provider's `Idempotency-Key`. The
+  provider charges a key at most once, answers a repeat with the first
+  outcome, and answers 409 "in progress" while a request with that key is
+  still being processed: the saga treats that as "no answer yet" and
+  retries. A 402 decline, or a 409 saying the payment was refunded or
+  voided, is a final no;
+- `refund` has an idempotency key of its own (`<order key>-refund`) and
+  names the payment in its body. **Assumption:** the provider voids a
+  payment it is asked to refund before charging it, so a charge that
+  arrives later is refused (409 voided). The demo's mock keeps that
+  tombstone; a provider that did not would need the saga to keep watching
+  the payment after refunding it;
 - `ticket` inserts with the primary key (order, section, seat).
 
-The wait is `step.wait_for_event("payment", "pay", <hold left − 8 s>)`.
-While a buyer types a card number the instance is `waiting`: it holds no
-wasm instance, survives failover, and the event wakes it. The 8 s leave the
-charge and the confirm time to finish before the hold ends.
+The payment window is the hold less a quarter of it, at most 8 s off (a
+10 s hold takes payment for 7.5 s, a 30 s hold for 22.5 s): the wait is
+`step.wait_for_event("payment", "pay", <window left>)`, and the margin
+leaves the charge and the confirm time to finish before the hold ends.
+`POST /api/checkout` answers with the hold's real expiry and the end of the
+window (`pay_by_ms`), and clients stop offering to pay after it. While a
+buyer types a card number the instance is `waiting`: it holds no wasm
+instance, survives failover, and the event wakes it.
 
 `charge` runs under `do_with` (4 retries, exponential back-off from 250 ms)
 and calls the provider with `fetch_with(req, FetchOptions::timeout(1.5 s))`.
 A timeout is ambiguous: the provider may charge the card after the client
 gave up. The retry carries the same key, so it either finds that charge or
 makes the only one. If every attempt fails, the saga releases the seats
-and refunds the key, which undoes a charge that went through unseen and
-does nothing otherwise. A charge that succeeds after the hold expired is
-refunded too: `confirm` refuses an expired hold.
+and refunds the payment, which undoes a charge that went through unseen
+and voids the payment otherwise. A charge that succeeds after the hold
+expired is refunded too: `confirm` refuses an expired hold.
 
-Compensation never gives up. Release, refund, and every step after a charge
-(confirm, ticket) run in rounds: a step retried with back-off, then a
-durable 5 s sleep, then another round, for as long as it takes. A saga
-that cannot reach the provider or a section stays `running`, where verify
-sees it, instead of finishing with the money kept. Section calls retry
-from 500 ms (exponential), so a 3-5 s failover of a section's owner costs
-seconds, not the hold.
+Compensation does not give up quietly. Release, refund, and every step
+after a charge (confirm, ticket) run in rounds: a step retried with
+back-off, then a durable sleep (5 s, doubling to 5 min), then another
+round, for up to 200 rounds, about 16 hours. Meanwhile the saga is
+unfinished (`running` during a round, `waiting` between rounds), where
+verify sees it; after the last round it errors. It never finishes with
+the money kept. Section calls retry from 500 ms (exponential), so a 3-5 s
+failover of a section's owner costs seconds, not the hold.
+
 
 ## Protocol
 
@@ -134,7 +147,7 @@ curl -X POST  http://127.0.0.1:9500/verify            # close the doors, let eve
 ```
 
 **The bots.** 2,000 buyers, 6% in the first 3 s and the rest over 25 s.
-Each wants 1-4 adjacent seats, holds them for 30 s, and pays after typing
+Each wants 1-4 adjacent seats, holds them for 30 s (paying within 22.5 s), and pays after typing
 a card number (15% at once, the rest in 1-5 s; 4% never pay, and a bot
 whose payment window is too short walks away). After a declined card or an
 expired hold a bot tries again, up to three times. The bots share four
@@ -153,12 +166,17 @@ door) and leave the front row of Floor L (8 seats) to people.
   stays a 500 for that key, which drives the saga to `payment-failed`);
 - 4% of charge requests and 25% of refund requests are refused with a 503
   before any processing;
-- a refund looks the key up: it refunds a charge once, answers 409 while
-  the key is being processed, and says `refunded: false` when there is no
-  charge.
+- a refund (its own idempotency key, the payment named in the body)
+  refunds a charge once, answers 409 while the payment is being processed,
+  and voids a payment that was never charged: a later charge for it gets
+  409 voided, and a charge after a refund gets 409 refunded.
+
+People are exempt from the injected faults (declines, 503s, failures, slow
+processing), so a person's checkout shows the kill and nothing else.
 
 Flags: `--buyers`, `--arrival`, `--hold`, `--decline`, `--slow`,
-`--errors`, `--failed`, `--refund-errors`, `--abandon`, `--lease`.
+`--errors`, `--failed`, `--refund-errors`, `--abandon`, `--lease`,
+`--followers`.
 
 **The mid-charge kill.** After `POST /arm`, the provider charges the next
 card a person pays with and holds the answer. The harness finds the node
@@ -167,13 +185,17 @@ connection, from `lsof`), kills it with SIGKILL, and never answers. The
 saga's new owner replays the charge step and sends the request again with
 the same key; the provider answers with the charge it already made. The
 harness traces that key's requests to their nodes, and verify requires a
-repeat from another node, answered with the same charge.
+repeat from another node, answered with the same charge. A kill that was
+armed and never fired, or whose sending node could not be found (nothing
+is killed then), fails verify.
 
-**Supervision.** A node whose lease lapses fences itself and exits. The
-harness restarts such a node at once, as a supervisor would, because cells
-whose acknowledged writes only that node holds as a follower cannot be
-recovered without it (activation fails closed until it is back). Verify
-reports every such self-fence.
+**Supervision.** A node whose lease lapses fences itself and exits with
+code 3. The harness restarts such a node at once, as a supervisor would,
+because cells whose acknowledged writes only that node holds as a follower
+cannot be recovered without it (activation fails closed until it is back,
+retrying in the same epoch). Any other exit is a crash (restarted) or a
+failed start (reported, not retried); verify lists every unprompted exit
+with its kind.
 
 While the sale runs, a live audit reads every section's log every 2 s and
 checks that no seat is sold twice, that every sold order is paid in the
@@ -221,25 +243,47 @@ back during the sale.
 
 ## A run
 
-Two kills. First node c, while it ran fran's checkout: the provider held
-fran's charge `ch_00106`, the harness killed c (3 sections, 71 running
-sagas on it), and node b replayed the charge step and got `ch_00106` back.
-Then node a (8 sections, 79 running sagas). No node fenced itself. Sold
-out 76 s after the doors opened; verify took 6 s.
+Two kills, on a laptop at load average 9-12. First node b, while it ran
+fran's checkout: the provider held fran's charge `ch_00144`, the harness
+killed b (2 sections, 74 running sagas on it), and node a replayed the
+charge step and got `ch_00144` back. Then node a (7 sections, 67 running
+sagas). No node exited on its own. The first sale landed 11.2 s after the
+doors opened, and the sale sold out at 61.6 s; verify took 12 s.
 
 ```
 510 seats sold, none twice; 510 tickets = the sold seats (6 people-only seats left)
-259 charges = 253 paid orders + 6 refunds; 0 unmatched; 0 double charges
-348 charge requests: 22 repeats (got the first charge), 14 got 409 in use,
-    21 charged after the client gave up, 21 answered 503, 17 declined,
-    3 processing failures (replayed); 11 refund requests, 1 answered 503
-323 orders: 253 sold, 70 released; 0 held
-322 sagas: 253 confirmed, 43 abandoned, 17 declined, 6 expired (refunded),
-    3 payment-failed; 0 unfinished; +1 hold with no saga (released, uncharged)
-48 views and 252 buyers with tickets agree with storage
-revenue $58,500 = $59,640 charged - $1,140 refunded = ticket table
-fran's page: 12/12 sections equal storage; mid-charge: killed c, repeat from b, same charge
+250 charges = 246 paid orders + 4 refunds; 0 unmatched; 0 double charges
+407 charge requests: 28 repeats (got the first charge), 28 got 409 in use,
+    27 charged after the client gave up, 17 answered 503, 22 declined,
+    12 processing failures (replayed); 16 refund requests
+309 orders: 246 sold, 63 released; 0 held
+309 sagas: 246 confirmed, 25 abandoned, 22 declined, 12 payment-failed,
+    4 expired (refunded); 0 unfinished; no hold without a saga
+48 views and 245 buyers with tickets agree with storage
+revenue $58,500 = $59,700 charged - $1,200 refunded = ticket table
+fran's page: 12/12 sections equal storage; mid-charge: killed b, repeat from a, same charge
+checkout (POST /api/checkout, end to end): p50 5.5 s, p90 9.8 s, max 20.4 s
+    the hold: p50 1.2 s, p90 4.3 s; the workflow create: p50 3.2 s, p90 6.5 s
 ```
+
+A run of the same rush without kills sold out at 49.4 s with 0 expired
+holds and 0 refunds; with the two kills, 4 holds expired while their
+section or saga changed owner, and were refunded.
+
+**Where a checkout's time goes.** On an idle fleet a checkout takes about
+130 ms: the hold (one section write) and creating the saga, a new cell
+whose activation and first commits are about 15 sequential bucket
+operations. Under the rush on this laptop those operations slow down,
+mostly because the nodes' follower copies are flushed to the drive on
+every commit (on macOS each flush is an `F_FULLFSYNC`, which flushes the
+drive for every process using it), and local-s3 shares that drive. The
+same rush with `--followers 0` (bucket proof only) had creates at p50
+1.3 s and the first sales within 5 s. Two platform changes on this branch
+cut the work per commit (a follower append now flushes once instead of
+twice; a workflow step no longer rewrites its wake hint), and the harness
+no longer queues requests in its own connection pools, which had added
+several seconds; the demo keeps the default of one follower per cell.
+
 
 ## Limits
 
@@ -248,8 +292,9 @@ fran's page: 12/12 sections equal storage; mid-charge: killed c, repeat from b, 
   over a second, and a node whose renewal does not land in time fences
   itself. The demo uses 4 s leases (failover in about 5 s) and restarts a
   fenced node; with 3 s leases, runs on a busy machine saw nodes fence.
-- The first seconds of the rush are slow: every hold creates a workflow
-  instance, a cell of its own, and their first steps queue behind each
-  other, so the first sales land some seconds after the doors open.
+- The first sales land about 9-12 s after the doors open (about 5 s with
+  `--followers 0`): a sale is a hold, a workflow create and four durable
+  saga steps, each a proven commit, while some 200 checkouts start at once
+  on one laptop (see "Where a checkout's time goes").
 - Sold-seat colours are the owner the screen knew when it saw the sale
   (polled every 0.3 s), not a record kept by the section.
