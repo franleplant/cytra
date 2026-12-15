@@ -810,10 +810,17 @@ impl Node {
 
     async fn lease_loop(self: Arc<Self>) {
         let mut shutdown = self.shutdown_rx();
-        let period = self.cfg.ttl / 3;
+        // Renewals start every third of the TTL, counted from the start of
+        // the previous one, not from its end: a renewal's lease runs from
+        // when it started, so pausing a full period after a slow write would
+        // spend the lease's margin on the wait. A renewal slower than the
+        // period is followed at once by the next.
+        let mut ticks = tokio::time::interval(self.cfg.ttl / 3);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticks.tick().await; // the first tick is immediate; start() wrote the lease
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(period) => {}
+                _ = ticks.tick() => {}
                 _ = shutdown.changed() => return,
             }
             if self.is_fenced() {

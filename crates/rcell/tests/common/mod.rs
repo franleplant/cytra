@@ -149,11 +149,21 @@ impl Fleet {
 
     /// A local S3 server with one bucket and an engine; nothing deployed.
     pub async fn start() -> Fleet {
+        Fleet::start_behind(|r| r).await
+    }
+
+    /// Like [`Fleet::start`], with the S3 server's router wrapped by `wrap`
+    /// (to delay or fail chosen requests).
+    #[allow(dead_code)]
+    pub async fn start_behind(wrap: impl FnOnce(axum::Router) -> axum::Router) -> Fleet {
         init_tracing();
         let dir = tempfile::tempdir().unwrap();
         let s3 = local_s3::LocalS3::new(dir.path().join("s3")).unwrap();
         s3.create_bucket("fleet").unwrap();
-        let addr = s3.spawn("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = wrap(s3.router());
+        tokio::spawn(async move { axum::serve(listener, app).await });
         let builder = AmazonS3Builder::new()
             .with_endpoint(format!("http://{addr}"))
             .with_allow_http(true)

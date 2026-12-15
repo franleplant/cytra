@@ -1,5 +1,6 @@
 //! Regression tests for the critique findings: alarms after outbound calls,
-//! unproven KV writes, the SQL guard, and deadlines on host calls.
+//! unproven KV writes, the SQL guard, and deadlines on host calls; and lease
+//! renewals paced so that slow bucket writes do not fence a healthy node.
 
 mod common;
 
@@ -123,4 +124,48 @@ async fn private_egress_is_refused_even_through_a_redirect() {
     let m = fleet.node("b", |c| c.limits.event_timeout = Duration::from_secs(2)).await;
     let (_, body) = get(&m, &format!("/counter/e2/fetch?url=http://{addr}/")).await;
     assert!(!body.contains("deny_private_egress"), "{body}");
+}
+
+/// Lease writes of node `a` to the bucket: the creation and the first
+/// renewal are fast, the second renewal takes 1.2 s, every later one 1.1 s.
+async fn slow_lease_writes(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    static LEASE_PUTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if req.method() == axum::http::Method::PUT && req.uri().path() == "/fleet/nodes/a.json" {
+        let ms = match LEASE_PUTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 | 1 => 0,
+            2 => 1200,
+            _ => 1100,
+        };
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+    next.run(req).await
+}
+
+/// With a 3 s lease renewed every second, renewals that take 1.2 s and then
+/// 1.1 s never let the lease lapse, as long as each renewal starts a period
+/// after the previous one started (or at once, when that has passed).
+/// Pausing a period after each one ended instead, the renewal after the
+/// 1.2 s one would start 3.2 s into the lease before it and finish 0.3 s
+/// after that lease expired, and the requests below would fence the node.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_lease_renewals_do_not_fence_a_healthy_node() {
+    let fleet = Fleet::start_behind(|r| r.layer(axum::middleware::from_fn(slow_lease_writes))).await;
+    let config = serde_json::json!({ "name": "counter", "vars": { "GREETING_TARGET": "tests" } });
+    let config: rcell::config::AppConfig = serde_json::from_value(config).unwrap();
+    rcell::deploy::publish(&fleet.bucket, &fleet.engine, config, &common::example_wasm("counter"))
+        .await
+        .unwrap();
+    let n = fleet.node("a", |c| c.ttl = Duration::from_millis(3000)).await;
+    fleet.wait_version(&n, 1).await;
+    // Routed requests check the lease: keep them coming for seven seconds.
+    let until = tokio::time::Instant::now() + Duration::from_secs(7);
+    let mut served = 0;
+    while tokio::time::Instant::now() < until {
+        let (status, _) = get(&n, "/counter/lease").await;
+        assert!(!n.node.is_fenced(), "the node fenced itself after {served} requests");
+        assert_eq!(status, 200);
+        served += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(served > 10, "only {served} requests served");
 }
