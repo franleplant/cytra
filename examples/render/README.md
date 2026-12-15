@@ -34,10 +34,16 @@ queue tiles / tiles-retry ──▶ worker.queue on any node:
   - **Window.** A job keeps at most 8 tiles sent and not stored, so the jobs
     running at once share the farm and render side by side instead of
     queueing behind each other.
-  - **Lost tiles.** A tile is lost when its consumer has been silent for
-    3.5 s (consumers report progress every second while they render, so
-    this is a dead node, not a slow tile), or when nobody has claimed it 30 s
-    after it was sent (its message was dropped). Lost tiles go to
+  - **Lost tiles.** Consumers report progress to the job and beat to
+    `Beats:main` (an actor that keeps each node's last beat in memory)
+    about once a second while they render. A claimed tile is lost when its
+    consumer has been silent for 3.5 s and so has its node (no beat from
+    any of its consumers, on any job): the node is gone. A tile whose node
+    still beats waits 8 s: on a loaded machine a job's cell can miss a live
+    consumer for a few seconds (say, while the cell fails over), and such a
+    requeue only costs a duplicate, which is dropped. A tile nobody claims
+    30 s after it was sent is lost too (its message was dropped). Lost
+    tiles go to
     `tiles-retry`, a second queue with its own consumers, so they do not
     wait behind fresh work.
   - When no tile is missing, it assembles the PNG and records it.
@@ -74,6 +80,8 @@ tiles, so it decides:
 
 - `claim` for a tile already stored records a **skipped** duplicate and
   tells the consumer not to render it;
+- `progress` for a tile already stored records an **aborted** duplicate and
+  tells the consumer to stop rendering it;
 - `submit` is `INSERT OR IGNORE` keyed by the tile index. A second result is
   a **discarded** duplicate. Its hash is compared with the stored one and
   logged as `same` or `differs` (`differs` would be a determinism bug).
@@ -150,7 +158,8 @@ job to show nothing in flight and the delivery counts to stay the same for
   (node, queue message, attempt) is the writer in the log;
 - every duplicate was dropped, with the count of skipped and discarded ones,
   and no discarded duplicate differs from the stored tile;
-- every claim ended in a stored or discarded result; or its node was killed,
+- every claim ended in exactly one outcome (stored, discarded, or aborted);
+  or its node was killed,
   or fenced itself, within 35 s after the claim; or its handler failed and
   the queue delivered the same message again. Any other unfinished claim
   fails verify;

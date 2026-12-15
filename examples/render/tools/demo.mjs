@@ -289,7 +289,12 @@ function track(id, listing) {
     checkTile(job, t.i);
     landed(job, t);
   });
-  w.addEventListener("requeue", (e) => event(`${id}: tile ${e.detail.i} back on the queue (${e.detail.from ? `claimed by ${e.detail.from}, silent` : "never claimed"})`, "move"));
+  const why = {
+    "node-silent": (n) => `node ${n} stopped beating, presumed dead`,
+    silent: (n) => `node ${n} is alive but its render went quiet for 8 s; it may still finish, and the later result is dropped`,
+    unclaimed: () => "its message was never claimed",
+  };
+  w.addEventListener("requeue", (e) => event(`${id}: tile ${e.detail.i} back on the queue: ${(why[e.detail.why] ?? why.silent)(e.detail.from)}`, "move"));
   for (const v of [w, job.direct]) {
     v.addEventListener("violation", (e) => event(`violation in a view of ${id}: ${JSON.stringify(e.detail)}`, "bad"));
     v.connect();
@@ -307,6 +312,7 @@ function jobState(job) {
     requeued: [...w.requeued.keys()],
     requeues: Math.max(s?.requeues ?? 0, w.requeues),
     skipped: Math.max(s?.skipped ?? 0, w.dupes.skipped ?? 0), discarded: Math.max(s?.discarded ?? 0, w.dupes.discarded ?? 0),
+    aborted: Math.max(s?.aborted ?? 0, w.dupes.aborted ?? 0),
     wf: job.wf, wfError: job.wfError, checked: job.checked.size, refBad: job.refBad,
     cell: state.cells[`Job:${job.id}`] ?? null, wfCell: state.cells[`workflow:render/${job.id}`] ?? null,
   };
@@ -443,6 +449,7 @@ setInterval(() => {
     requeued: js.reduce((n, j) => n + j.requeues, 0),
     skipped: js.reduce((n, j) => n + j.skipped, 0),
     discarded: js.reduce((n, j) => n + j.discarded, 0),
+    aborted: js.reduce((n, j) => n + j.aborted, 0),
     tilesPerSec: last5.reduce((n, r) => n + r.tiles, 0) / Math.max(1, last5.length),
     itersPerSec: last5.reduce((n, r) => n + r.iters, 0) / Math.max(1, last5.length),
     violations: all.reduce((n, j) => n + j.witness.violations.length + j.direct.violations.length, 0),
@@ -520,7 +527,7 @@ async function verify() {
     let n = 0;
     for (const j of jobs.values()) {
       const s = (await (await viaDoor(`/api/jobs/${j.id}`)).json()).job;
-      n += s.claims + s.skipped + s.discarded + s.sent + s.requeues;
+      n += s.claims + s.skipped + s.discarded + s.aborted + s.sent + s.requeues;
       if (s.inflight.length) return -1;
     }
     return n;
@@ -556,7 +563,7 @@ async function verify() {
     jobs: jobs.size, instances: (await instances()).length, complete: 0, errored: 0, stuck: 0, specsChecked: 0, specBad: 0,
     tiles: 0, images: 0, imageBad: 0, outputBad: 0, storedTwice: 0, tileHashBad: 0, missing: 0,
     seenLive: 0, seenBySyncOnly: 0, writerBad: 0, liveTwice: 0,
-    claims: 0, renders: 0, skipped: 0, discarded: 0, differs: 0, sent: 0, requeues: 0,
+    claims: 0, renders: 0, skipped: 0, discarded: 0, aborted: 0, differs: 0, sent: 0, requeues: 0, requeuedLive: 0,
     lostWithKilled: 0, lostWithFenced: 0, lostRetried: 0, lostUnexplained: 0,
     views: views.length, viewBad: 0, violations: 0,
     audit: { ...state.audit }, kills: state.kills.length, killsThatOrphaned: state.kills.filter((k) => k.orphans > 0).length,
@@ -596,15 +603,23 @@ async function verify() {
       const w = live[0];
       if (w.node !== t.node || w.msg !== t.msg || w.attempt !== t.attempt || w.hash !== t.hash) r.writerBad++;
     }
-    // Deliveries: every claim ends in a stored or discarded result; or its
-    // node was killed (or fenced itself) within a render's time after the
-    // claim; or its handler failed and the same message came again.
-    const results = new Set(log.events.filter((e) => e[2] === "stored" || e[2] === "discarded").map((e) => `${e[5]}#${e[6]}`));
+    // Deliveries: every claim ends in one outcome (stored, discarded, or
+    // aborted because another delivery stored the tile); or its node was
+    // killed (or fenced itself) within a render's time after the claim; or
+    // its handler failed and the same message came again.
+    const outcomes = new Map();
+    for (const e of log.events) {
+      if (e[2] === "stored" || e[2] === "discarded" || e[2] === "aborted") {
+        const k = `${e[5]}#${e[6]}`;
+        outcomes.set(k, (outcomes.get(k) ?? 0) + 1);
+      }
+    }
+    r.outcomeTwice = (r.outcomeTwice ?? 0) + [...outcomes.values()].filter((n) => n > 1).length;
     for (const e of log.events) {
       const [, at, kind, , node, msg, attempt, info] = e;
       if (kind === "claim") {
         r.claims++;
-        if (results.has(`${msg}#${attempt}`)) continue;
+        if (outcomes.has(`${msg}#${attempt}`)) continue;
         const lost = losses.find((l) => l.node === node && l.at >= at && l.at - at <= RENDER_MAX_MS);
         const retried = log.events.some((x) => x[5] === msg && x[6] > attempt);
         if (lost?.kind === "kill") r.lostWithKilled++;
@@ -615,8 +630,15 @@ async function verify() {
       if (kind === "stored" || kind === "discarded") r.renders++;
       if (kind === "skipped") r.skipped++;
       if (kind === "discarded") { r.discarded++; if (info !== "same") r.differs++; }
+      if (kind === "aborted") r.aborted++;
       if (kind === "sent") r.sent++;
-      if (kind === "requeue") r.requeues++;
+      if (kind === "requeue") {
+        r.requeues++;
+        // A requeue while the claiming node was up (not killed or fenced
+        // around then): a false alarm of the watchdog, harmless.
+        const down = losses.some((l) => l.node === node && Math.abs(l.at - at) <= RENDER_MAX_MS);
+        if (node && !down) r.requeuedLive++;
+      }
     }
     // The image in the bucket, through the front door, byte for byte.
     if (job.wf === "complete") {
@@ -635,10 +657,10 @@ async function verify() {
   }
   r.ok = r.complete === r.jobs && r.instances === r.jobs && !r.errored && !r.stuck && !r.specBad && !r.missing && !r.storedTwice &&
     !r.tileHashBad && !r.liveTwice && !r.writerBad && r.images === r.jobs && !r.imageBad && !r.outputBad && !r.differs &&
-    !r.lostUnexplained && !r.viewBad && !r.violations && !state.audit.bad && !timeouts.length;
+    !r.lostUnexplained && !r.outcomeTwice && !r.viewBad && !r.violations && !state.audit.bad && !timeouts.length;
   state.verify = r;
   event(r.ok
-    ? `verified: ${r.jobs} jobs, ${r.tiles} tiles stored once each, ${r.skipped + r.discarded} duplicates dropped, ${r.views} views hold the reference image`
+    ? `verified: ${r.jobs} jobs, ${r.tiles} tiles stored once each, ${r.skipped + r.discarded + r.aborted} duplicates dropped, ${r.views} views hold the reference image`
     : `verification FAILED: ${JSON.stringify({ ...r, perJob: undefined })}`, r.ok ? "good" : "bad");
   return r;
 }

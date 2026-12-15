@@ -357,7 +357,7 @@ function render() {
   const st = state.stats ?? {}, a = state.audit;
   $("tiles").textContent = `${(st.tiles ?? 0).toLocaleString()}`;
   $("tilesk").textContent = `of ${(st.total ?? 0).toLocaleString()} tiles stored · ${st.complete ?? 0}/${st.jobs ?? 0} jobs done`;
-  $("dupes").textContent = `${(st.skipped ?? 0) + (st.discarded ?? 0)}`;
+  $("dupes").textContent = `${(st.skipped ?? 0) + (st.discarded ?? 0) + (st.aborted ?? 0)}`;
   $("dupesk").textContent = `duplicates dropped · ${st.requeued ?? 0} tiles re-queued`;
   $("ref").textContent = a.checked ? a.checked.toLocaleString() : "–";
   $("ref").style.color = a.bad ? "var(--bad)" : a.checked ? "var(--good)" : "";
@@ -401,8 +401,8 @@ function render() {
       [v.complete === v.jobs && !v.errored && !v.stuck, `${v.complete}/${v.jobs} workflows complete · ${v.errored} errored · ${v.stuck} stuck`, ""],
       [!v.imageBad && !v.outputBad && v.images === v.jobs, `${v.images - v.imageBad}/${v.jobs} PNGs identical to the reference, pixel for pixel`, "the reference: every tile rendered again in JavaScript"],
       [!v.storedTwice && !v.missing && !v.tileHashBad && !v.liveTwice && !v.writerBad, `${n(v.tiles)} tiles, each stored once; ${n(v.seenLive)} seen live by the witness, writer = log`, `${n(v.seenBySyncOnly)} seen only in a sync; tile hashes = reference`],
-      [!v.differs, `${n(v.skipped + v.discarded)} duplicate deliveries dropped (${n(v.skipped)} before rendering, ${n(v.discarded)} after)`, `${n(v.requeues)} tiles re-queued by the workflows`],
-      [!v.lostUnexplained, `${n(v.lostWithKilled)} renders lost with killed nodes${v.lostWithFenced ? `, ${n(v.lostWithFenced)} with self-fenced ones` : ""}, ${n(v.lostRetried)} retried, ${n(v.lostUnexplained)} unexplained`, `${n(v.claims)} deliveries claimed, ${n(v.renders)} rendered to the end`],
+      [!v.differs, `${n(v.skipped + v.aborted + v.discarded)} duplicate deliveries dropped (${n(v.skipped)} before rendering, ${n(v.aborted)} during, ${n(v.discarded)} after)`, `${n(v.requeues)} tiles re-queued by the workflows, ${n(v.requeuedLive)} of them from a live node`],
+      [!v.lostUnexplained && !v.outcomeTwice, `${n(v.lostWithKilled)} renders lost with killed nodes${v.lostWithFenced ? `, ${n(v.lostWithFenced)} with self-fenced ones` : ""}, ${n(v.lostRetried)} retried, ${n(v.lostUnexplained)} unexplained`, `${n(v.claims)} deliveries claimed, ${n(v.renders)} rendered to the end`],
       [!v.viewBad && !v.violations, `${v.views - v.viewBad}/${v.views} bot views identical to the reference image`, ""],
     ];
     if (h) items.push([h.equal === h.views, `the browser page: ${h.equal}/${h.views} views equal their PNGs`, "the page checks its own views"]);
