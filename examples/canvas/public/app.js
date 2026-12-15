@@ -1,5 +1,7 @@
 // The canvas page: 16 tile connections, drawn into one 256x256 bitmap, and
-// painting with the mouse. Strokes are cut per tile and sent once per frame.
+// painting with the mouse. Each tile has at most one paint in flight; pixels
+// drawn meanwhile wait in a buffer and go out merged as the next paint, so a
+// stroke during an outage is one paint per tile, not hundreds.
 import { TileClient, TILE, GRID, SIZE, allTiles } from "/canvas-client.js";
 
 const COLORS = [0x000000, 0xffffff, 0xff2bd6, 0x3df5ff, 0x7dff4d, 0xffe53d, 0xff7a1a, 0xff4d6d,
@@ -51,7 +53,8 @@ $("sizes").onclick = (e) => {
   for (const b of $("sizes").children) b.setAttribute("aria-pressed", b === e.target);
 };
 
-// Pixels under the brush, grouped by tile, flushed once per animation frame.
+// Pixels under the brush not sent yet, by tile. A later dab over the same
+// pixel replaces the earlier colour, which is what the user sees anyway.
 const stroke = new Map(); // tile -> Map(index, colour)
 function dab(px, py) {
   const r = (size - 1) / 2;
@@ -66,10 +69,12 @@ function dab(px, py) {
 }
 function flush() {
   for (const [t, px] of stroke) {
-    const list = [...px];
-    for (let i = 0; i < list.length; i += 256) tiles[t].paint(list.slice(i, i + 256));
+    if (tiles[t].pending.size) continue; // wait for the paint in flight
+    const list = [...px].slice(0, 256);
+    for (const [i] of list) px.delete(i);
+    if (!px.size) stroke.delete(t);
+    tiles[t].paint(list);
   }
-  stroke.clear();
 }
 
 const cur = $("cursor");
@@ -97,6 +102,7 @@ cur.addEventListener("pointercancel", up);
   if (stroke.size) flush();
   if (dirty) { pic.putImageData(img, 0, 0); dirty = false; }
   const n = Object.values(tiles).reduce((s, c) => s + c.pending.size, 0);
-  $("pending").textContent = n ? `${n} paint${n > 1 ? "s" : ""} sending…` : "";
+  const waiting = [...stroke.values()].reduce((s, m) => s + m.size, 0);
+  $("pending").textContent = n || waiting ? `${n} paint${n === 1 ? "" : "s"} in flight${waiting ? ` · ${waiting} px queued` : ""}` : "";
   requestAnimationFrame(loop);
 })();
