@@ -92,7 +92,7 @@ async function refresh() {
   try {
     const { jobs } = await (await fetch("/api/jobs")).json();
     const html = jobs.slice(0, 30).map((j) =>
-      `<a href="#" data-id="${j.id}" class="${current?.id === j.id ? "on" : ""}"><img src="/api/jobs/${j.id}/image.png" onerror="this.style.visibility='hidden'" alt="">` +
+      `<a href="#" data-id="${j.id}" class="${current?.id === j.id ? "on" : ""}"><img src="/api/jobs/${j.id}/image.png" onerror="this.style.visibility='hidden';setTimeout(()=>{this.style.visibility='';this.src=this.src.split('?')[0]+'?r='+Date.now()},4000)" alt="">` +
       `<span>${j.title}<small>${j.by} · ${j.tiles} tiles</small></span></a>`).join("");
     if ($("jobs").dataset.html !== html) { $("jobs").innerHTML = html; $("jobs").dataset.html = html; }
     if (!current && jobs.length) show(params.get("job") ?? jobs[0].id);
