@@ -184,7 +184,7 @@ function renderOrder() {
   const charging = o.phase === "paying";
   const steps = [
     ["Hold seats", o.phase === "holding" ? (o.retrying ? "no answer yet, asking again with the same order id" : "asking the section") :
-      sold ? "held, then sold to you" : held && !o.done ? `held for you · pay within ${left ?? "–"} s` : "held", o.phase === "holding" ? "now" : o.result === "lost" ? "fail" : "done"],
+      sold ? "held, then sold to you" : held && !o.done && o.phase === "held" ? `held for you · pay within ${left ?? "–"} s` : held && !o.done ? "held for you" : "held", o.phase === "holding" ? "now" : o.result === "lost" ? "fail" : "done"],
     ["Payment details", o.phase === "holding" ? "" : o.phase === "held" ? (o.done ? "not sent in time" : "card ending 4242") : "sent",
       o.phase === "holding" ? "" : o.phase === "held" ? (o.done ? "fail" : "now") : "done"],
     ["Charge card", !charging ? "" : o.result === "declined" ? "declined" : o.result === "payment-failed" ? "no answer after retries" :
