@@ -268,3 +268,28 @@ async fn a_crashed_write_leaves_nothing_behind() {
     assert_eq!(&s2.get(&Path::from("k")).await.unwrap().bytes().await.unwrap()[..], b"committed");
     assert!(!stray.exists(), "the temporary file of a crashed write is still there");
 }
+
+/// Concurrent first writes to a large bucket all succeed: loading the
+/// bucket's index removes nothing, so no write in flight loses its
+/// temporary file. (Crashed writes are swept once, when the server starts.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_first_writes_to_a_large_bucket_all_succeed() {
+    for _ in 0..2 {
+        let (s, _, d) = server(false).await;
+        s.put(&Path::from("seed"), PutPayload::from("seed")).await.unwrap();
+        let objects = d.path().join("test/objects");
+        for i in 0..20_000 {
+            std::fs::copy(objects.join("seed"), objects.join(format!("k{i:06}"))).unwrap();
+        }
+        let s2 = client(local_s3::LocalS3::new(d.path()).unwrap().spawn("127.0.0.1:0".parse().unwrap()).await.unwrap());
+        let writes = (0..64).map(|i| {
+            let s2 = s2.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(i % 8 * 3)).await;
+                s2.put(&Path::from(format!("new{i}")), PutPayload::from("x")).await.map(|_| ()).map_err(|e| e.to_string())
+            })
+        });
+        let failed: Vec<_> = futures_util::future::join_all(writes).await.into_iter().filter_map(|r| r.unwrap().err()).collect();
+        assert!(failed.is_empty(), "writes failed while the bucket was loading: {failed:?}");
+    }
+}

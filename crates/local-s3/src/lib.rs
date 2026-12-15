@@ -99,6 +99,16 @@ impl LocalS3 {
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
+        // Temporary files of writes that crashed before their rename were
+        // never committed. Swept here, before the server takes a request:
+        // later, a sweep could remove the file of a write in flight.
+        for bucket in std::fs::read_dir(&root)?.flatten() {
+            for e in std::fs::read_dir(bucket.path().join("objects")).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().contains(".tmp-") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
         Ok(LocalS3 {
             root: Arc::new(root),
             index: Arc::new(Mutex::new(HashMap::new())),
@@ -752,9 +762,6 @@ fn all_keys_from_disk(s3: &LocalS3, bucket: &str) -> Vec<(String, Meta)> {
             if let Some(meta) = read_legacy_meta(&entry.path().with_file_name(stem)) {
                 legacy.push((key, meta));
             }
-        } else if name.contains(".tmp-") {
-            // A write that never reached its rename (a crash): never committed.
-            let _ = std::fs::remove_file(entry.path());
         } else if !name.contains('.') {
             if let Some(meta) = read_header(&entry.path()) {
                 current.insert(percent_decode_str(&name).decode_utf8_lossy().to_string(), meta);
