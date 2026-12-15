@@ -6,22 +6,29 @@
 //! every call is idempotent, because a workflow step can run more than once
 //! (a retry, or a replay after the workflow's owner died):
 //!
-//!   provision {id,name,plan,email}    create the account (once)
-//!   trial_over                        trial -> awaiting_card, unless a card is on file
-//!   add_card {pm}                     store the payment method
-//!   close_period {cycle}              close usage period `cycle` and price it (once)
-//!   charging {cycle}                  count a charge attempt for invoice `cycle`
-//!   paid {cycle,charge_id,amount}     invoice `cycle` is paid (first charge id wins)
-//!   payment_failed {cycle,error}      the charge failed for good: past_due
-//!   suspend {reason}                  no card in time: suspended
-//!   finish                            every billing cycle is done
-//!   summary                           the account in brief
+//!   provision {id,name,plan,email}      create the account (once)
+//!   card_deadline {deadline}            the trial is over; a card must arrive by `deadline` (the first one stays)
+//!   settle_trial                        decide, once: a card on file -> billing, none -> suspended
+//!   add_card {pm}                       store a payment method, unless the trial was settled without one
+//!                                       or its deadline passed with none on file
+//!   close_period {cycle,last}           close usage period `cycle` and price it (once)
+//!   charging {cycle,attempt}            charge attempt `attempt` of invoice `cycle` starts: returns the card
+//!   attempt_failed {cycle,attempt,reason}  the provider refused that attempt
+//!   paid {cycle,charge_id,amount}       invoice `cycle` is paid (the first charge id wins)
+//!   payment_failed {cycle}              every attempt failed: past_due
+//!   finish                              billing is done
+//!   summary                             the account in brief
+//!
+//! The tenant, not the workflow's event, decides whether a card arrived in
+//! time: `add_card` and `settle_trial` run one at a time in this actor, so
+//! a card the tenant accepted is always billed and a refused one never is.
 //!
 //! Every call that changes something bumps `version` and returns the
-//! summary, which the caller writes to the D1 directory.
+//! summary, which the caller sends to the directory.
 //!
 //! HTTP: `POST /usage {id, events}` meters events (each usage id once),
-//! `GET /` returns the whole account.
+//! refused (402) once the account is suspended, past due, or past its last
+//! billed period; `GET /` returns the whole account.
 use crate::plans::{invoice_amount, plan};
 use cytra_sdk::prelude::*;
 use cytra_sdk::serde_json::{self, json, Value};
@@ -39,13 +46,19 @@ pub struct Account {
     pub version: i64,
     /// The open usage period: usage lands here until `close_period(period)`.
     pub period: i64,
+    /// The time by which a card must be on file (set when the trial ends).
+    pub card_deadline: Option<i64>,
+    /// The trial's outcome, once settled: true when billing goes ahead.
+    pub trial_settled: Option<bool>,
+    /// No more usage is accepted: suspended, past due, or the last period closed.
+    pub closed: bool,
     pub billing_done: bool,
     /// `paid` calls that named a different charge id for an invoice
     /// already paid. Each would be a second charge; it must stay 0.
     pub conflicts: i64,
 }
 
-/// What the D1 directory holds for a tenant.
+/// What the directory holds for a tenant.
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Summary {
     pub id: String,
@@ -57,7 +70,9 @@ pub struct Summary {
     pub mrr: i64,
     pub collected: i64,
     pub paid_cycles: i64,
+    /// Charge attempts started, over all invoices.
     pub attempts: i64,
+    /// Attempts after an invoice's first.
     pub retries: i64,
     pub billing_done: bool,
     pub created_at: i64,
@@ -68,6 +83,13 @@ pub struct Priced {
     pub cycle: i64,
     pub events: i64,
     pub amount: i64,
+}
+
+/// What `charging` returns: the summary, and the card to charge.
+#[derive(Serialize, Deserialize)]
+pub struct Charging {
+    pub summary: Summary,
+    pub card: String,
 }
 
 pub struct Tenant;
@@ -86,17 +108,17 @@ fn save(mut a: Account) -> Result<Summary> {
     summary(&a)
 }
 
-fn summary(a: &Account) -> Result<Summary> {
+pub fn summary(a: &Account) -> Result<Summary> {
     let r = storage::sql(
         "SELECT coalesce(sum(CASE WHEN status = 'paid' THEN amount END), 0),
                 count(CASE WHEN status = 'paid' THEN 1 END),
                 coalesce(sum(attempts), 0),
-                count(CASE WHEN attempts > 0 THEN 1 END)
+                coalesce(sum(max(attempts - 1, 0)), 0)
          FROM invoices",
         &[],
     )?;
     let row = &r.rows[0];
-    let (collected, paid_cycles, attempts, tried) = (
+    let (collected, paid_cycles, attempts, retries) = (
         row[0].as_i64().unwrap_or(0),
         row[1].as_i64().unwrap_or(0),
         row[2].as_i64().unwrap_or(0),
@@ -114,7 +136,7 @@ fn summary(a: &Account) -> Result<Summary> {
         collected,
         paid_cycles,
         attempts,
-        retries: attempts - tried,
+        retries,
         billing_done: a.billing_done,
         created_at: a.created_at,
     })
@@ -135,6 +157,12 @@ struct Provision {
 #[derive(Deserialize)]
 struct Cycle {
     cycle: i64,
+    #[serde(default)]
+    attempt: i64,
+    #[serde(default)]
+    last: bool,
+    #[serde(default)]
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -157,7 +185,8 @@ impl Actor for Tenant {
                 events INTEGER NOT NULL, at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS invoices(cycle INTEGER PRIMARY KEY, events INTEGER NOT NULL,
                 amount INTEGER NOT NULL, status TEXT NOT NULL, charge_id TEXT,
-                attempts INTEGER NOT NULL DEFAULT 0, opened_at INTEGER NOT NULL, paid_at INTEGER)",
+                attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+                opened_at INTEGER NOT NULL, paid_at INTEGER)",
         ] {
             storage::sql(ddl, &[]).expect("tenant schema");
         }
@@ -182,13 +211,36 @@ impl Actor for Tenant {
                     ..Default::default()
                 })?)
             }
-            "trial_over" => {
-                let mut a = must_account()?;
-                if a.stage != "trial" || a.card.is_some() {
-                    return reply(&summary(&a)?);
+            "card_deadline" => {
+                #[derive(Deserialize)]
+                struct D {
+                    deadline: i64,
                 }
-                a.stage = "awaiting_card".into();
-                reply(&save(a)?)
+                let D { deadline } = serde_json::from_slice(&payload)?;
+                let mut a = must_account()?;
+                if a.card_deadline.is_none() {
+                    a.card_deadline = Some(deadline);
+                    if a.card.is_none() && a.stage == "trial" {
+                        a.stage = "awaiting_card".into();
+                    }
+                    save(a.clone())?;
+                    a = must_account()?;
+                }
+                reply(&json!({ "deadline": a.card_deadline, "summary": summary(&a)? }))
+            }
+            "settle_trial" => {
+                let mut a = must_account()?;
+                if let Some(ok) = a.trial_settled {
+                    return reply(&json!({ "billing": ok, "summary": summary(&a)? }));
+                }
+                let ok = a.card.is_some();
+                a.trial_settled = Some(ok);
+                if !ok {
+                    a.stage = "suspended".into();
+                    a.closed = true;
+                }
+                let s = save(a)?;
+                reply(&json!({ "billing": ok, "summary": s }))
             }
             "add_card" => {
                 #[derive(Deserialize)]
@@ -197,14 +249,20 @@ impl Actor for Tenant {
                 }
                 let c: Card = serde_json::from_slice(&payload)?;
                 let mut a = must_account()?;
+                let late = a.card.is_none() && a.card_deadline.is_some_and(|d| now_ms() > d);
+                if a.trial_settled == Some(false) || late {
+                    return reply(&json!({ "accepted": false, "reason": "the trial ended without a card", "summary": summary(&a)? }));
+                }
                 if a.card.as_deref() == Some(c.pm.as_str()) {
-                    return reply(&summary(&a)?);
+                    return reply(&json!({ "accepted": true, "summary": summary(&a)? }));
                 }
                 a.card = Some(c.pm);
-                reply(&save(a)?)
+                let s = save(a)?;
+                reply(&json!({ "accepted": true, "summary": s }))
             }
             "close_period" => {
-                let Cycle { cycle } = serde_json::from_slice(&payload)?;
+                let c: Cycle = serde_json::from_slice(&payload)?;
+                let cycle = c.cycle;
                 let mut a = must_account()?;
                 let have = storage::sql("SELECT events, amount FROM invoices WHERE cycle = ?", params![cycle])?;
                 if let Some(r) = have.rows.first() {
@@ -222,36 +280,49 @@ impl Actor for Tenant {
                     params![cycle, events, amount, now_ms()],
                 )?;
                 a.period = cycle + 1;
+                // After the last billed period no usage is accepted: none is
+                // left unbilled.
+                if c.last {
+                    a.closed = true;
+                }
                 save(a)?;
                 reply(&Priced { cycle, events, amount })
             }
             "charging" => {
-                let Cycle { cycle } = serde_json::from_slice(&payload)?;
+                let c: Cycle = serde_json::from_slice(&payload)?;
                 let mut a = must_account()?;
+                let card = a.card.clone().ok_or_else(|| err!("no card on file"))?;
                 let n = storage::sql(
-                    "UPDATE invoices SET attempts = attempts + 1 WHERE cycle = ? AND status = 'open'",
-                    params![cycle],
+                    "UPDATE invoices SET attempts = ? WHERE cycle = ? AND status = 'open' AND attempts < ?",
+                    params![c.attempt, c.cycle, c.attempt],
                 )?
                 .rows_written;
-                if n == 0 {
-                    return reply(&summary(&a)?);
-                }
-                let attempts = storage::sql("SELECT attempts FROM invoices WHERE cycle = ?", params![cycle])?
-                    .scalar_i64()
-                    .unwrap_or(1);
-                a.stage = if attempts > 1 { "retrying" } else { "charging" }.into();
-                reply(&save(a)?)
+                let s = if n == 0 {
+                    summary(&a)?
+                } else {
+                    a.stage = if c.attempt > 1 { "retrying" } else { "charging" }.into();
+                    save(a)?
+                };
+                reply(&Charging { summary: s, card })
+            }
+            "attempt_failed" => {
+                let c: Cycle = serde_json::from_slice(&payload)?;
+                let a = must_account()?;
+                storage::sql(
+                    "UPDATE invoices SET last_error = ? WHERE cycle = ? AND status = 'open'",
+                    params![format!("attempt {}: {}", c.attempt, c.reason), c.cycle],
+                )?;
+                reply(&summary(&a)?)
             }
             "paid" => {
                 let p: Paid = serde_json::from_slice(&payload)?;
                 let mut a = must_account()?;
-                let have = storage::sql("SELECT status, charge_id FROM invoices WHERE cycle = ?", params![p.cycle])?;
+                let have = storage::sql("SELECT status, charge_id, amount FROM invoices WHERE cycle = ?", params![p.cycle])?;
                 let Some(row) = have.rows.first() else {
                     return Err(err!("no invoice {}", p.cycle));
                 };
-                let amount = storage::sql("SELECT amount FROM invoices WHERE cycle = ?", params![p.cycle])?.scalar_i64();
-                if amount != Some(p.amount) {
-                    return Err(err!("invoice {} is {:?} cents, the charge {}", p.cycle, amount, p.amount));
+                if row[2].as_i64() != Some(p.amount) {
+                    return Err(err!("invoice {} is {:?} cents, the charge {}", p.cycle, row[2].as_i64(), p.amount));
                 }
                 if row[0].as_str() == Some("paid") {
                     if row[1].as_str() != Some(p.charge_id.as_str()) {
@@ -269,21 +340,14 @@ impl Actor for Tenant {
                 reply(&save(a)?)
             }
             "payment_failed" => {
-                let Cycle { cycle } = serde_json::from_slice(&payload)?;
+                let c: Cycle = serde_json::from_slice(&payload)?;
                 let mut a = must_account()?;
-                storage::sql("UPDATE invoices SET status = 'failed' WHERE cycle = ? AND status = 'open'", params![cycle])?;
+                storage::sql("UPDATE invoices SET status = 'failed' WHERE cycle = ? AND status = 'open'", params![c.cycle])?;
                 if a.stage == "past_due" {
                     return reply(&summary(&a)?);
                 }
                 a.stage = "past_due".into();
-                reply(&save(a)?)
-            }
-            "suspend" => {
-                let mut a = must_account()?;
-                if a.stage == "suspended" {
-                    return reply(&summary(&a)?);
-                }
-                a.stage = "suspended".into();
+                a.closed = true;
                 reply(&save(a)?)
             }
             "finish" => {
@@ -292,6 +356,7 @@ impl Actor for Tenant {
                     return reply(&summary(&a)?);
                 }
                 a.billing_done = true;
+                a.closed = true;
                 reply(&save(a)?)
             }
             "summary" => reply(&summary(&must_account()?)?),
@@ -310,8 +375,8 @@ impl Actor for Tenant {
                 if let Some(r) = seen.rows.first() {
                     return Response::json(&json!({ "accepted": true, "duplicate": true, "period": r[0].as_i64() }));
                 }
-                if a.stage == "suspended" {
-                    return Ok(Response::new(402, "account suspended"));
+                if a.closed {
+                    return Ok(Response::new(402, format!("account {}: no usage is accepted", a.stage)));
                 }
                 if u.events <= 0 || u.events > 1_000_000 {
                     return Ok(Response::new(400, "events must be 1..1000000"));
@@ -327,7 +392,7 @@ impl Actor for Tenant {
                     return Ok(Response::new(404, "no such tenant"));
                 };
                 let invoices: Vec<Value> = storage::sql(
-                    "SELECT cycle, events, amount, status, charge_id, attempts, opened_at, paid_at FROM invoices ORDER BY cycle",
+                    "SELECT cycle, events, amount, status, charge_id, attempts, last_error, opened_at, paid_at FROM invoices ORDER BY cycle",
                     &[],
                 )?
                 .rows
@@ -335,7 +400,7 @@ impl Actor for Tenant {
                 .map(|r| {
                     json!({ "cycle": r[0].as_i64(), "events": r[1].as_i64(), "amount": r[2].as_i64(),
                             "status": r[3].as_str(), "charge_id": r[4].as_str(), "attempts": r[5].as_i64(),
-                            "opened_at": r[6].as_i64(), "paid_at": r[7].as_i64() })
+                            "last_error": r[6].as_str(), "opened_at": r[7].as_i64(), "paid_at": r[8].as_i64() })
                 })
                 .collect();
                 let periods: Vec<Value> = storage::sql(

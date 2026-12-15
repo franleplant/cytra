@@ -5,6 +5,7 @@
   "vars": {
     "PAYMENTS_URL": "http://127.0.0.1:9401",
     "EMAIL_URL": "http://127.0.0.1:9402",
+    "TELEMETRY_URL": "http://127.0.0.1:9403",
     "TRIAL_MS": "6000",
     "CARD_TIMEOUT_MS": "10000",
     "PERIOD_MS": "10000",

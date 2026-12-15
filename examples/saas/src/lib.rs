@@ -11,7 +11,7 @@
 //!   POST /api/signup                  {id, name, plan, email} -> starts billing/<id>
 //!   GET  /api/tenants/<id>            the tenant's account, invoices and usage
 //!   POST /api/tenants/<id>/usage      {id, events}: meter events (each usage id once)
-//!   POST /api/tenants/<id>/card       {pm}: store a card, send `card_added` to the workflow
+//!   POST /api/tenants/<id>/card       {pm}: store a card and wake the workflow; 410 once the trial ended without one
 //!   GET  /api/tenants/<id>/workflow   the workflow instance's status
 //!   GET  /api/admin/tenants           the directory
 //!   GET  /api/plans                   the price list
@@ -60,7 +60,7 @@ fn signup(req: &Request) -> Result<Response> {
     let params = json!({
         "id": s.id, "name": s.name, "plan": s.plan, "email": s.email,
         "trial_ms": var_num("TRIAL_MS", 6_000u64),
-        "card_timeout_ms": var_num("CARD_TIMEOUT_MS", 10_000u64),
+        "card_timeout_ms": var_num("CARD_TIMEOUT_MS", 10_000i64),
         "period_ms": var_num("PERIOD_MS", 10_000i64),
         "cycles": var_num("CYCLES", 3i64),
     });
@@ -82,15 +82,27 @@ fn add_card(id: &str, req: &Request) -> Result<Response> {
         Ok(i) => i,
         Err(_) => return Ok(Response::new(404, "no such tenant")),
     };
-    // The card is stored before the event is sent, so a workflow that sees
-    // the event finds the card on file. A retry repeats both; the tenant
-    // keeps one card and the workflow's single wait consumes one event.
-    let s: tenant::Summary = match actor("Tenant", id).call_json("add_card", &json!({ "pm": c.pm })) {
-        Ok(s) => s,
+    // The tenant decides whether the card is in time; the event only wakes
+    // the workflow early. A retry repeats both: the tenant keeps one card,
+    // and a repeated event is never consumed, as the workflow waits once.
+    #[derive(Deserialize)]
+    struct Added {
+        accepted: bool,
+        #[serde(default)]
+        reason: String,
+        summary: tenant::Summary,
+    }
+    let added: Added = match actor("Tenant", id).call_json("add_card", &json!({ "pm": c.pm })) {
+        Ok(a) => a,
         Err(e) if e.0.contains("not provisioned") => return Ok(Response::new(409, "not provisioned yet")),
         Err(e) => return Err(e),
     };
+    if !added.accepted {
+        return Ok(Response::json(&json!({ "accepted": false, "reason": added.reason }))?.with_status(410));
+    }
+    let s = added.summary;
     directory::project(&s)?;
+    billing::telemetry(&s);
     // A finished instance takes no events: the card is stored, and a retry
     // of a request whose event already arrived must succeed. A running one
     // gets the event; a repeated event is never consumed, as the workflow
@@ -105,7 +117,7 @@ fn add_card(id: &str, req: &Request) -> Result<Response> {
             }
         }
     }
-    Response::json(&s)
+    Response::json(&json!({ "accepted": true, "summary": s }))
 }
 
 fn workflow_status(id: &str) -> Result<Response> {
