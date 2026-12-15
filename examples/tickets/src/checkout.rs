@@ -82,7 +82,7 @@ pub fn hold_ms(p: &CheckoutParams) -> i64 {
 
 /// Payment details arriving in the hold's last seconds are refused: the
 /// charge and the confirm need that time.
-pub const PAY_MARGIN_MS: i64 = 4_000;
+pub const PAY_MARGIN_MS: i64 = 8_000;
 
 /// The `charge` step's result. Errors (5xx, 409 in progress, timeouts,
 /// refused connections) are not results: they fail the attempt and
