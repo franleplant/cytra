@@ -522,6 +522,7 @@ and refuses a store that ignores conditions.
 | `examples/chat-app` | a complete chat app with a web UI, plus a correctness and latency harness |
 | `examples/canvas` | a shared pixel canvas in 16 tile cells, with a fleet demo that kills nodes and proves the picture, logs, views and leaderboard agree |
 | `examples/queues-workflows` | a queue consumer and a workflow |
+| `examples/saas` | a subscription SaaS whose per-tenant billing is a workflow, with a fleet demo that kills nodes mid-charge and checks every invoice was charged exactly once against a mock payment provider's ledger |
 
 ## License
 
