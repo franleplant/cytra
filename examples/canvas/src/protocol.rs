@@ -30,7 +30,9 @@ pub enum ClientFrame {
 #[derive(Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerFrame<'a> {
-    Ok { v: i64 },
+    /// `h` is [pixel_hash] of the tile's pixels, so a client at the same
+    /// version can check it holds the same picture.
+    Ok { v: i64, h: u32 },
     Snap { v: i64, px: &'a [u32] },
     /// A committed paint; `v` is its seq, the tile's new version.
     Px { v: i64, cid: &'a str, by: &'a str, px: &'a [(u32, u32)] },
@@ -62,6 +64,11 @@ pub struct Credit {
     pub n: i64,
 }
 
+/// FNV-1a over the pixel values, the same in `canvas-client.js`.
+pub fn pixel_hash(px: &[u32]) -> u32 {
+    px.iter().fold(0x811c_9dc5u32, |h, &p| (h ^ p).wrapping_mul(0x0100_0193))
+}
+
 /// `x-y` with both in 0..GRID.
 pub fn parse_tile(name: &str) -> Option<(usize, usize)> {
     let (x, y) = name.split_once('-')?;
@@ -86,6 +93,12 @@ mod tests {
         assert_eq!(parse_tile("01-2"), None);
         assert_eq!(parse_tile("1-2-3"), None);
         assert_eq!(parse_tile(""), None);
+    }
+
+    #[test]
+    fn hash() {
+        assert_eq!(pixel_hash(&[]), 0x811c_9dc5);
+        assert_ne!(pixel_hash(&[1, 2]), pixel_hash(&[2, 1]));
     }
 
     #[test]

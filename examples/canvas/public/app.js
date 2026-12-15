@@ -30,7 +30,7 @@ for (const c of Object.values(tiles)) {
 window.canvas = { tiles, user }; // for automation and checks
 
 function status() {
-  const open = Object.values(tiles).filter((c) => c.open).length;
+  const open = Object.values(tiles).filter((c) => c.open && c.synced).length;
   const missing = GRID * GRID - open;
   $("status").textContent = missing ? `${missing} tile${missing > 1 ? "s" : ""} reconnecting…` : "live";
   $("status").className = `status ${missing ? "wait" : "live"}`;
@@ -98,9 +98,33 @@ const up = () => { last = null; };
 cur.addEventListener("pointerup", up);
 cur.addEventListener("pointercancel", up);
 
+// Pixels not stored yet, drawn as a ghost over the picture: half
+// transparent inside a dashed box, until the tile acknowledges them.
+const ghost = cur.getContext("2d");
+function drawGhost() {
+  const k = cur.width / SIZE;
+  ghost.clearRect(0, 0, cur.width, cur.height);
+  for (const c of Object.values(tiles)) {
+    const sets = [...[...c.pending.values()].map((p) => p.px), [...(stroke.get(c.tile) ?? [])]];
+    let x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1;
+    for (const px of sets)
+      for (const [i, col] of px) {
+        const x = c.x * TILE + (i % TILE), y = c.y * TILE + Math.floor(i / TILE);
+        ghost.fillStyle = `#${col.toString(16).padStart(6, "0")}88`;
+        ghost.fillRect(x * k, y * k, k, k);
+        x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+      }
+    if (x1 >= 0) {
+      ghost.setLineDash([6, 4]); ghost.strokeStyle = "#f5b83d"; ghost.lineWidth = 2;
+      ghost.strokeRect(x0 * k - 3, y0 * k - 3, (x1 - x0 + 1) * k + 6, (y1 - y0 + 1) * k + 6);
+    }
+  }
+}
+
 (function loop() {
   if (stroke.size) flush();
   if (dirty) { pic.putImageData(img, 0, 0); dirty = false; }
+  drawGhost();
   const n = Object.values(tiles).reduce((s, c) => s + c.pending.size, 0);
   const waiting = [...stroke.values()].reduce((s, m) => s + m.size, 0);
   $("pending").textContent = n || waiting ? `${n} paint${n === 1 ? "" : "s"} in flight${waiting ? ` · ${waiting} px queued` : ""}` : "";

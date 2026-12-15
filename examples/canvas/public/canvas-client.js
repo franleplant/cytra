@@ -16,7 +16,8 @@
 //   - monotonic: a tile's version never goes down, across reconnects;
 //   - no-dup:    no seq is applied twice;
 //   - one-seq:   a cid is acknowledged at one seq only;
-//   - same-view: a snapshot at the version the client holds has its pixels.
+//   - same-view: at the version the client holds, the tile has its pixels
+//                (a snapshot's pixels, or the hash in `ok`).
 
 export const TILE = 64;
 export const GRID = 4;
@@ -24,6 +25,13 @@ export const SIZE = TILE * GRID;
 const BACKOFF_MS = [250, 500, 1000, 2000, 5000];
 const IDLE_SYNC_MS = 10_000;
 const ACK_WAIT_MS = 8_000;
+
+/** FNV-1a over the pixel values, the same as the tile's `pixel_hash`. */
+export function pixelHash(px) {
+  let h = 0x811c9dc5;
+  for (const p of px) h = Math.imul(h ^ p, 0x01000193) >>> 0;
+  return h;
+}
 
 export class TileClient extends EventTarget {
   /**
@@ -119,6 +127,8 @@ export class TileClient extends EventTarget {
 
   /** Set pixels: [[index, 0xRRGGBB], ...] in tile coordinates. Returns the cid. */
   paint(px, cid = crypto.randomUUID()) {
+    if (!cid || cid.length > 64) throw new Error("cid must be 1-64 characters");
+    if (!px.length || px.length > 256) throw new Error("a paint sets 1-256 pixels");
     const prev = [...this.pending.keys()].at(-1);
     this.pending.set(cid, { px, sentAt: performance.now() });
     this.sentPx.set(cid, JSON.stringify(px));
@@ -133,13 +143,15 @@ export class TileClient extends EventTarget {
     this.#resendAll();
   }
 
-  /** One resync shortly, however many frames ask for it. */
+  /** One resync shortly, however many frames ask for it. The delay doubles
+   *  while resyncs confirm nothing, so a stuck head paint cannot storm. */
   #soon() {
     if (this.soonTimer) return;
+    this.soonDelay = Math.min((this.soonDelay ?? 50) * 2, 5000);
     this.soonTimer = setTimeout(() => {
       this.soonTimer = null;
       this.resync();
-    }, 100);
+    }, this.soonDelay);
   }
 
   /** Every pending paint, in order, each naming the one before it. */
@@ -190,6 +202,7 @@ export class TileClient extends EventTarget {
     if (p) {
       this.pending.delete(cid);
       this.acked.set(cid, seq);
+      this.soonDelay = 50;
       this.emit("confirmed", { cid, seq, ms: performance.now() - p.sentAt });
     }
   }
@@ -198,6 +211,7 @@ export class TileClient extends EventTarget {
     switch (f.t) {
       case "ok":
         if (f.v !== this.v) this.#violation("ok-mismatch", { got: f.v, had: this.v });
+        else if (f.h !== undefined && f.h !== pixelHash(this.px)) this.#violation("same-view", { v: f.v });
         this.synced = true;
         break;
       case "snap":
@@ -212,7 +226,7 @@ export class TileClient extends EventTarget {
         this.emit("change", { all: true });
         break;
       case "px":
-        if (this.pending.has(f.cid)) this.#confirm(f.cid, f.v);
+        if (this.pending.has(f.cid) || this.acked.has(f.cid)) this.#confirm(f.cid, f.v);
         // Before the snapshot answers, every earlier paint is in it.
         if (!this.synced) break;
         if (f.v <= this.v) {
@@ -235,6 +249,7 @@ export class TileClient extends EventTarget {
         break;
       case "retry":
         // An earlier paint of ours is not stored yet: resend in order.
+        if (!this.pending.has(f.cid)) break;
         this.retries++;
         this.#soon();
         break;

@@ -35,7 +35,7 @@ const PORT = Number(args.port ?? 9300);
 const DOOR_PORT = Number(args.door ?? 8100);
 const S3_PORT = Number(args.s3 ?? 9100);
 const PAINT_MS = Number(args["paint-ms"] ?? 60);   // pause between a painter's paints, per tile
-const INFLIGHT = Number(args.inflight ?? 3);       // a painter's unconfirmed paints per tile
+const INFLIGHT = Number(args.inflight ?? 1);       // a painter's unconfirmed paints per tile
 const VANDALS = Number(args.vandals ?? 4);
 const SPLASH_MS = Number(args["splash-ms"] ?? 350);
 const STATE = join(ROOT, `.rcell/canvas-demo-${Date.now().toString(36)}`);
@@ -124,6 +124,8 @@ const state = {
   board: null,
   verify: null,
   failover: null, // { node, at, tiles, done }: the last kill and when its tiles had new owners
+  kills: 0,
+  bots: { painters: 8, vandals: VANDALS },
 };
 const event = (text, kind = "info") => {
   state.events.push({ at: Date.now(), text, kind });
@@ -148,8 +150,10 @@ async function pollCells() {
           // (a restarted node getting its share back, or a lease that lapsed).
           const why = state.nodes[t.owner]?.up ? "handed over" : "taken over";
           t.move = { from: t.owner, to: node, epoch, at: Date.now() };
-          t.moves = (t.moves ?? 0) + 1;
-          event(`tile ${tile}: ${t.owner} → ${node}, epoch ${epoch} (${why})`, "move");
+          if (why === "taken over") t.failovers = (t.failovers ?? 0) + 1;
+          else t.rebalances = (t.rebalances ?? 0) + 1;
+          event(`tile ${tile}: ${t.owner} → ${node}, epoch ${epoch} (${why === "taken over" ? "owner dead" : "rebalance, no kill"})`, "move");
+          t.move.rebalance = why !== "taken over";
         }
         t.owner = node ?? t.owner;
         t.epoch = epoch;
@@ -157,6 +161,7 @@ async function pollCells() {
       const f = state.failover;
       if (f && !f.done && f.tiles.every((x) => state.tiles[x].owner !== f.node)) {
         f.done = Date.now();
+        state.failoverLog = [...(state.failoverLog ?? []), { node: f.node, tiles: f.tiles.length, s: (f.done - f.at) / 1000 }];
         event(`${f.tiles.length} tiles of node ${f.node} have new owners, ${((f.done - f.at) / 1000).toFixed(1)} s after the kill`, "good");
       }
     } catch {}
@@ -332,7 +337,7 @@ async function splashLoop(tiles) {
       }
     for (const [tile, px] of byTile) {
       const c = tiles[tile];
-      if (c.pending.size < 4) c.sent.add(c.paint(px));
+      if (c.pending.size < 1) c.sent.add(c.paint(px));
     }
     await sleep(SPLASH_MS * (0.5 + Math.random()));
   }
@@ -370,22 +375,42 @@ setInterval(() => {
 // While the chaos runs: every paint a client has seen acknowledged must be
 // in its tile's log, at the acknowledged seq, with the pixels and the
 // painter it was sent with. Logs only grow, so this holds at any moment.
-const audit = { checked: 0, missing: 0, wrong: 0, at: 0 };
+const audit = { checked: 0, missing: 0, wrong: 0, rolledBack: 0, at: 0 };
+let auditRound = 0;
 state.audit = audit;
 const seen = Object.fromEntries(TILES.map((t) => [t, { after: 0, ops: new Map() }])); // cid -> op
 async function auditLoop() {
   for (;;) {
     await sleep(2000);
     try {
-      for (const tile of TILES) {
+      // Each tile on its own: one whose owner is dead must not stall the rest.
+      let unreachable = 0;
+      // Every fifth round re-reads whole logs, so an op that changed under a
+      // seq already read (a lost write the new owner reused) shows up.
+      const full = ++auditRound % 5 === 0;
+      await Promise.all(TILES.map(async (tile) => {
         const s = seen[tile];
-        for (;;) {
-          const page = await viaDoor(`/api/tiles/${tile}/ops?after=${s.after}&limit=5000`);
-          for (const o of page.ops) s.ops.set(o.cid, o);
-          if (page.ops.length) s.after = page.ops.at(-1).seq;
-          if (!page.more) break;
+        try {
+          if (full) {
+            const all = await log(tile);
+            for (const o of all) {
+              const had = s.ops.get(o.cid);
+              if (had && had.seq !== o.seq) audit.rolledBack++;
+            }
+            const now = new Set(all.map((o) => o.cid));
+            for (const cid of s.ops.keys()) if (!now.has(cid)) audit.rolledBack++;
+          }
+          for (;;) {
+            const page = await viaDoor(`/api/tiles/${tile}/ops?after=${s.after}&limit=5000`, 3000);
+            if (page.v < s.after) audit.rolledBack++; // the log got shorter
+            for (const o of page.ops) s.ops.set(o.cid, o);
+            if (page.ops.length) s.after = page.ops.at(-1).seq;
+            if (!page.more) break;
+          }
+        } catch {
+          unreachable++;
         }
-      }
+      }));
       let checked = 0, missing = 0, wrong = 0;
       for (const c of clients) {
         const s = seen[c.tile];
@@ -397,8 +422,9 @@ async function auditLoop() {
           else if (o.by !== c.user || JSON.stringify(o.px) !== c.sentPx.get(cid)) wrong++;
         }
       }
+      if (audit.rolledBack) event(`audit: a log lost ops it had shown`, "bad");
       if (missing > audit.missing || wrong > audit.wrong) event(`audit: ${missing} acknowledged paints missing, ${wrong} wrong`, "bad");
-      Object.assign(audit, { checked, missing, wrong, at: Date.now() });
+      Object.assign(audit, { checked, missing, wrong, unreachable, at: Date.now() });
     } catch {}
   }
 }
@@ -410,8 +436,8 @@ pollBoard();
 
 // ----- verification ---------------------------------------------------------
 
-async function viaDoor(path) {
-  const r = await fetch(`${state.door}${path}`, { signal: AbortSignal.timeout(10_000) });
+async function viaDoor(path, ms = 10_000) {
+  const r = await fetch(`${state.door}${path}`, { signal: AbortSignal.timeout(ms) });
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
   return r.json();
 }
@@ -436,24 +462,41 @@ async function until(cond, ms) {
 async function verify() {
   const timeouts = [];
   const wait = async (what, cond, ms) => { if (!(await until(cond, ms))) timeouts.push(what); };
+  state.human = null;
   state.verify = { running: true, step: "vandals stopped; painters finishing the picture" };
   state.vandals = false;
   state.painting = true;
   event("verify: vandals stopped, painters finishing", "info");
-  await wait("painters finishing", () => painters.every((c) => c.synced && !c.pending.size && !wrong(c).length), 120_000);
-  state.painting = false;
-  await wait("pending paints", () => clients.every((c) => !c.pending.size), 30_000);
-
-  // Read every tile once nothing paints, with its log and snapshot agreeing.
-  state.verify.step = `reading ${TILES.length} logs and snapshots`;
-  const truth = new Map();
-  for (const tile of TILES) {
-    for (let i = 0; i < 10; i++) {
-      const ops = await log(tile), snap = await viaDoor(`/api/tiles/${tile}/snapshot`);
-      if (ops.length === snap.v || i === 9) { truth.set(tile, { ops, snap }); break; }
+  // Read a tile's log and snapshot, retrying while it has no owner, until
+  // they agree (a person may still be painting through the door).
+  const read = async (tile) => {
+    const end = Date.now() + 30_000;
+    for (;;) {
+      try {
+        const ops = await log(tile), snap = await viaDoor(`/api/tiles/${tile}/snapshot`);
+        if (ops.length === snap.v || Date.now() > end) return { ops, snap };
+      } catch (e) {
+        if (Date.now() > end) throw e;
+      }
       await sleep(300);
     }
+  };
+  // Painters stay on until the stored picture itself is right with nothing
+  // in flight: a late vandal paint, or one whose frame died, gets repaired.
+  const truth = new Map();
+  const end = Date.now() + 150_000;
+  for (;;) {
+    await until(() => painters.every((c) => c.synced && !c.pending.size && !wrong(c).length), 20_000);
+    await until(() => clients.every((c) => !c.pending.size), 15_000);
+    state.verify.step = `reading ${TILES.length} logs and snapshots`;
+    for (const tile of TILES) truth.set(tile, await read(tile));
+    const settled = clients.every((c) => !c.pending.size) &&
+      painters.every((c) => truth.get(c.tile).snap.px.every((p, i) => p === c.goal[i]));
+    if (settled) break;
+    if (Date.now() > end) { timeouts.push("picture settling"); break; }
+    state.verify.step = "a late paint landed; painters repairing";
   }
+  state.painting = false;
   // No forced resync: the clients' own repair (gap fill, idle sync) must
   // bring every view to the stored version.
   state.verify.step = "waiting for every client to catch up on its own";
@@ -462,7 +505,7 @@ async function verify() {
 
   state.verify.step = "checking logs, acknowledgements and views";
   const r = { tiles: TILES.length, paints: 0, pixels: 0, botPaints: 0, confirmed: 0, lost: 0, wrong: 0, duplicated: 0,
-    unknown: 0, rejected: 0, replay: 0, off: 0, divergent: 0, stuck: 0, pending: 0, others: 0, board: "" };
+    unknown: 0, rejected: 0, reordered: 0, replay: 0, off: 0, divergent: 0, stuck: 0, pending: 0, others: 0, board: "" };
   const ours = new Set(clients.flatMap((c) => [...c.sent]));
   const rejected = new Set(clients.flatMap((c) => [...c.rejected]));
   r.rejected = rejected.size;
@@ -487,6 +530,14 @@ async function verify() {
       if (acked.get(o.cid) !== o.seq) r.duplicated++;
     }
     for (const c of clients.filter((c) => c.tile === tile)) {
+      // Each client's paints were stored in the order it sent them.
+      let last = 0;
+      for (const cid of c.sent) {
+        const seq = c.acked.get(cid);
+        if (seq === undefined) continue;
+        if (seq <= last) r.reordered++;
+        last = seq;
+      }
       r.confirmed += c.acked.size;
       r.pending += c.pending.size;
       for (const [cid, seq] of c.acked) {
@@ -522,12 +573,14 @@ async function verify() {
     views: clients.length, violations: s.violations, gaps: s.gaps, reconnects: s.reconnects,
     resends: clients.reduce((n, c) => n + c.resends, 0), acks: clients.reduce((n, c) => n + c.acks, 0),
     retries: clients.reduce((n, c) => n + c.retries, 0), snaps: clients.reduce((n, c) => n + c.snaps, 0),
-    kills: state.events.filter((e) => e.text.startsWith("kill -9")).length,
-    moves: Object.values(state.tiles).reduce((n, t) => n + (t.moves ?? 0), 0),
+    kills: state.kills,
+    failovers: Object.values(state.tiles).reduce((n, t) => n + (t.failovers ?? 0), 0),
+    rebalances: Object.values(state.tiles).reduce((n, t) => n + (t.rebalances ?? 0), 0),
+    painters: perUser.size,
     audit: { ...audit }, timeouts,
   });
-  r.ok = !r.lost && !r.wrong && !r.duplicated && !r.unknown && !r.rejected && !r.replay && !r.off && !r.divergent &&
-    !r.stuck && !r.pending && !r.violations && r.boardOk && !audit.missing && !audit.wrong && !timeouts.length;
+  r.ok = !r.lost && !r.wrong && !r.reordered && !r.duplicated && !r.unknown && !r.rejected && !r.replay && !r.off && !r.divergent &&
+    !r.stuck && !r.pending && !r.violations && r.boardOk && !audit.missing && !audit.wrong && !audit.rolledBack && !timeouts.length;
   state.verify = r;
   event(r.ok
     ? `verified: ${r.botPaints} bot paints, all acknowledged ones in the logs, ${r.views} connections agree, leaderboard = logs`
@@ -566,6 +619,8 @@ createServer(async (req, res) => {
       if (!node) break;
       node.proc.kill("SIGKILL");
       state.nodes[node.id].killed = true;
+      state.kills++;
+      state.nodes[node.id].started = false;
       state.failover = {
         node: node.id, at: Date.now(), done: null,
         tiles: TILES.filter((t) => state.tiles[t].owner === node.id),
@@ -576,9 +631,24 @@ createServer(async (req, res) => {
       if (!node) break;
       startNode(node);
       state.nodes[node.id].killed = false;
+      state.nodes[node.id].started = true;
       event(`node ${node.id} started`, "good");
       return json({ ok: true });
-    case "/verify": return json(await verify());
+    case "/verify":
+      try {
+        return json(await verify());
+      } catch (e) {
+        state.verify = { ok: false, error: String(e) };
+        event(`verification could not finish: ${e}`, "bad");
+        return json(state.verify);
+      }
+    case "/human": {
+      // A browser's own check of its view, posted by the recording script.
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      state.human = JSON.parse(body);
+      return json({ ok: true });
+    }
   }
   res.writeHead(404).end();
 }).listen(PORT, "127.0.0.1", () => console.log(`dashboard on http://127.0.0.1:${PORT}`));

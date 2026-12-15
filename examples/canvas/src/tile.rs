@@ -69,7 +69,8 @@ impl Tile {
 
     fn paint(&mut self, ws: &WebSocket, cid: String, prev: Option<String>, px: Vec<(u32, u32)>) -> Result<()> {
         if cid.is_empty() || cid.len() > MAX_CID {
-            return Self::reply(ws, &ServerFrame::Error { cid: None, message: format!("cid must be 1-{MAX_CID} bytes") });
+            let head: String = cid.chars().take(MAX_CID).collect();
+            return Self::reply(ws, &ServerFrame::Error { cid: Some(&head), message: format!("cid must be 1-{MAX_CID} bytes") });
         }
         let refuse = |message: String| Self::reply(ws, &ServerFrame::Error { cid: Some(&cid), message });
         if px.is_empty() || px.len() > MAX_PAINT {
@@ -207,7 +208,7 @@ impl Actor for Tile {
             Ok(ClientFrame::Sync { v }) => {
                 let current = Self::version()?;
                 if v == current {
-                    Self::reply(&ws, &ServerFrame::Ok { v: current })
+                    Self::reply(&ws, &ServerFrame::Ok { v: current, h: pixel_hash(&Self::pixels()?) })
                 } else {
                     Self::reply(&ws, &ServerFrame::Snap { v: current, px: &Self::pixels()? })
                 }
