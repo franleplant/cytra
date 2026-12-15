@@ -10,8 +10,8 @@
 //!   GET  /api/venue                    the sections: rows, seats per row, price
 //!   *    /api/sections/<id>/<rest>     forwarded to Section:<id> as /<rest>
 //!   POST /api/checkout                 {order, buyer, section, seats, hold_ms?} -> hold, then start the saga
-//!   POST /api/orders/<order>/pay       {card} -> the saga's `pay` event
-//!   GET  /api/orders/<order>           the saga's status and result
+//!   POST /api/orders/<section>/<order>/pay  {card} -> the saga's `pay` event
+//!   GET  /api/orders/<section>/<order>      the saga's status and result
 //!   GET  /api/tickets                  every issued ticket
 //!
 //! Everything else is a static asset. There is no authentication: a buyer
@@ -20,7 +20,7 @@ mod checkout;
 mod protocol;
 mod section;
 
-use checkout::CheckoutParams;
+use checkout::{order_key, CheckoutParams};
 use protocol::*;
 use cytra_sdk::prelude::*;
 use serde_json::json;
@@ -47,58 +47,63 @@ fn start_checkout(req: &Request) -> Result<Response> {
     if p.seats.is_empty() || p.seats.len() > MAX_SEATS || p.seats.iter().any(|&s| s >= def.seats()) {
         return bad("1-4 seats of the section");
     }
+    let key = order_key(&p.section, &p.order);
     let hold = HoldReq { order: p.order.clone(), buyer: p.buyer.clone(), seats: p.seats.clone(), ttl_ms: checkout::hold_ms(&p) };
     let held: HoldResult = actor("Section", p.section.clone()).call_json("hold", &hold)?;
     let (expires_ms, amount) = match held {
         HoldResult::Held { expires_ms, amount } => (expires_ms, amount),
         HoldResult::Taken { seats } => {
-            return Ok(Response::json(&json!({ "order": p.order, "taken": seats }))?.with_status(409));
+            return Ok(Response::json(&json!({ "order": p.order, "key": key, "taken": seats }))?.with_status(409));
         }
         // A repeat of an order that already finished its hold.
-        other => return Response::json(&json!({ "order": p.order, "hold": other })),
+        other => return Response::json(&json!({ "order": p.order, "key": key, "hold": other })),
     };
     // The hold commits before this call leaves (an output point). If the
     // worker dies here, nobody starts the saga and the alarm frees the seats.
     let flow = Workflow::new("CHECKOUT");
-    if let Err(e) = flow.create(Some(&p.order), &p) {
-        if flow.get(&p.order).is_err() {
+    if let Err(e) = flow.create(Some(&key), &p) {
+        if instance(&key)?.is_none() {
             return Err(e);
         }
     }
-    Ok(Response::json(&json!({ "order": p.order, "expires_ms": expires_ms, "amount": amount }))?.with_status(202))
+    let pay_by = expires_ms - checkout::PAY_MARGIN_MS;
+    Ok(Response::json(&json!({ "order": p.order, "key": key, "expires_ms": expires_ms, "pay_by_ms": pay_by, "amount": amount }))?
+        .with_status(202))
+}
+
+/// The saga of `key`: None when it does not exist. Any other error (an
+/// owner failing over, say) is an error, answered 5xx, so clients retry.
+fn instance(key: &str) -> Result<Option<WorkflowInstance>> {
+    match Workflow::new("CHECKOUT").get(key) {
+        Ok(i) => Ok(Some(i)),
+        Err(e) if e.0.contains("not found") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn order_path(section_id: &str, order: &str) -> Option<String> {
+    (section(section_id).is_some() && valid_name(order)).then(|| order_key(section_id, order))
 }
 
 /// The buyer's payment details: the `pay` event the saga waits for. A
 /// repeat sends a second event, which no wait consumes.
-fn pay(id: &str, req: &Request) -> Result<Response> {
-    if !valid_name(id) {
-        return bad("bad order id");
-    }
+fn pay(key: &str, req: &Request) -> Result<Response> {
     let Ok(p) = req.json::<checkout::Pay>() else { return bad("body: {card}") };
-    match Workflow::new("CHECKOUT").get(id) {
-        Ok(inst) => match inst.send_event("pay", &p) {
-            Ok(()) => Ok(Response::json(&json!({ "order": id, "sent": true }))?.with_status(202)),
-            // The saga already finished (its hold ran out, say): too late.
-            Err(e) if inst.status().map(|s| s.status == WorkflowStatus::Complete).unwrap_or(false) => {
-                Ok(Response::json(&json!({ "order": id, "sent": false, "error": e.0 }))?.with_status(409))
-            }
-            Err(e) => Err(e),
-        },
-        Err(e) => Ok(Response::new(404, e.0)),
+    let Some(inst) = instance(key)? else { return Ok(Response::new(404, "no such order")) };
+    match inst.send_event("pay", &p) {
+        Ok(()) => Ok(Response::json(&json!({ "key": key, "sent": true }))?.with_status(202)),
+        // The saga already finished (its hold ran out, say): too late.
+        Err(e) if inst.status()?.status == WorkflowStatus::Complete => {
+            Ok(Response::json(&json!({ "key": key, "sent": false, "error": e.0 }))?.with_status(409))
+        }
+        Err(e) => Err(e),
     }
 }
 
-fn order_status(id: &str) -> Result<Response> {
-    if !valid_name(id) {
-        return bad("bad order id");
-    }
-    match Workflow::new("CHECKOUT").get(id) {
-        Ok(inst) => {
-            let s = inst.status()?;
-            Response::json(&json!({ "order": id, "status": s.status.as_str(), "output": s.output, "error": s.error }))
-        }
-        Err(e) => Ok(Response::new(404, e.0)),
-    }
+fn order_status(key: &str) -> Result<Response> {
+    let Some(inst) = instance(key)? else { return Ok(Response::new(404, "no such order")) };
+    let s = inst.status()?;
+    Response::json(&json!({ "key": key, "status": s.status.as_str(), "output": s.output, "error": s.error }))
 }
 
 fn tickets() -> Result<Response> {
@@ -118,8 +123,14 @@ impl Worker for App {
             ("GET", ["api", "venue"]) => Response::json(&json!({ "name": "Orbit Hall", "sections": VENUE })),
             (_, ["api", "sections", id, rest @ ..]) if section(id).is_some() => forward(actor("Section", *id), req.clone(), rest),
             ("POST", ["api", "checkout"]) => start_checkout(&req),
-            ("GET", ["api", "orders", id]) => order_status(id),
-            ("POST", ["api", "orders", id, "pay"]) => pay(id, &req),
+            ("GET", ["api", "orders", s, o]) => match order_path(s, o) {
+                Some(key) => order_status(&key),
+                None => bad("no such section or order id"),
+            },
+            ("POST", ["api", "orders", s, o, "pay"]) => match order_path(s, o) {
+                Some(key) => pay(&key, &req),
+                None => bad("no such section or order id"),
+            },
             ("GET", ["api", "tickets"]) => tickets(),
             (_, ["api", ..]) => Ok(Response::new(404, "no such API route")),
             _ => Assets::new("ASSETS").fetch(req),
