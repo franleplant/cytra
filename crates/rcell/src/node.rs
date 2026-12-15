@@ -126,6 +126,12 @@ pub struct Node {
     peers: RwLock<Vec<(rcell_logic::placement::NodeLoad, String)>>,
     app: RwLock<Option<Arc<LoadedApp>>>,
     cells: Mutex<HashMap<Scope, CellHandle>>,
+    /// Where cells owned elsewhere were last served: a routing hint, so a
+    /// dispatch goes straight to the owner instead of activating locally
+    /// (which reads own.json and the owner's lease) to find it. Only a
+    /// hint: the peer serves the event only if it owns the cell (else it
+    /// answers NotOwner and the dispatch takes the ordinary path).
+    owner_hints: Mutex<HashMap<Scope, String>>,
     next_gen: AtomicU64,
     fenced: AtomicBool,
     lease_expires: AtomicI64,
@@ -229,6 +235,7 @@ impl Node {
             seen_nonces: Mutex::new((HashMap::new(), 0)),
             app: RwLock::new(None),
             cells: Mutex::new(HashMap::new()),
+            owner_hints: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
             fenced: AtomicBool::new(false),
             lease_expires: AtomicI64::new(lease.expires_ms),
@@ -375,11 +382,31 @@ impl Node {
                     scope.display()
                 );
             }
+            // A cell owned elsewhere goes to where it was last served.
+            if attempt == 1 {
+                if let Some(addr) = self.owner_hint(&scope) {
+                    match self.forward(&addr, &scope, &event, &chain, body.clone()).await {
+                        Ok((PeerOutcome::Done { reply }, s)) => return Ok((reply, s)),
+                        Ok((PeerOutcome::Failed { message }, _)) => bail!("{message}"),
+                        Ok((PeerOutcome::NotOwner, _)) | Err(ForwardError::BeforeSend(_)) => {
+                            self.forget_owner_hint(&scope, &addr);
+                        }
+                        // The owner may have run the handler; never replay it.
+                        Err(ForwardError::AfterSend(e)) => {
+                            self.forget_owner_hint(&scope, &addr);
+                            bail!("lost the connection to the owner of {}: {e:#}", scope.display())
+                        }
+                    }
+                }
+            }
             // A cell nobody owns is activated where placement puts it.
             if attempt == 1 && !chain.contains(&key) {
                 if let Some(addr) = self.placement_target(&scope).await {
                     match self.forward(&addr, &scope, &event, &chain, body.clone()).await {
-                        Ok((PeerOutcome::Done { reply }, s)) => return Ok((reply, s)),
+                        Ok((PeerOutcome::Done { reply }, s)) => {
+                            self.set_owner_hint(&scope, &addr);
+                            return Ok((reply, s));
+                        }
                         Ok((PeerOutcome::Failed { message }, _)) => bail!("{message}"),
                         Ok((PeerOutcome::NotOwner, _)) | Err(ForwardError::BeforeSend(_)) => {}
                         Err(ForwardError::AfterSend(e)) => {
@@ -393,7 +420,10 @@ impl Node {
                 CellOutcome::Failed(m) => bail!("{m}"),
                 CellOutcome::Retry => continue,
                 CellOutcome::Remote { addr } => match self.forward(&addr, &scope, &event, &chain, body.clone()).await {
-                    Ok((PeerOutcome::Done { reply }, s)) => return Ok((reply, s)),
+                    Ok((PeerOutcome::Done { reply }, s)) => {
+                        self.set_owner_hint(&scope, &addr);
+                        return Ok((reply, s));
+                    }
                     Ok((PeerOutcome::Failed { message }, _)) => bail!("{message}"),
                     Ok((PeerOutcome::NotOwner, _)) => continue,
                     Err(ForwardError::BeforeSend(e)) => {
@@ -636,6 +666,29 @@ impl Node {
     }
 
     /// Where an unowned cell should activate, when that is another node.
+    /// The peer that last served `scope`, unless the cell is resident here.
+    fn owner_hint(&self, scope: &Scope) -> Option<String> {
+        if self.cells.lock().unwrap().contains_key(scope) {
+            return None;
+        }
+        self.owner_hints.lock().unwrap().get(scope).cloned()
+    }
+
+    fn set_owner_hint(&self, scope: &Scope, addr: &str) {
+        let mut h = self.owner_hints.lock().unwrap();
+        if h.len() >= MAX_OWNER_HINTS && !h.contains_key(scope) {
+            h.clear();
+        }
+        h.insert(scope.clone(), addr.to_string());
+    }
+
+    fn forget_owner_hint(&self, scope: &Scope, addr: &str) {
+        let mut h = self.owner_hints.lock().unwrap();
+        if h.get(scope).is_some_and(|a| a == addr) {
+            h.remove(scope);
+        }
+    }
+
     async fn placement_target(&self, scope: &Scope) -> Option<String> {
         if self.cells.lock().unwrap().contains_key(scope) {
             return None;
@@ -929,6 +982,9 @@ pub fn lease_key(node_id: &str) -> String {
 
 /// A cell's channel capacity; senders wait when it is full (backpressure).
 pub(crate) const CELL_QUEUE: usize = 1024;
+
+/// Most owner hints a node keeps (the map is cleared when full).
+const MAX_OWNER_HINTS: usize = 100_000;
 
 pub(crate) fn cell_channel() -> (mpsc::Sender<CellMsg>, mpsc::Receiver<CellMsg>) {
     mpsc::channel(CELL_QUEUE)
