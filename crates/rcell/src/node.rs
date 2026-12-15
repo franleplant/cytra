@@ -129,8 +129,11 @@ pub struct Node {
     /// Where cells owned elsewhere were last served: a routing hint, so a
     /// dispatch goes straight to the owner instead of activating locally
     /// (which reads own.json and the owner's lease) to find it. Only a
-    /// hint: the peer serves the event only if it owns the cell (else it
-    /// answers NotOwner and the dispatch takes the ordinary path).
+    /// hint: the forward asks the peer to serve the event only if the cell
+    /// is already active there (`PeerDispatch::active_only`); otherwise the
+    /// peer answers NotOwner without activating anything, and the dispatch
+    /// takes the ordinary path. Dispatches with a streamed body skip hints,
+    /// since a refused forward may already have consumed the body.
     owner_hints: Mutex<HashMap<Scope, String>>,
     next_gen: AtomicU64,
     fenced: AtomicBool,
@@ -383,9 +386,9 @@ impl Node {
                 );
             }
             // A cell owned elsewhere goes to where it was last served.
-            if attempt == 1 {
+            if attempt == 1 && body.is_none() {
                 if let Some(addr) = self.owner_hint(&scope) {
-                    match self.forward(&addr, &scope, &event, &chain, body.clone()).await {
+                    match self.forward(&addr, &scope, &event, &chain, None, true).await {
                         Ok((PeerOutcome::Done { reply }, s)) => return Ok((reply, s)),
                         Ok((PeerOutcome::Failed { message }, _)) => bail!("{message}"),
                         Ok((PeerOutcome::NotOwner, _)) | Err(ForwardError::BeforeSend(_)) => {
@@ -402,13 +405,21 @@ impl Node {
             // A cell nobody owns is activated where placement puts it.
             if attempt == 1 && !chain.contains(&key) {
                 if let Some(addr) = self.placement_target(&scope).await {
-                    match self.forward(&addr, &scope, &event, &chain, body.clone()).await {
+                    match self.forward(&addr, &scope, &event, &chain, body.clone(), false).await {
                         Ok((PeerOutcome::Done { reply }, s)) => {
                             self.set_owner_hint(&scope, &addr);
                             return Ok((reply, s));
                         }
                         Ok((PeerOutcome::Failed { message }, _)) => bail!("{message}"),
-                        Ok((PeerOutcome::NotOwner, _)) | Err(ForwardError::BeforeSend(_)) => {}
+                        Ok((PeerOutcome::NotOwner, _)) | Err(ForwardError::BeforeSend(_)) => {
+                            // The refused forward may have consumed the body.
+                            if body.as_ref().is_some_and(|b| b.is_taken()) {
+                                bail!(
+                                    "the owner of {} changed while a streamed request body was in flight; not retried",
+                                    scope.display()
+                                );
+                            }
+                        }
                         Err(ForwardError::AfterSend(e)) => {
                             bail!("lost the connection to the placement target of {}: {e:#}", scope.display())
                         }
@@ -419,7 +430,7 @@ impl Node {
                 CellOutcome::Done(r, s) => return Ok((r, s)),
                 CellOutcome::Failed(m) => bail!("{m}"),
                 CellOutcome::Retry => continue,
-                CellOutcome::Remote { addr } => match self.forward(&addr, &scope, &event, &chain, body.clone()).await {
+                CellOutcome::Remote { addr } => match self.forward(&addr, &scope, &event, &chain, body.clone(), false).await {
                     Ok((PeerOutcome::Done { reply }, s)) => {
                         self.set_owner_hint(&scope, &addr);
                         return Ok((reply, s));
@@ -493,6 +504,11 @@ impl Node {
         if let Err(e) = self.check_live() {
             return (PeerOutcome::Failed { message: e.to_string() }, None);
         }
+        // A hinted dispatch never activates a cell here: that would undo a
+        // shed, rebalance or release, or repopulate a draining node.
+        if d.active_only && !self.cells.lock().unwrap().contains_key(&d.scope) {
+            return (PeerOutcome::NotOwner, None);
+        }
         for _ in 0..5 {
             if body.as_ref().is_some_and(|b| b.is_taken()) {
                 break;
@@ -518,12 +534,14 @@ impl Node {
         event: &Event,
         chain: &[String],
         body: Option<SharedBody>,
+        active_only: bool,
     ) -> Result<(PeerOutcome, Option<BodyStream>), ForwardError> {
         let head = serde_json::to_vec(&PeerDispatch {
             scope: scope.clone(),
             event: event.clone(),
             chain: chain.to_vec(),
             stream: body.is_some(),
+            active_only,
         })
         .map_err(|e| ForwardError::BeforeSend(e.into()))?;
         let signed = self.signed(addr, "/peer/dispatch", &head);
