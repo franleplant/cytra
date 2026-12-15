@@ -39,8 +39,8 @@ queue tiles / tiles-retry ──▶ worker.queue on any node:
     survives a failover)
     about once a second while they render. A claimed tile is lost when its
     consumer has been silent for 2.5 s and so has its node: no beat from
-    any of its consumers on any job, or nothing from it in this job while
-    the job hears other nodes. Either way the node is gone, not the job's
+    any of its consumers on any job for 2.5 s, or nothing from it in this
+    job for 4 s while the job hears other nodes. Either way the node is gone, not the job's
     cell slow. A tile whose node
     still beats waits 8 s: on a loaded machine a job's cell can miss a live
     consumer for a few seconds (say, while the cell fails over), and such a

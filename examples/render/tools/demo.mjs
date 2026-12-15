@@ -298,7 +298,9 @@ function track(id, listing) {
     landed(job, t);
   });
   const why = {
-    "node-silent": (n) => `node ${n} stopped beating, presumed dead`,
+    "node-silent": (n) => state.nodes[n]?.up
+      ? `node ${n} went silent, but ${n} is up: a false alarm on a loaded machine; its render may still finish, and the later result is dropped`
+      : `node ${n} went silent, it is down`,
     silent: (n) => `no progress from node ${n} for 8 s; ${state.nodes[n]?.up ? `${n} is up, so its render may still finish, and the later result is dropped` : `${n} is down`}`,
     unclaimed: () => "its message was never claimed",
   };

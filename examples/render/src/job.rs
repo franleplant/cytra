@@ -181,7 +181,9 @@ impl Job {
         .collect();
         let quiet_here = |node: &str| -> bool {
             let others = heard.iter().any(|(n, at)| n != node && !n.is_empty() && now - at < r.dead_ms / 2);
-            others && heard.get(node).is_none_or(|at| now - at > r.dead_ms)
+            // Longer than the beat threshold: a loaded node's consumers can
+            // be slow to reach this cell while it still beats elsewhere.
+            others && heard.get(node).is_none_or(|at| now - at > r.dead_ms * 8 / 5)
         };
         for (&i, (kind, node, _, _, at)) in &latest {
             let age = now - at;
