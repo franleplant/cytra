@@ -163,8 +163,8 @@ says it held nothing.
 `/scenario` runs the storm; when a third of the tenants have signed up it
 kills b mid-charge, and restarts it 12 s later. Then it arms the lookup
 case: the provider's next charge is made, its answer lost, and the provider
-goes down for 20 s, longer than the charge step's retries, so only a lookup
-by key settles that invoice. When 90% have signed up, plus 4 s, it kills c
+goes down until the workflow, out of retries, has tried to look the key up
+(plus 3 s), so only a lookup by key settles that invoice. When 90% have signed up, plus 4 s, it kills c
 mid-charge and restarts it 12 s later; 10 s after the last signup it
 verifies.
 

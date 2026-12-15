@@ -65,7 +65,8 @@ function service({ name, port, rates, latency, route, execute, validate, decline
   const records = new Map(); // key -> { hash, http, body, requests: [...] }
   const stats = { inflight: 0, outage: 0, lookups: 0, requests: 0, dropped: 0, failed: 0, declined: 0, lost: 0, slow: 0, replayed: 0, conflicts: 0, executed: 0, invalid: 0 };
   let armed = null; // { pid, resolve }
-  let armedOutage = null; // { secs, resolve }: lose the next success's answer, then go down
+  let armedOutage = null; // { resolve }: lose the next success's answer, then go down
+  const refusedLookups = new Map(); // key -> times a lookup for it was refused by an outage
   const inflight = new Set();
   const watched = new Map(); // key -> { pid, at }: charges held while their sender was killed
   const server = createServer(async (req, res) => {
@@ -78,6 +79,8 @@ function service({ name, port, rates, latency, route, execute, validate, decline
     // An outage: every connection is closed before anything is executed.
     if (rates.down && url.pathname === route) {
       stats.outage++;
+      const k = req.method === "GET" && url.searchParams.get("key");
+      if (k) refusedLookups.set(k, [...(refusedLookups.get(k) ?? []), Date.now()]);
       return req.socket.destroy();
     }
     if (req.method === "GET" && url.pathname === route) {
@@ -170,12 +173,11 @@ function service({ name, port, rates, latency, route, execute, validate, decline
     stats.executed++;
     // The harness's lookup case: this answer is lost, then an outage.
     if (armedOutage) {
-      const { secs, resolve } = armedOutage;
+      const { resolve } = armedOutage;
       armedOutage = null;
       stats.lost++;
-      rates.down = true;
-      setTimeout(() => (rates.down = false), secs * 1000);
-      resolve({ key, record: result, until: Date.now() + secs * 1000 });
+      rates.down = true; // the harness ends the outage
+      resolve({ key, record: result });
       return res.socket.destroy();
     }
     if (roll < (t += rates.lost)) {
@@ -196,10 +198,10 @@ function service({ name, port, rates, latency, route, execute, validate, decline
     watched: Object.fromEntries(watched),
   });
   const armKill = (pid) => new Promise((resolve) => (armed = { pid, resolve }));
-  const armLostThenOutage = (secs) => new Promise((resolve) => (armedOutage = { secs, resolve }));
+  const armLostThenOutage = () => new Promise((resolve) => (armedOutage = { resolve }));
   const disarm = () => (armed = null);
   server.listen(port, "127.0.0.1");
-  return { server, stats, rates, records, watched, ledger, armKill, armLostThenOutage, disarm, url: `http://127.0.0.1:${port}` };
+  return { server, stats, rates, records, watched, refusedLookups, ledger, armKill, armLostThenOutage, disarm, url: `http://127.0.0.1:${port}` };
 }
 
 /// The payment provider: `POST /v1/charges` {customer, amount, currency,

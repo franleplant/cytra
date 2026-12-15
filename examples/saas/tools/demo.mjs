@@ -339,7 +339,7 @@ function ledgerAudit() {
   const lc = state.lookup;
   if (lc && !lc.recoveredAt) {
     const r = payments.records.get(lc.key);
-    const after = (r?.lookups ?? []).find((t) => t >= lc.until);
+    const after = lc.until && (r?.lookups ?? []).find((t) => t >= lc.until);
     if (after) {
       lc.recoveredAt = after;
       event(`${lc.tenant}: after the outage the workflow looked up ${lc.key} and found ${lc.charge}, ${((after - lc.at) / 1000).toFixed(1)} s after its answer was lost`, "good");
@@ -792,7 +792,7 @@ async function verify() {
     [!r.directoryMismatch && r.mrr === r.mrrExpected, `directory agrees with ${r.tenants - r.directoryMismatch}/${r.tenants} tenants`,
       `MRR ${usd(r.mrr)} = active tenants' plan prices ${usd(r.mrrExpected)}`],
     [!r.wrongCard, `every charge used the card pinned to its attempt · ${r.cardChanges} cards replaced mid-billing`, `${r.wrongCard} charges on another card`],
-    [!r.lookupCase || r.lookupCase.ok, r.lookupCase ? `a charge whose answer was lost before a 20 s outage was found by lookup: ${r.lookupCase.charge}, charged once` : "no lookup case in this run",
+    [!r.lookupCase || r.lookupCase.ok, r.lookupCase ? `a charge whose answer was lost before a ${r.lookupCase?.outageS?.toFixed(0)} s outage was found by lookup: ${r.lookupCase.charge}, charged once` : "no lookup case in this run",
       r.lookupCase ? `${r.lookupCase.invoice}: ${r.lookupCase.charges} charge, invoice ${r.lookupCase.invoice_status}${r.lookupCase.recoveredAt ? `, found ${((r.lookupCase.recoveredAt - r.lookupCase.at) / 1000).toFixed(1)} s after the answer was lost` : ""}` : ""],
     [r.held > 0 && r.heldOk === r.held, `${r.heldOk}/${r.held} charges held at a kill were retried from a live node and answered from the record`,
       r.heldDetail.map((h) => `${h.charge} (${h.invoice}): ${h.killed} killed, retried by ${h.retriedBy ?? "nobody"}${h.s ? ` after ${h.s.toFixed(1)} s` : ""}, ${h.charges} charge`).join(" · ")],
@@ -817,9 +817,21 @@ async function scenario() {
   start(node("b"));
   // A charge whose answer is lost, then a provider outage longer than the
   // charge step's retries: only a lookup by key can settle it.
-  const lc = await payments.armLostThenOutage(20);
-  state.lookup = { key: lc.key, tenant: lc.record.customer, invoice: lc.record.invoice, charge: lc.record.id, at: Date.now(), until: lc.until };
-  event(`${lc.record.customer}: the provider made ${lc.record.id}, the answer was lost, and the provider is down for 20 s`, "bad");
+  const lc = await payments.armLostThenOutage();
+  state.lookup = { key: lc.key, tenant: lc.record.customer, invoice: lc.record.invoice, charge: lc.record.id, at: Date.now(), until: null };
+  // The outage lasts until the workflow, out of retries, has tried to look
+  // the key up (and been refused), plus 3 s: so the case always reaches the
+  // lookup, however slow the machine.
+  (async () => {
+    const end = Date.now() + 180_000;
+    while (!payments.refusedLookups.has(lc.key) && Date.now() < end) await sleep(200);
+    await sleep(3000);
+    payments.rates.down = false;
+    state.lookup.until = Date.now();
+    state.lookup.outageS = (state.lookup.until - state.lookup.at) / 1000;
+    event(`payment provider back after ${state.lookup.outageS.toFixed(0)} s`, "good");
+  })();
+  event(`${lc.record.customer}: the provider made ${lc.record.id}, the answer was lost, and the provider is down until the workflow tries a lookup`, "bad");
   while (signed() < TENANTS * 0.9) await sleep(200);
   await sleep(4000);
   await kill(node("c"), true);
