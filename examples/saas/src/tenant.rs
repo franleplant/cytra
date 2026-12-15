@@ -12,7 +12,8 @@
 //!   add_card {pm}                       store a payment method, unless the trial was settled without one
 //!                                       or its deadline passed with none on file
 //!   close_period {cycle,last}           close usage period `cycle` and price it (once)
-//!   charging {cycle,attempt}            charge attempt `attempt` of invoice `cycle` starts: returns the card
+//!   charging {cycle,attempt}            charge attempt `attempt` of invoice `cycle` starts: returns the
+//!                                       card pinned to that attempt (the current card, the first time)
 //!   attempt_failed {cycle,attempt,reason}  the provider refused that attempt
 //!   paid {cycle,charge_id,amount}       invoice `cycle` is paid (the first charge id wins)
 //!   payment_failed {cycle}              every attempt failed: past_due
@@ -187,6 +188,10 @@ impl Actor for Tenant {
                 amount INTEGER NOT NULL, status TEXT NOT NULL, charge_id TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
                 opened_at INTEGER NOT NULL, paid_at INTEGER)",
+            // The card each charge attempt uses, pinned when the attempt
+            // starts: every retry of the attempt's key sends the same body.
+            "CREATE TABLE IF NOT EXISTS attempts(cycle INTEGER NOT NULL, attempt INTEGER NOT NULL,
+                card TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (cycle, attempt))",
         ] {
             storage::sql(ddl, &[]).expect("tenant schema");
         }
@@ -251,6 +256,15 @@ impl Actor for Tenant {
                 let mut a = must_account()?;
                 let late = a.card.is_none() && a.card_deadline.is_some_and(|d| now_ms() > d);
                 if a.trial_settled == Some(false) || late {
+                    // Decided once, here: the workflow's settle_trial finds
+                    // the same answer, and later requests get it too.
+                    if a.trial_settled.is_none() {
+                        a.trial_settled = Some(false);
+                        a.stage = "suspended".into();
+                        a.closed = true;
+                        save(a.clone())?;
+                        a = must_account()?;
+                    }
                     return reply(&json!({ "accepted": false, "reason": "the trial ended without a card", "summary": summary(&a)? }));
                 }
                 if a.card.as_deref() == Some(c.pm.as_str()) {
@@ -291,7 +305,16 @@ impl Actor for Tenant {
             "charging" => {
                 let c: Cycle = serde_json::from_slice(&payload)?;
                 let mut a = must_account()?;
-                let card = a.card.clone().ok_or_else(|| err!("no card on file"))?;
+                let current = a.card.clone().ok_or_else(|| err!("no card on file"))?;
+                storage::sql(
+                    "INSERT OR IGNORE INTO attempts(cycle, attempt, card, at) VALUES (?, ?, ?, ?)",
+                    params![c.cycle, c.attempt, current, now_ms()],
+                )?;
+                let card = storage::sql("SELECT card FROM attempts WHERE cycle = ? AND attempt = ?", params![c.cycle, c.attempt])?
+                    .rows
+                    .first()
+                    .and_then(|r| r[0].as_str().map(String::from))
+                    .ok_or_else(|| err!("attempt {} of invoice {} has no card", c.attempt, c.cycle))?;
                 let n = storage::sql(
                     "UPDATE invoices SET attempts = ? WHERE cycle = ? AND status = 'open' AND attempts < ?",
                     params![c.attempt, c.cycle, c.attempt],
@@ -411,8 +434,13 @@ impl Actor for Tenant {
                 .iter()
                 .map(|r| json!({ "period": r[0].as_i64(), "events": r[1].as_i64(), "posts": r[2].as_i64() }))
                 .collect();
+                let attempts: Vec<Value> = storage::sql("SELECT cycle, attempt, card, at FROM attempts ORDER BY cycle, attempt", &[])?
+                    .rows
+                    .iter()
+                    .map(|r| json!({ "cycle": r[0].as_i64(), "attempt": r[1].as_i64(), "card": r[2].as_str(), "at": r[3].as_i64() }))
+                    .collect();
                 let s = summary(&a)?;
-                Response::json(&json!({ "account": a, "summary": s, "invoices": invoices, "periods": periods }))
+                Response::json(&json!({ "account": a, "summary": s, "invoices": invoices, "periods": periods, "attempts": attempts }))
             }
             _ => Ok(Response::not_found()),
         }

@@ -52,38 +52,41 @@ signup ──▶ worker ──▶ workflow billing/<id> ──▶ Tenant:<id>   
   `public/` (an admin table, a signup form, a tenant page with its invoices
   and workflow status).
 
-## What the outside world guarantees, and what the app does
+## What the mocks model, and what the app does
 
-The mock provider and email service (`tools/mocks.mjs`) follow the contract
-of real payment APIs:
+The mock provider and email service (`tools/mocks.mjs`) model a
+simplification of real payment APIs, chosen to be what the app relies on:
 
 - A request that reaches the service is executed once per
   `Idempotency-Key`, and its result is recorded under the key, whatever it
   was: a charge, a decline (402) or a processing error (500). The same key
   with the same body gets the recorded result back, without a second
-  execution; with a different body it is refused (409).
+  execution; with a different body it is refused (409, not recorded).
+- A request whose key another request is still executing is refused (409,
+  not recorded).
 - A request that never reaches it (the connection fails first) leaves no
   record; repeating the key executes it.
-- `GET /v1/charges?key=K` returns K's record, or 404.
-- The provider guarantees one execution per key. It does not guarantee one
-  charge per invoice: a new key for an invoice can charge it again.
+- `GET /v1/charges?key=K` returns K's record; 404 means K was never
+  executed. The app relies on that 404 to give up on a key.
+- One execution per key is all the provider guarantees. A new key for an
+  invoice can charge it again.
 
 The app keeps every invoice to at most one charge on top of that:
 
-- A step that gets no answer (a dropped connection, a lost answer, a node
-  killed mid-request) is retried with the same key, so the provider either
-  executes it once or returns what it already did.
-- An answer that refuses the request is final for its key. The next attempt
-  waits (dunning: 3 s, 4.5 s, 6 s) and uses a new key,
-  `inv-<tenant>-<cycle>-a<n>`. A new key is used only after a definite
-  refusal of the previous one.
-- When a step runs out of retries without any answer (an outage longer than
-  its 11 s of retries), the workflow looks the key up before moving on: a
-  charge whose answers were all lost is found and recorded as paid. It keeps
-  looking until the provider answers.
-- The amount is fixed by the `meter` step before the attempts (its result is
-  stored); the card charged is the tenant's current card, read inside the
-  charge step.
+- Each attempt's request body is fixed: the amount by the `meter` step
+  (its result is stored), the card by the tenant, which pins the card to
+  the attempt when the attempt first starts. A retry of the attempt's key
+  sends the same body even if the tenant replaced its card meanwhile.
+- Only a recorded refusal (402, or a 500 the service reports as processed)
+  is final for its key. The next attempt waits (dunning: 3 s, 4.5 s, 6 s)
+  and uses a new key, `inv-<tenant>-<cycle>-a<n>`.
+- Anything else (no answer, a 409, an unexpected status) is retried with
+  the same key for about 11 s. Then the workflow looks the key up, round
+  after round, with durable pauses of 5 s growing to 60 s between rounds,
+  until the provider answers. It never issues a new key, and never errors,
+  while an attempt's outcome is unknown: a charge whose answers were all
+  lost is found and recorded as paid, and a key the provider never executed
+  (404) is given up.
 - The welcome email follows the same rules with `welcome-<tenant>-a<n>`, so
   each tenant gets at most one email, and exactly one unless every attempt
   is refused.
@@ -93,13 +96,19 @@ in time. When the trial ends, a step stores the card deadline on the tenant
 (the first one stays) and the workflow waits for `card_added` until that
 deadline; the event only wakes it early. Then `settle_trial` asks the
 tenant. `add_card` and `settle_trial` run one at a time in the tenant, so a
-card it accepted (200) is always billed, and once the deadline passed with
-no card on file, or the trial settled without one, it refuses (410) and the
-tenant stays suspended.
+card it accepted (200) is always billed. Once the deadline passed with no
+card on file, the first `add_card` or `settle_trial` records the decision,
+and every later request is refused (410) and the tenant stays suspended.
+A tenant that is billing may replace its card; attempts already started
+keep the card pinned to them.
 
 **Usage** is refused (402) once a tenant is suspended or past due, and after
 its last billed period closes, so no acknowledged usage goes unbilled except
 the trial usage of tenants that never paid.
+
+**Telemetry** goes through the `stage-telemetry` queue: its consumer posts
+batches to `TELEMETRY_URL` and drops them on any failure, so a slow or
+silent sink never holds up a billing step.
 
 ## Demo
 
@@ -117,8 +126,9 @@ load balancer, the payment provider on :9401, the email service on :9402 and
 the telemetry sink on :9403, and applies the D1 migration. Then the bots
 start: a signup storm of 200 tenants (one every 150 ms on average), usage
 posts every 3 s from each live tenant, and cards: 75% of the tenants add one
-between 15% and 65% of the way through trial plus wait, 8% try only after
-the deadline, the rest never do.
+between 15% and 65% of the way through trial plus wait (a third of those
+replace it once while billing runs), 8% try only after the deadline, the
+rest never do.
 
 The provider's default faults per new key: 15% of requests dropped before
 anything happens, 8% processing errors, 7% declines, and 5% charged with
@@ -131,7 +141,8 @@ is a tenant, coloured by stage, with the node that last ran its workflow in
 the corner, one pip per paid invoice, and red hatching while that node is
 dead. A tile with a gold ring holds a charge the provider made while its
 node was killed; it turns green when a live node retried the key and the
-provider answered from its record. The app is at http://127.0.0.1:8400.
+provider answered from its record. A blue ring marks the lookup case
+below. The app is at http://127.0.0.1:8400.
 
 ```sh
 curl -X POST 'http://127.0.0.1:9400/kill?node=b&midcharge=1'   # see below
@@ -145,11 +156,17 @@ node b sends (the provider finds the sending process from the connection's
 source port) is executed and recorded, and its answer held; b is killed with
 SIGKILL while it waits. Its workflow resumes on another node, which retries
 the same key. The dashboard's stopwatch measures exactly that: from the
-kill to the provider seeing the held key again from a live node.
+kill to the provider seeing the held key again from a live node. If the
+node sends no charge within 60 s, the kill goes ahead and the event log
+says it held nothing.
 
-`/scenario` runs the storm, kills b mid-charge when a third of the tenants
-have signed up, restarts it 12 s later, kills c mid-charge near the end of
-the storm, restarts it, and verifies.
+`/scenario` runs the storm; when a third of the tenants have signed up it
+kills b mid-charge, and restarts it 12 s later. Then it arms the lookup
+case: the provider's next charge is made, its answer lost, and the provider
+goes down for 20 s, longer than the charge step's retries, so only a lookup
+by key settles that invoice. When 90% have signed up, plus 4 s, it kills c
+mid-charge and restarts it 12 s later; 10 s after the last signup it
+verifies.
 
 ## What verify checks
 
@@ -176,11 +193,16 @@ reads every tenant and both ledgers, and checks:
   its period's events at the plan's price;
 - every directory row equals its tenant's latest summary, and MRR equals the
   plan prices of the active tenants;
+- every charge was made on the card pinned to its attempt (the tenant's
+  card when the attempt started), however many cards were replaced;
+- the lookup case's invoice was found by a lookup after the outage, is paid
+  with that charge, and has one charge;
 - every charge held at a kill was requested again under its key by another
   node, answered from the provider's record, and its invoice has one charge.
 
 It also reports the provider's dropped requests, processing errors,
-declines, lost answers, replays, lookups by key and outage refusals.
+declines, lost answers, replays, lookups by key, outage refusals and
+same-key requests refused while one was in progress.
 
 ## Local S3 in memory
 

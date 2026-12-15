@@ -110,9 +110,12 @@
   </section>
   <aside>
     <div class="nodes" id="nodes"></div>
-    <div class="card stageonly big hideonverify"><div class="v" id="mrr2">$0</div><div class="k" id="mrr2k">MRR · active subscriptions</div></div>
     <div class="stageonly bigpair hideonverify">
+      <div class="card big"><div class="v" id="mrr2">$0</div><div class="k" id="mrr2k">MRR · active subscriptions</div></div>
       <div class="card big"><div class="v" id="coll2">$0</div><div class="k" id="coll2k">collected</div></div>
+    </div>
+    <div class="stageonly bigpair hideonverify">
+      <div class="card big"><div class="v" id="dbl2">0</div><div class="k">invoices charged twice, by the provider's ledger (live)</div></div>
       <div class="card big"><div class="v" id="retr2">0</div><div class="k" id="retr2k">charge retries</div></div>
     </div>
     <div class="card stageonly big clock" id="clock2"><div class="v" id="clock2v">–</div><div class="k" id="clock2k">no node killed yet</div></div>
@@ -240,6 +243,18 @@ function frame(now) {
     }
     // A charge the provider made while its node was killed: gold until a
     // live node retried its key, then green.
+    const lk = state.lookup && state.lookup.tenant === id ? state.lookup : null;
+    if (lk) {
+      // The lookup case: blue while the charge's outcome is unknown to the app.
+      const p = lk.recoveredAt ? 1 : 0.55 + 0.45 * Math.sin(now / 120);
+      ctx.lineWidth = Math.max(3, s * 0.11);
+      ctx.strokeStyle = lk.recoveredAt ? "#7dffb2" : `rgba(90,200,255,${p})`;
+      roundRect(x - 1, y - 1, s + 2, s + 2, r + 1); ctx.stroke();
+      ctx.fillStyle = "#07040f"; ctx.font = `900 ${Math.round(s * 0.36)}px ui-sans-serif, system-ui`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(lk.recoveredAt ? "✓" : "?", x + s / 2, y + s / 2 + 1);
+      ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    }
     const h = held[id];
     if (h) {
       const p = h.retriedAt ? 1 : 0.55 + 0.45 * Math.sin(now / 120);
@@ -252,7 +267,7 @@ function frame(now) {
       ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
     }
     // Paid cycles: one pip each.
-    const pip = Math.max(2.5, s * 0.075), pg = pip * 2.9;
+    const pip = Math.max(3.5, s * 0.1), pg = pip * 2.7;
     for (let c = 0; c < cycles; c++) {
       ctx.beginPath();
       ctx.arc(x + s - pip * 1.9 - (cycles - 1 - c) * pg, y + s - pip * 1.9, pip, 0, Math.PI * 2);
@@ -305,6 +320,9 @@ function caption() {
   if (f && !f.done && f.key) return `kill -9 node ${f.node} as it waited for ${f.tenant}'s charge. The provider made it; the workflow resumes on another node and retries the same key.`;
   if (f && !f.done) return `kill -9 node ${f.node}: its workflows resume on the other nodes.`;
   if (f?.done && Date.now() - f.done < 8000) { const x = state.failoverLog.at(-1); return `${x.s.toFixed(1)} s later node ${x.by} retried ${x.tenant}'s charge: the provider answered from its record. One charge, not two.`; }
+  const lk = state.lookup;
+  if (lk && !lk.recoveredAt) return `${lk.tenant}: the provider made ${lk.charge}, the answer was lost, and the provider is down. No new key until a lookup by key answers.`;
+  if (lk?.recoveredAt && Date.now() - lk.recoveredAt < 8000) return `After the outage a lookup by key found ${lk.charge}: recorded as paid. One charge, not two.`;
   if (state.signups && signed < state.order.length) return `Signup storm: ${signed} of ${state.order.length} tenants. Each signup starts a billing workflow: provision, welcome email, trial, wait for a card.`;
   if ((st.charging ?? 0) + (st.retrying ?? 0) > 0) return "The provider drops, declines and fails charges and loses some answers. A lost answer is retried with the same key; a refusal is final, and the next attempt uses a new key.";
   if (signed === 0) return "A subscription SaaS on 3 nodes. Each tile is a tenant; its billing runs as a durable workflow.";
@@ -333,7 +351,10 @@ function render() {
   const eq = l.total === t.collected;
   for (const [v, k] of [["mrr", null], ["mrr2", null]]) $(v).textContent = money(t.mrr);
   $("coll").textContent = money(t.collected); $("coll2").textContent = money(t.collected);
-  const ck = `collected · ledger ${money(l.total)}${eq ? " ✓" : ""}`;
+  // The ledger counts a charge when the provider makes it, the app when its
+  // workflow records it: the gap is charges not yet recorded.
+  const gap = Math.max(0, (l.charges ?? 0) - (t.paidInvoices ?? 0));
+  const ck = eq ? "collected · = provider ledger ✓" : `collected · ${gap} charge${gap === 1 ? "" : "s"} made, not yet recorded`;
   $("collk").textContent = ck; $("coll2k").textContent = ck;
   $("coll").className = $("coll2").className = "v " + (eq ? "good" : "");
   $("retr").textContent = `${l.replayed ?? 0}`;
@@ -344,6 +365,8 @@ function render() {
   $("retr2k").textContent = "charges held at a kill, retried by a live node";
   $("retr2").className = "v " + (heldN && state.replayedAfterKill === heldN ? "good" : heldN ? "warn" : "");
   $("dbl").textContent = au.doubleCharges ?? 0;
+  $("dbl2").textContent = au.doubleCharges ?? 0;
+  $("dbl2").className = "v " + (au.doubleCharges ? "bad" : "good");
   $("dbl-box").className = `metric ${au.doubleCharges ? "bad" : "good"}`;
   $("reqs").textContent = `${l.requests ?? 0} · ${(l.dropped ?? 0) + (l.failed ?? 0) + (l.declined ?? 0)} · ${l.lost ?? 0}`;
   $("mail").textContent = `${l.emails ?? 0} · ${l.emailReplayed ?? 0}`;

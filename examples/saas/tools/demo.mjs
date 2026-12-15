@@ -159,6 +159,8 @@ for (let i = 0; i < TENANTS; i++) {
   bots.push({
     id, name, plan, email: `billing@${id}.example`, cardAfter,
     signup: "queued", signupAck: null, card: null, cardAt: null, cardTries: 0, cardBusy: false,
+    // A third of the tenants with a card replace it once, while billing runs.
+    changeAfter: c < CARD_SHARE && Math.random() < 0.33 ? TRIAL_MS + CARD_TIMEOUT_MS + rnd(0, 2.5 * PERIOD_MS) : null, changed: null,
     usage: { seq: 0, pending: null, busy: false, nextAt: 0, acked: new Map(), refused: 0, tries: 0, closed: false },
   });
 }
@@ -226,6 +228,7 @@ createServer(async (req, res) => {
   for await (const c of req) body += c;
   try {
     if (req.method === "POST" && req.url === "/stage") applySummary(JSON.parse(body));
+    if (req.method === "POST" && req.url === "/stages") for (const s of JSON.parse(body)) applySummary(s);
   } catch {}
   res.writeHead(204).end();
 }).listen(TELEMETRY_PORT, "127.0.0.1");
@@ -332,6 +335,16 @@ function ledgerAudit() {
     }
   }
   state.replayedAfterKill = state.held.filter((h) => h.retriedAt).length;
+  // The lookup case: recovered once the workflow looked the key up after the outage.
+  const lc = state.lookup;
+  if (lc && !lc.recoveredAt) {
+    const r = payments.records.get(lc.key);
+    const after = (r?.lookups ?? []).find((t) => t >= lc.until);
+    if (after) {
+      lc.recoveredAt = after;
+      event(`${lc.tenant}: after the outage the workflow looked up ${lc.key} and found ${lc.charge}, ${((after - lc.at) / 1000).toFixed(1)} s after its answer was lost`, "good");
+    }
+  }
 }
 setInterval(ledgerAudit, 300);
 
@@ -415,6 +428,23 @@ async function addCard(b) {
   b.cardBusy = false;
 }
 
+// Replace the card while invoices are being charged: attempts already
+// started keep the card pinned to them.
+async function changeCard(b) {
+  b.cardBusy = true;
+  for (;;) {
+    try {
+      const r = await postJson(`/api/tenants/${b.id}/card`, { pm: `pm_card_${b.id}_v2` }, 15_000);
+      if (r.ok || r.status === 410) {
+        b.changed = { at: Date.now(), ok: r.ok };
+        break;
+      }
+    } catch {}
+    await sleep(400);
+  }
+  b.cardBusy = false;
+}
+
 const LIVE = new Set(["trial", "awaiting_card", "charging", "retrying", "active"]);
 let usageInFlight = 0;
 const USAGE_CAP = 48;
@@ -448,6 +478,7 @@ function botTick() {
     if (b.signup !== "done") continue;
     const t = state.tenants[b.id];
     if (state.cardsOn && b.cardAfter !== null && !b.card && !b.cardBusy && now >= b.signupAck + b.cardAfter) addCard(b);
+    if (state.cardsOn && b.card === "accepted" && b.changeAfter !== null && !b.changed && !b.cardBusy && now >= b.signupAck + b.changeAfter) changeCard(b);
     const u = b.usage;
     if (u.busy || usageInFlight >= USAGE_CAP || now < u.nextAt) continue;
     if (u.pending || (state.usageOn && !u.closed && LIVE.has(t.stage) && !t.done)) postUsage(b);
@@ -482,8 +513,11 @@ async function kill(node, midcharge) {
   if (midcharge) {
     // The provider executes the next charge this node sends and holds its
     // answer; the node dies waiting for it.
-    held = await Promise.race([payments.armKill(node.proc.pid), sleep(30_000).then(() => null)]);
-    if (!held) payments.disarm();
+    held = await Promise.race([payments.armKill(node.proc.pid), sleep(60_000).then(() => null)]);
+    if (!held) {
+      payments.disarm();
+      event(`NO CHARGE HELD: node ${node.id} sent no charge in 60 s; this is a plain kill`, "bad");
+    }
   }
   node.proc.kill("SIGKILL");
   const at = Date.now();
@@ -702,6 +736,27 @@ async function verify() {
   for (const m of mails) if (!byId.get(m.tenant)?.signupAck) { r.mailDuplicate++; problem(`email to unknown tenant ${m.tenant}`); }
   // The kills: each held charge was retried from another node under its key,
   // answered from the provider's record, and its invoice has one charge.
+  // Every charge was made on the card pinned to its attempt, which was the
+  // tenant's card when the attempt started.
+  r.cardChanges = bots.filter((b) => b.changed?.ok).length;
+  r.wrongCard = 0;
+  for (const c of charges) {
+    const t = tenants.get(c.customer);
+    const n = Number(String(c.key).split("-a").pop());
+    const a = t?.attempts?.find((x) => x.cycle === c.cycle && x.attempt === n);
+    if (!a || a.card !== c.payment_method) { r.wrongCard++; problem(`${c.id}: charged ${c.payment_method}, attempt ${c.key} pinned ${a?.card}`); }
+  }
+  // The lookup case: one charge for its invoice, recorded by the tenant.
+  r.lookupCase = null;
+  if (state.lookup) {
+    const lc = state.lookup;
+    const n = (successesOf.get(lc.invoice) ?? []).length;
+    const [tid, cyc] = lc.invoice.split("/");
+    const inv = tenants.get(tid)?.invoices.find((i) => i.cycle === Number(cyc));
+    const ok = !!lc.recoveredAt && n === 1 && inv?.status === "paid" && inv.charge_id === lc.charge;
+    r.lookupCase = { ...lc, charges: n, invoice_status: inv?.status, ok };
+    if (!ok) problem(`lookup case ${lc.key}: recovered ${!!lc.recoveredAt}, ${n} charges, invoice ${inv?.status} ${inv?.charge_id}`);
+  }
   r.heldDetail = [];
   for (const h of state.held) {
     const rec = payments.records.get(h.key);
@@ -723,7 +778,7 @@ async function verify() {
       `${r.chargedOnce} paid invoices, each with exactly one charge in the provider's ledger`,
       `${r.doubleCharges} invoices charged twice · ${r.missingCharges} paid without a charge or charged while unpaid · ${r.strayCharges} stray charges · ${r.unpaidInvoices} past due, uncharged`],
     [true, `${p.requests} charge requests: ${p.dropped} dropped in transit, ${p.failed} processing errors, ${p.declined} declines, ${p.lost} answers lost`,
-      `${p.replayed} retries answered from the idempotency record · ${r.retries} new-key attempts after a refusal · ${p.lookups} lookups by key after retries ran out${p.outage ? ` · ${p.outage} connections refused by an outage` : ""}`],
+      `${p.replayed} retries answered from the idempotency record · ${r.retries} new-key attempts after a refusal · ${p.lookups} lookups by key after retries ran out${p.outage ? ` · ${p.outage} connections refused by an outage` : ""} · ${p.inflight} refused while the same key was in progress`],
     [!r.chargesForSuspended && !r.cardMismatch,
       `cards: ${r.cardAccepted} accepted, all billed · ${r.cardRefused} refused after the deadline + ${r.noCard} never sent, all suspended`,
       `${r.chargesForSuspended} charges to suspended tenants · ${r.cardMismatch} disagreements with the tenant's answer`],
@@ -736,6 +791,9 @@ async function verify() {
       `every invoice bills its period's events at the plan's price · ${r.usageUnbilled.toLocaleString()} events in trials that ended suspended`],
     [!r.directoryMismatch && r.mrr === r.mrrExpected, `directory agrees with ${r.tenants - r.directoryMismatch}/${r.tenants} tenants`,
       `MRR ${usd(r.mrr)} = active tenants' plan prices ${usd(r.mrrExpected)}`],
+    [!r.wrongCard, `every charge used the card pinned to its attempt · ${r.cardChanges} cards replaced mid-billing`, `${r.wrongCard} charges on another card`],
+    [!r.lookupCase || r.lookupCase.ok, r.lookupCase ? `a charge whose answer was lost before a 20 s outage was found by lookup: ${r.lookupCase.charge}, charged once` : "no lookup case in this run",
+      r.lookupCase ? `${r.lookupCase.invoice}: ${r.lookupCase.charges} charge, invoice ${r.lookupCase.invoice_status}${r.lookupCase.recoveredAt ? `, found ${((r.lookupCase.recoveredAt - r.lookupCase.at) / 1000).toFixed(1)} s after the answer was lost` : ""}` : ""],
     [r.held > 0 && r.heldOk === r.held, `${r.heldOk}/${r.held} charges held at a kill were retried from a live node and answered from the record`,
       r.heldDetail.map((h) => `${h.charge} (${h.invoice}): ${h.killed} killed, retried by ${h.retriedBy ?? "nobody"}${h.s ? ` after ${h.s.toFixed(1)} s` : ""}, ${h.charges} charge`).join(" · ")],
   ];
@@ -757,6 +815,11 @@ async function scenario() {
   await kill(node("b"), true);
   await sleep(12_000);
   start(node("b"));
+  // A charge whose answer is lost, then a provider outage longer than the
+  // charge step's retries: only a lookup by key can settle it.
+  const lc = await payments.armLostThenOutage(20);
+  state.lookup = { key: lc.key, tenant: lc.record.customer, invoice: lc.record.invoice, charge: lc.record.id, at: Date.now(), until: lc.until };
+  event(`${lc.record.customer}: the provider made ${lc.record.id}, the answer was lost, and the provider is down for 20 s`, "bad");
   while (signed() < TENANTS * 0.9) await sleep(200);
   await sleep(4000);
   await kill(node("c"), true);

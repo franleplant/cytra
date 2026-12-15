@@ -24,7 +24,7 @@ mod plans;
 mod tenant;
 
 use cytra_sdk::prelude::*;
-use cytra_sdk::serde_json::{json, Value};
+use cytra_sdk::serde_json::{self, json, Value};
 use serde::Deserialize;
 
 fn var_num<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -80,7 +80,9 @@ fn add_card(id: &str, req: &Request) -> Result<Response> {
     let c: Card = req.json()?;
     let inst = match Workflow::new("BILLING").get(id) {
         Ok(i) => i,
-        Err(_) => return Ok(Response::new(404, "no such tenant")),
+        Err(e) if e.0.contains("not found") => return Ok(Response::new(404, "no such tenant")),
+        // Anything else (an owner failing over) is worth a retry.
+        Err(e) => return Err(e),
     };
     // The tenant decides whether the card is in time; the event only wakes
     // the workflow early. A retry repeats both: the tenant keeps one card,
@@ -167,6 +169,19 @@ impl Worker for App {
     fn queue(batch: MessageBatch) -> Result<()> {
         match batch.queue.as_str() {
             "directory-updates" => directory::apply(&batch),
+            "stage-telemetry" => {
+                // Best effort: one post per batch; whatever happens, the
+                // batch is done (the queue retries nothing, see cytra.json).
+                if let Some(url) = var("TELEMETRY_URL") {
+                    let summaries: Vec<Value> = batch.messages.iter().filter_map(|m| m.json::<Value>().ok()).collect();
+                    let body = serde_json::to_vec(&summaries)?;
+                    if let Err(e) = fetch(Request::post(format!("{url}/stages"), body).with_header("content-type", "application/json")) {
+                        log::warn(format!("telemetry: {e}"));
+                    }
+                }
+                batch.ack_all();
+                Ok(())
+            }
             q => {
                 log::error(format!("unexpected queue {q}"));
                 batch.ack_all();

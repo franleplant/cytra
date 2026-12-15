@@ -21,8 +21,14 @@
     { "binding": "DB", "database_name": "directory", "migrations_dir": "migrations" }
   ],
   "queues": {
-    "producers": [{ "binding": "DIRECTORY", "queue": "directory-updates" }],
-    "consumers": [{ "queue": "directory-updates", "max_batch_size": 100, "max_batch_timeout": 1, "max_retries": 100, "retry_delay": 1 }]
+    "producers": [
+      { "binding": "DIRECTORY", "queue": "directory-updates" },
+      { "binding": "TELEMETRY", "queue": "stage-telemetry" }
+    ],
+    "consumers": [
+      { "queue": "directory-updates", "max_batch_size": 100, "max_batch_timeout": 1, "max_retries": 100, "retry_delay": 1 },
+      { "queue": "stage-telemetry", "max_batch_size": 100, "max_batch_timeout": 0, "max_retries": 0 }
+    ]
   },
   "workflows": [
     { "binding": "BILLING", "name": "billing", "class_name": "BillingFlow" }

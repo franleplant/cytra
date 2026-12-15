@@ -2,7 +2,8 @@
 // service, run by the harness, outside the fleet. Each keeps its own ledger,
 // which is the ground truth `verify` checks the application against.
 //
-// Both follow the idempotency contract of real payment APIs:
+// What they model (a simplification of real payment APIs, chosen to be
+// what the app relies on):
 //
 // - A request that reaches the service is executed once per
 //   `Idempotency-Key`, and its result is recorded under the key, whatever it
@@ -10,9 +11,12 @@
 //   the key with the same body returns the recorded result
 //   (`idempotent-replayed: true`) without executing again; repeating it with
 //   a different body is refused (409, not recorded).
+// - A request with a key that another request is still executing is
+//   refused (409, not recorded); the client tries again later.
 // - A request that never reaches it (here: the connection is dropped before
 //   anything is executed) leaves no record, so repeating the key executes it.
-// - `GET <route>?key=K` returns the record for K (404: never executed).
+// - `GET <route>?key=K` returns the record for K; 404 means K was never
+//   executed, and the app relies on that to give up on a key.
 //
 // The provider guarantees one execution per key, not one charge per invoice:
 // a client that sends a new key for an invoice can be charged again. The
@@ -59,8 +63,10 @@ function pidOf(remotePort) {
 
 function service({ name, port, rates, latency, route, execute, validate, declines }) {
   const records = new Map(); // key -> { hash, http, body, requests: [...] }
-  const stats = { outage: 0, lookups: 0, requests: 0, dropped: 0, failed: 0, declined: 0, lost: 0, slow: 0, replayed: 0, conflicts: 0, executed: 0, invalid: 0 };
+  const stats = { inflight: 0, outage: 0, lookups: 0, requests: 0, dropped: 0, failed: 0, declined: 0, lost: 0, slow: 0, replayed: 0, conflicts: 0, executed: 0, invalid: 0 };
   let armed = null; // { pid, resolve }
+  let armedOutage = null; // { secs, resolve }: lose the next success's answer, then go down
+  const inflight = new Set();
   const watched = new Map(); // key -> { pid, at }: charges held while their sender was killed
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
@@ -77,6 +83,7 @@ function service({ name, port, rates, latency, route, execute, validate, decline
     if (req.method === "GET" && url.pathname === route) {
       stats.lookups++;
       const r = records.get(url.searchParams.get("key"));
+      if (r) (r.lookups ??= []).push(Date.now());
       return r ? json(res, 200, r.body) : json(res, 404, { error: "no such key" });
     }
     if (req.method !== "POST" || url.pathname !== route) return json(res, 404, { error: "not found" });
@@ -96,6 +103,18 @@ function service({ name, port, rates, latency, route, execute, validate, decline
       stats.invalid++;
       return json(res, 400, { error: String(e.message ?? e) });
     }
+    if (inflight.has(key)) {
+      stats.inflight++;
+      return json(res, 409, { error: `${name}: a request with idempotency key ${key} is in progress` });
+    }
+    inflight.add(key);
+    try {
+      return await execute_(req, res, key, parsed, remotePort);
+    } finally {
+      inflight.delete(key);
+    }
+  });
+  async function execute_(req, res, key, parsed, remotePort) {
     await sleep(latency[0] + Math.random() * (latency[1] - latency[0]));
     const hash = createHash("sha256").update(JSON.stringify(parsed)).digest("hex");
     // While a kill is armed, find who sent this. Every await is above this
@@ -149,6 +168,16 @@ function service({ name, port, rates, latency, route, execute, validate, decline
     const result = execute(parsed, key);
     records.set(key, { hash, http: 200, body: result, requests: [first] });
     stats.executed++;
+    // The harness's lookup case: this answer is lost, then an outage.
+    if (armedOutage) {
+      const { secs, resolve } = armedOutage;
+      armedOutage = null;
+      stats.lost++;
+      rates.down = true;
+      setTimeout(() => (rates.down = false), secs * 1000);
+      resolve({ key, record: result, until: Date.now() + secs * 1000 });
+      return res.socket.destroy();
+    }
     if (roll < (t += rates.lost)) {
       stats.lost++;
       await sleep(1500);
@@ -159,7 +188,7 @@ function service({ name, port, rates, latency, route, execute, validate, decline
       await sleep(2500);
     }
     return json(res, 200, result);
-  });
+  }
   const ledger = () => ({
     stats: { ...stats },
     rates: { ...rates },
@@ -167,9 +196,10 @@ function service({ name, port, rates, latency, route, execute, validate, decline
     watched: Object.fromEntries(watched),
   });
   const armKill = (pid) => new Promise((resolve) => (armed = { pid, resolve }));
+  const armLostThenOutage = (secs) => new Promise((resolve) => (armedOutage = { secs, resolve }));
   const disarm = () => (armed = null);
   server.listen(port, "127.0.0.1");
-  return { server, stats, rates, records, watched, ledger, armKill, disarm, url: `http://127.0.0.1:${port}` };
+  return { server, stats, rates, records, watched, ledger, armKill, armLostThenOutage, disarm, url: `http://127.0.0.1:${port}` };
 }
 
 /// The payment provider: `POST /v1/charges` {customer, amount, currency,

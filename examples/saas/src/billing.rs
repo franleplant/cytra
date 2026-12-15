@@ -10,27 +10,32 @@
 //! node running the instance dies mid-step, the new owner runs the step
 //! again. So every side effect is safe to repeat.
 //!
-//! The payment provider and the email service keep one result per
-//! idempotency key: a request repeated with a key gets the stored result,
-//! success or failure, without being executed again. A request that never
-//! reached them (the connection failed before an answer) has no result, and
-//! repeating it with the same key is safe, since at most one execution per
-//! key is recorded. So:
+//! What the app relies on from the payment provider and the email service
+//! (the demo's mocks model exactly this):
 //!
-//! - A transport failure (no response) is retried with the same key, as a
-//!   retry of the same step.
-//! - A response that refuses the request (a decline, a processing error) is
-//!   final for that key. The next attempt waits (dunning) and uses a new
-//!   key: `inv-<tenant>-<cycle>-a<n>` and `welcome-<tenant>-a<n>`. A new key
-//!   is used only after a definite refusal of the previous one, so at most
-//!   one attempt per invoice can succeed.
-//! - When a step runs out of retries without a response, the workflow asks
-//!   the provider for the key's record before giving up on it: a charge
-//!   whose responses were all lost is found and counted as paid.
+//! - A request that reaches the service is executed at most once per
+//!   idempotency key, and its result (a success, a decline, a processing
+//!   error) is recorded under the key and returned to any later request with
+//!   the same key and body.
+//! - A lookup by key returns that record; 404 means the key was never
+//!   executed.
 //!
-//! The amount is fixed before the charge attempts by the `meter` step, whose
-//! result is stored; the card is the tenant's current card, read inside the
-//! charge step.
+//! On that:
+//!
+//! - Each charge attempt's request body is fixed: the amount by the stored
+//!   `meter` step, the card by the tenant, which pins the card to the attempt
+//!   the first time the attempt starts. So every retry of a key sends the
+//!   same body, even when the tenant changes its card meanwhile.
+//! - A recorded refusal (402 declined, or a 500 the service reports as
+//!   processed) is final for its key. The next attempt waits (dunning) and
+//!   uses a new key, `inv-<tenant>-<cycle>-a<n>` (`welcome-<tenant>-a<n>`
+//!   for the email). A new key is used only after such a refusal or a
+//!   lookup that found nothing, so at most one attempt per invoice succeeds.
+//! - Anything else (no answer, a 409, an unexpected status) is retried with
+//!   the same key. When the retries run out, the workflow looks the key up,
+//!   and keeps looking, with durable pauses between rounds, until the
+//!   service answers: it never moves on, or errors, while an attempt's
+//!   outcome is unknown.
 use crate::directory::project;
 use crate::tenant::{Charging, Priced, Summary};
 use cytra_sdk::prelude::*;
@@ -62,23 +67,29 @@ fn quick() -> StepConfig {
     StepConfig { retries: RetryPolicy { limit: 10, delay: Duration::from_millis(300), backoff: Backoff::Linear } }
 }
 
-/// Calls to the outside world, retried with the same key while no response
-/// comes back: 9 attempts, waiting 0.3 s, 0.6 s, ... 2.4 s (11 s in all).
+/// Calls to the outside world, retried with the same key while no definite
+/// answer comes back: 9 attempts, waiting 0.3 s, 0.6 s, ... 2.4 s (11 s in all).
 fn outside() -> StepConfig {
     StepConfig { retries: RetryPolicy { limit: 8, delay: Duration::from_millis(300), backoff: Backoff::Linear } }
+}
+
+/// One lookup round: a few quick tries.
+fn lookup() -> StepConfig {
+    StepConfig { retries: RetryPolicy { limit: 3, delay: Duration::from_millis(500), backoff: Backoff::Linear } }
 }
 
 fn tenant(id: &str) -> ActorStub {
     actor("Tenant", id)
 }
 
-/// Best effort: tell the operator's telemetry sink (outside the fleet) about
-/// a stage change, so a dashboard follows workflows without reading cells
-/// that may be on a dead node.
+/// Best effort: queue the summary for the operator's telemetry sink, which
+/// the queue's consumer posts it to. A slow or silent sink never holds up a
+/// billing step (an outbound fetch would, until the event deadline).
 pub fn telemetry(s: &Summary) {
-    if let Some(url) = var("TELEMETRY_URL") {
-        let body = serde_json::to_vec(s).unwrap_or_default();
-        let _ = fetch(Request::post(format!("{url}/stage"), body).with_header("content-type", "application/json"));
+    if var("TELEMETRY_URL").is_some() {
+        if let Err(e) = Queue::new("TELEMETRY").send_json(s, SendOptions::default()) {
+            log::warn(format!("telemetry for {}: {e}", s.id));
+        }
     }
 }
 
@@ -102,7 +113,7 @@ fn service(var_name: &str) -> Result<String> {
     var(var_name).ok_or_else(|| err!("{var_name} is not set"))
 }
 
-/// The answer to one keyed request.
+/// The definite answer to one keyed request.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 enum Outcome {
@@ -121,18 +132,22 @@ struct Record {
     error: String,
 }
 
-/// A response that came back is final for its key; `Err` means no answer.
+/// A success, or a refusal the service recorded under the key; anything
+/// else is not an answer (`Err`: retried with the same key, then looked up).
 fn outcome(r: Response) -> Result<Outcome> {
     let text = r.text_body().unwrap_or_default();
-    if r.status == 200 {
-        let rec: Record = serde_json::from_str(&text)?;
-        return Ok(Outcome::Done { id: rec.id, amount: rec.amount });
+    let rec: Option<Record> = serde_json::from_str(&text).ok();
+    match (r.status, rec) {
+        (200, Some(rec)) if rec.status == "succeeded" || rec.status == "delivered" => Ok(Outcome::Done { id: rec.id, amount: rec.amount }),
+        (402 | 500, Some(rec)) if rec.status == "declined" || rec.status == "failed" => {
+            Ok(Outcome::Refused { status: r.status, reason: rec.error })
+        }
+        (s, _) => Err(err!("no definite answer ({s}): {}", text.chars().take(200).collect::<String>())),
     }
-    Ok(Outcome::Refused { status: r.status, reason: text.chars().take(200).collect() })
 }
 
-/// The service's record of `key`, for a step that ran out of retries with
-/// no answer: what it executed, or a refusal when it never saw the key.
+/// The service's record of `key`: what it did, or a refusal when it never
+/// executed the key (404). Anything else is not an answer.
 fn reconcile(base: &str, path: &str, key: &str) -> Result<Outcome> {
     let r = fetch(Request::get(format!("{base}{path}?key={key}")))?;
     match r.status {
@@ -143,30 +158,32 @@ fn reconcile(base: &str, path: &str, key: &str) -> Result<Outcome> {
                 _ => Outcome::Refused { status: 500, reason: rec.error },
             })
         }
-        404 => Ok(Outcome::Refused { status: 0, reason: "never reached the service".into() }),
+        404 => Ok(Outcome::Refused { status: 0, reason: "never executed".into() }),
         s => Err(err!("{path} lookup answered {s}")),
     }
 }
 
-/// Run a keyed step: retried with the same key while no response comes
-/// back, then reconciled with the service by key.
+/// Run a keyed step: retried with the same key until a definite answer,
+/// then looked up by key, round after round, until the service answers.
+/// The pause between rounds grows from 5 s to 60 s and is a durable sleep,
+/// so a long outage holds no instance and survives failovers.
 fn keyed(step: &mut WorkflowStep, name: &str, base: &str, path: &str, key: &str, f: impl FnOnce() -> Result<Outcome>) -> Result<Outcome> {
     match step.do_with(name, outside(), f) {
-        Ok(o) => Ok(o),
-        Err(e) if e.is_step_failure() => {
-            // Until the service answers the lookup: moving on without its
-            // answer could charge twice. Five rounds of 16 s, 10 s apart.
-            let lookup = format!("{name}-reconcile");
-            for round in 1..=5 {
-                match step.do_with(&lookup, quick(), || reconcile(base, path, key)) {
-                    Ok(o) => return Ok(o),
-                    Err(e) if e.is_step_failure() && round < 5 => step.sleep("reconcile-wait", Duration::from_secs(10))?,
-                    Err(e) => return Err(e),
-                }
+        Ok(o) => return Ok(o),
+        Err(e) if e.is_step_failure() => {}
+        Err(e) => return Err(e),
+    }
+    let name = format!("{name}-lookup");
+    let mut pause = Duration::from_secs(5);
+    loop {
+        match step.do_with(&name, lookup(), || reconcile(base, path, key)) {
+            Ok(o) => return Ok(o),
+            Err(e) if e.is_step_failure() => {
+                step.sleep("lookup-pause", pause)?;
+                pause = (pause * 2).min(Duration::from_secs(60));
             }
-            unreachable!("the last round returns")
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -179,10 +196,12 @@ fn send_welcome(p: &Params, key: &str) -> Result<Outcome> {
     outcome(r)
 }
 
+/// One charge attempt. The provider request goes out as soon as the pinned
+/// card is known; the directory and telemetry hear of the attempt after it,
+/// so a retry after a failover reaches the provider without waiting on
+/// those cells.
 fn charge(p: &Params, inv: &Priced, attempt: i64, key: &str) -> Result<Outcome> {
     let c: Charging = tenant(&p.id).call_json("charging", &json!({ "cycle": inv.cycle, "attempt": attempt }))?;
-    project(&c.summary)?;
-    telemetry(&c.summary);
     let r = post(
         format!("{}/v1/charges", service("PAYMENTS_URL")?),
         key,
@@ -193,11 +212,15 @@ fn charge(p: &Params, inv: &Priced, attempt: i64, key: &str) -> Result<Outcome> 
             "payment_method": c.card,
             "invoice": format!("{}/{}", p.id, inv.cycle),
             "cycle": inv.cycle,
+            "attempt": attempt,
             "description": format!("Ferrylog {} plan, cycle {}, {} events", p.plan, inv.cycle, inv.events),
         }),
-    )?;
-    outcome(r)
+    );
+    project(&c.summary)?;
+    telemetry(&c.summary);
+    outcome(r?)
 }
+
 
 pub struct BillingFlow;
 
