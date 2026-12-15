@@ -193,6 +193,20 @@ fn device_flush(root: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Write a file and publish it (rename) so that everything written after
+/// this call reaches stable storage after it: the contents are ordered
+/// before the rename, and the rename before what follows (a barrier on the
+/// directory). Ordered, not yet stable: a later [`Flusher::flush`] makes it
+/// stable together with whatever was written after it.
+fn write_ordered(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    barrier(&f)?;
+    std::fs::rename(&tmp, path)?;
+    barrier(&std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?)
+}
+
 fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = std::fs::File::create(&tmp)?;
@@ -278,9 +292,13 @@ impl FollowerStore {
         if let Ok(a) = &res {
             if a.appended {
                 self.ensure_dir(&r.cell)?;
-                write_durable(&self.frame_path(&r.cell, r.epoch, r.txid), &r.data).context("writing frame")?;
-                // The frame is stable before the state that claims it.
-                self.flusher.flush()?;
+                // The frame is ordered before the state that claims it, so
+                // no crash leaves a state claiming a frame that is not on
+                // stable storage, and the one flush in `save` makes both
+                // stable before the answer. (A flush between the two cost a
+                // second device-cache flush per frame; on macOS each one
+                // flushes the whole drive, for every process using it.)
+                write_ordered(&self.frame_path(&r.cell, r.epoch, r.txid), &r.data).context("writing frame")?;
                 st = probe;
                 self.save(&r.cell, &st)?;
             }
@@ -362,6 +380,37 @@ mod tests {
         assert_eq!(g.asked, 320);
         assert_eq!(g.flushed, 320, "every ticket is covered");
         assert!(!g.running);
+    }
+
+    /// An appended frame costs one device flush (its state's), not two: the
+    /// frame is ordered before the state by barriers, and the state's flush
+    /// makes both stable. The frame is there after a restart.
+    #[test]
+    fn an_append_costs_one_device_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FollowerStore::new(dir.path().to_path_buf()).unwrap();
+        let req = |txid| FrameReq {
+            cell: "workflow/checkout/fl-o1".into(),
+            owner: "a".into(),
+            owner_session: "s".into(),
+            epoch: 1,
+            base: 0,
+            txid,
+            data: vec![txid as u8; 64],
+        };
+        for txid in 1..=5 {
+            let before = store.flusher.state.lock().unwrap().asked;
+            assert!(store.append(&req(txid)).unwrap().unwrap().appended);
+            assert_eq!(store.flusher.state.lock().unwrap().asked - before, 1, "frame {txid}");
+        }
+        drop(store);
+        let store = FollowerStore::new(dir.path().to_path_buf()).unwrap();
+        let frag = store.seal(&SealReq { cell: "workflow/checkout/fl-o1".into(), epoch: 1, seal: true }).unwrap().unwrap();
+        assert_eq!((frag.base, frag.end), (0, 5));
+        for txid in 1..=5 {
+            let got = store.fetch(&FetchReq { cell: "workflow/checkout/fl-o1".into(), epoch: 1, txid }).unwrap();
+            assert_eq!(got, Some(vec![txid as u8; 64]));
+        }
     }
 
     #[test]
