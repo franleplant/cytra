@@ -37,8 +37,8 @@ const S3_PORT = Number(args.s3 ?? 9100);
 const PAINT_MS = Number(args["paint-ms"] ?? 120);   // pause between a painter's paints, per tile
 const INFLIGHT = Number(args.inflight ?? 1);       // a painter's unconfirmed paints per tile
 // Kept below the fleet's capacity, so a paint waits on a commit, not a queue.
-const VANDALS = Number(args.vandals ?? 3);
-const SPLASH_MS = Number(args["splash-ms"] ?? 1200);
+const VANDALS = Number(args.vandals ?? 4);
+const SPLASH_MS = Number(args["splash-ms"] ?? 500);
 const STATE = join(ROOT, `.rcell/canvas-demo-${Date.now().toString(36)}`);
 const NODES = [
   { id: "a", port: 8101 },
