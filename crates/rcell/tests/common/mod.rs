@@ -174,7 +174,8 @@ impl Fleet {
             .with_conditional_put(S3ConditionalPut::ETagMatch);
         let bucket = Bucket {
             store: Arc::new(builder.clone().build().unwrap()),
-            fault_store: Arc::new(builder.build().unwrap()),
+            fault_store: Arc::new(builder.clone().build().unwrap()),
+            lease_store: Arc::new(builder.build().unwrap()),
             prefix: String::new(),
             name: "fleet".into(),
         };

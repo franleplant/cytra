@@ -35,6 +35,12 @@ pub struct Bucket {
     /// which may be the thread driving some of `store`'s pooled
     /// connections; sharing them would deadlock.
     pub fault_store: Arc<dyn ObjectStore>,
+    /// A third client, used only to renew the node lease. A pooled
+    /// connection is driven by the runtime that opened it, and cells run on
+    /// their own threads: a lease renewal sharing `store` can wait behind a
+    /// connection whose cell thread is busy, and a late renewal fences the
+    /// node.
+    pub lease_store: Arc<dyn ObjectStore>,
     /// Key prefix with no leading or trailing slash; may be empty.
     pub prefix: String,
     /// The bucket name, for display and for the LTX client config.
@@ -80,13 +86,20 @@ impl Bucket {
             b = b.with_region("us-east-1");
         }
         let fault_store = b.clone().build().context("building S3 client")?;
+        let lease_store = b.clone().build().context("building S3 client")?;
         let store = b.build().context("building S3 client")?;
         Ok(Bucket {
             store: Arc::new(store),
             fault_store: Arc::new(fault_store),
+            lease_store: Arc::new(lease_store),
             prefix: prefix.trim_matches('/').to_string(),
             name: name.to_string(),
         })
+    }
+
+    /// This bucket through the lease client (see `lease_store`).
+    pub fn for_leases(&self) -> Bucket {
+        Bucket { store: self.lease_store.clone(), ..self.clone() }
     }
 
     pub fn path(&self, key: &str) -> Path {

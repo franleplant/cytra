@@ -838,7 +838,7 @@ impl Node {
             };
             let mut etag = self.lease_etag.lock().await;
             let t0 = std::time::Instant::now();
-            let res = self.bucket.update_json(&lease_key(&self.cfg.node_id), &etag, &lease).await;
+            let res = self.bucket.for_leases().update_json(&lease_key(&self.cfg.node_id), &etag, &lease).await;
             tracing::debug!(node = %self.cfg.node_id, ms = t0.elapsed().as_millis() as u64, ok = res.is_ok(), "node_lease_write");
             match res {
                 Ok(Cas::Applied(new)) => {
