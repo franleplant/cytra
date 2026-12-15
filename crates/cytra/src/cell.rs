@@ -1049,8 +1049,13 @@ impl ActiveCell {
         if is_alarm {
             match engine::read_alarm(self.conn())? {
                 Some((at, _)) if at <= now_ms() => {}
-                // Not due (or gone): a stale hint. Reconcile the hints only.
+                // Not due (or gone): a stale hint. Reconcile the hints only,
+                // from a fresh listing: the hint that fired may be one this
+                // cell never published (a deposed owner's late write, the
+                // scan's migration of an old-format hint), which the
+                // remembered list would never delete.
                 current => {
+                    self.wake_published = None;
                     self.publish_wake(node, current.map(|a| a.0)).await?;
                     return Ok((Reply::Unit, Vec::new()));
                 }

@@ -195,6 +195,30 @@ async fn fenced_owner_never_acknowledges() {
     a.node.shutdown().await;
 }
 
+/// A due wake hint the cell never published (a deposed owner's late write,
+/// a migrated old-format hint) is deleted when it fires: the alarm event
+/// finds no alarm due and reconciles the hints from a fresh listing, not
+/// from the hints the cell remembers publishing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stray_wake_hint_is_deleted_when_it_fires() {
+    let fleet = Fleet::new(&[]).await;
+    let a = fleet.node("a", |_| {}).await;
+    let scope = Scope::actor("Counter", "stray");
+    assert_eq!(post(&a, "/counter/stray/inc").await.1, "1");
+    let prefix = format!("wake/{}/", cytra::types::enc(&scope.key()));
+    // The cell is resident with no alarm; a hint appears behind its back.
+    let stray = format!("{prefix}{}", cytra::types::now_ms() - 1_000);
+    fleet.bucket.put(&stray, "9").await.unwrap();
+    eventually("the stray hint is gone", Duration::from_secs(10), async || {
+        !fleet.wake_hints().await.iter().any(|h| h.starts_with(&prefix))
+    })
+    .await;
+    // The cell still works, and nothing was re-published for it.
+    assert_eq!(post(&a, "/counter/stray/inc").await.1, "2");
+    assert!(!fleet.wake_hints().await.iter().any(|h| h.starts_with(&prefix)));
+    a.node.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cron_runs_once_per_occurrence_across_the_fleet() {
     let fleet = Fleet::new(&["* * * * * *"]).await;
