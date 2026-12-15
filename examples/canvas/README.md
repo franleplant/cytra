@@ -95,3 +95,7 @@ every client to catch up on its own (no forced resync), and checks:
 
 It reports the kills, tile moves, reconnects, resends and snapshots it ran
 through, and fails if any wait timed out.
+
+Open the dashboard as http://127.0.0.1:9300/?stage for a recording layout
+(1400×1080): the canvas at 960 px, node cards, the failover stopwatch and
+the live audit count, with a `kill -9` flash over the picture on each kill.

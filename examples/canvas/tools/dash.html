@@ -68,6 +68,33 @@
   .board { display: grid; grid-template-columns: 90px 1fr 70px; gap: 6px 10px; align-items: center; font-size: 14px; }
   .board i { height: 8px; border-radius: 99px; display: block; }
   .board span:nth-child(3n) { text-align: right; color: var(--soft); font-variant-numeric: tabular-nums; }
+  .big { display: none; }
+  /* ?stage: a layout for recording at 1400x1080. The canvas is the picture;
+     the side column keeps a few large numbers and one caption. */
+  body.stage { font-size: 18px; }
+  body.stage .wrap { grid-template-columns: 960px 1fr; gap: 28px; padding: 22px 26px; }
+  body.stage header .sub, body.stage .disclose, body.stage .mid, body.stage .hero .bar { display: none; }
+  body.stage header h1 { font-size: 30px; }
+  body.stage .art, body.stage .art canvas { width: 960px; height: 960px; margin-left: 0; }
+  body.stage .art.ok { box-shadow: 0 0 0 5px var(--good), 0 0 140px rgba(47,224,160,.45); }
+  body.stage aside { gap: 16px; }
+  body.stage .caption { font-size: 27px; font-weight: 750; min-height: 136px; line-height: 1.22; }
+  body.stage .nodes { grid-template-columns: 1fr; gap: 10px; }
+  body.stage .node { padding: 12px 16px; font-size: 22px; font-weight: 700; }
+  body.stage .node .sw { width: 46px; height: 46px; font-size: 26px; border-radius: 10px; }
+  body.stage .node .meta { font-size: 16px; }
+  body.stage .node.down .meta { font-size: 20px; }
+  body.stage .node .owned { font-size: 40px; }
+  body.stage .hero { grid-template-columns: 1fr; gap: 16px; }
+  body.stage .card { padding: 16px 20px; }
+  body.stage .hero .v { font-size: 68px; }
+  body.stage .hero .k { font-size: 17px; }
+  body.stage .big { display: block; }
+  body.stage .big .v { font-size: 52px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.05; color: var(--good); }
+  body.stage .big .k { color: var(--soft); font-size: 17px; }
+  body.stage .low h3 { font-size: 17px; }
+  body.stage .check { font-size: 21px; gap: 8px; }
+  body.stage .check small, body.stage .check br { display: none; }
 </style>
 </head>
 <body>
@@ -99,6 +126,7 @@
         <div class="metric" id="vio-box"><div class="v" id="violations">0</div><div class="k">client invariant violations (versions, seqs, views)</div></div>
       </div>
     </div>
+    <div class="card big" id="big"><div class="v" id="bigv">–</div><div class="k" id="bigk">acknowledged paints audited · 0 lost</div></div>
     <div class="card low" id="low"></div>
   </aside>
 </div>
@@ -107,9 +135,13 @@ import { TileClient, TILE, GRID, SIZE, allTiles } from "/canvas-client.js";
 import { target } from "/target.js";
 
 const NODE = { a: "#5b8cff", b: "#f5b83d", c: "#b48cff" };
-const PX = 556;
-const SCALE = PX / SIZE;
 const $ = (id) => document.getElementById(id);
+const STAGE = new URLSearchParams(location.search).has("stage");
+if (STAGE) { document.body.classList.add("stage"); document.querySelector("aside").insertBefore($("caption"), $("nodes").nextSibling); }
+const PX = STAGE ? 960 : 556;
+const K = PX / 556;
+for (const c of document.querySelectorAll("#art canvas")) if (c.id === "fx") { c.width = PX; c.height = PX; }
+const SCALE = PX / SIZE;
 const pic = $("pic").getContext("2d");
 const fx = $("fx").getContext("2d");
 const img = pic.createImageData(SIZE, SIZE);
@@ -156,19 +188,30 @@ function frame(now) {
       fx.fillStyle = NODE[t.move.to] + Math.round(a * 0x60).toString(16).padStart(2, "0");
       fx.fillRect(x, y, T, T);
       fx.fillStyle = `rgba(255,255,255,${a})`;
-      fx.font = "800 26px ui-sans-serif, system-ui";
-      fx.fillText(`${t.move.from} → ${t.move.to}`, x + 12, y + T - 30);
-      fx.font = "700 15px ui-sans-serif, system-ui";
-      fx.fillText(`epoch ${t.move.epoch}`, x + 12, y + T - 12);
+      fx.font = `800 ${26 * K}px ui-sans-serif, system-ui`;
+      fx.fillText(`${t.move.from} → ${t.move.to}`, x + 12 * K, y + T - 30 * K);
+      fx.font = `700 ${15 * K}px ui-sans-serif, system-ui`;
+      fx.fillText(`epoch ${t.move.epoch}`, x + 12 * K, y + T - 12 * K);
     }
     fx.strokeStyle = "rgba(255,255,255,.08)"; fx.lineWidth = 1;
     fx.strokeRect(x + 0.5, y + 0.5, T - 1, T - 1);
     // Owner badge.
     const col = down(t) ? "#ff4d6d" : NODE[t.owner] ?? "#555";
-    fx.fillStyle = "rgba(7,4,15,.85)"; fx.fillRect(x + 5, y + 5, 30, 30);
-    fx.fillStyle = col; fx.fillRect(x + 6, y + 6, 28, 28);
-    fx.fillStyle = "#07040f"; fx.font = "800 17px ui-sans-serif, system-ui";
-    fx.fillText(t.owner ?? "·", x + 15, y + 26);
+    const b = 30 * K;
+    fx.fillStyle = "rgba(7,4,15,.85)"; fx.fillRect(x + 5 * K, y + 5 * K, b, b);
+    fx.fillStyle = col; fx.fillRect(x + 6 * K, y + 6 * K, b - 2 * K, b - 2 * K);
+    fx.fillStyle = "#07040f"; fx.font = `800 ${17 * K}px ui-sans-serif, system-ui`;
+    fx.textAlign = "center"; fx.fillText(t.owner ?? "·", x + 5 * K + b / 2, y + 26 * K); fx.textAlign = "left";
+  }
+  // A kill: flash the picture and stamp the command over it.
+  const f = state.failover, since = f ? Date.now() - f.at : Infinity;
+  if (since < 1800) {
+    const a = 1 - since / 1800;
+    fx.fillStyle = `rgba(255,30,70,${0.35 * a})`; fx.fillRect(0, 0, PX, PX);
+    fx.font = `900 ${64 * K}px ui-sans-serif, system-ui`; fx.textAlign = "center";
+    fx.lineWidth = 8 * K; fx.strokeStyle = `rgba(7,4,15,${a})`; fx.fillStyle = `rgba(255,255,255,${a})`;
+    fx.strokeText(`kill -9 node ${f.node}`, PX / 2, PX / 2); fx.fillText(`kill -9 node ${f.node}`, PX / 2, PX / 2);
+    fx.textAlign = "left";
   }
   requestAnimationFrame(frame);
 }
@@ -238,6 +281,9 @@ function render() {
   $("violations").textContent = s.violations;
   $("vio-box").className = `metric ${s.violations ? "bad" : "good"}`;
   $("caption").textContent = caption(off);
+  $("bigv").textContent = a?.checked ? a.checked.toLocaleString() : "–";
+  $("bigk").textContent = a?.checked ? `acknowledged paints audited live · ${a.missing + a.wrong} lost or altered` : "acknowledged paints, audited live";
+  $("bigv").style.color = a?.missing || a?.wrong ? "var(--bad)" : "";
 
   const v = state.verify;
   $("art").className = `art ${v?.ok ? "ok" : ""}`;
@@ -259,8 +305,12 @@ function render() {
     if (v.error) items.unshift([false, `could not finish: ${v.error}`, ""]);
     const head = `<h3>${v.ok ? "Verified" : "Verification failed"} after ${v.kills} kill${v.kills === 1 ? "" : "s"}: ${v.failovers} tile failovers + ${v.rebalances} rebalances, ${n(v.reconnects)} reconnects</h3>`;
     if (shown === 0) shown = performance.now();
+    $("low").style.display = "";
     $("low").innerHTML = head + `<div class="check">` + items.map(([ok, t, sub], i) =>
       `<div class="${ok === false ? "x" : ""} ${performance.now() - shown > i * 450 ? "in" : ""}"><b>${ok === null ? "…" : ok ? "✓" : "✗"}</b><span>${t}<br><small>${sub}</small></span></div>`).join("") + `</div>`;
+  } else if (STAGE) {
+    shown = 0;
+    $("low").style.display = "none";
   } else {
     shown = 0;
     const top = state.board?.top ?? [];
