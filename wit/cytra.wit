@@ -486,6 +486,10 @@ interface workflows {
   // id already exists.
   create: func(binding: string, id: option<string>, params: list<u8>) -> result<string, string>;
   status: func(binding: string, id: string) -> result<instance-info, string>;
+  // Like `status`, but an instance that does not exist is `none`, not an
+  // error: an error is then always a failure to find out (an owner
+  // failing over, the bucket unreachable).
+  status-of: func(binding: string, id: string) -> result<option<instance-info>, string>;
   control: func(binding: string, id: string, action: instance-action) -> result<_, string>;
 }
 

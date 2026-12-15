@@ -325,10 +325,9 @@ pub async fn event(
             })?;
             Reply::Unit
         }
-        WorkflowOp::Status => match info(conn)? {
-            Some(i) => Reply::Bytes { data: serde_json::to_vec(&i)? },
-            None => error("workflow instance not found"),
-        },
+        // `null` when the cell holds no instance (a create that never
+        // committed): callers tell "no such instance" from failures by it.
+        WorkflowOp::Status => Reply::Bytes { data: serde_json::to_vec(&info(conn)?)? },
         WorkflowOp::Pause => {
             let Some(inst) = current else { return Ok(error("workflow instance not found")) };
             match inst.status.as_str() {

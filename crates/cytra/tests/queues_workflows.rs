@@ -703,6 +703,26 @@ async fn queue_delivers_messages_sent_before_its_consumer_was_deployed() {
 // Workflows
 // ---------------------------------------------------------------------------
 
+/// `Workflow::find` answers None for an instance that does not exist (an
+/// unknown id, an invalid one) and a handle for one that does: absence is
+/// an answer, not an error to recognize by its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_find_tells_absence_from_failure() {
+    let fleet = qw_fleet().await;
+    let n = fleet.node("a", |_| {}).await;
+    assert_eq!(get(&n, "/wf-find/SIGNUP/nobody").await, (200, "none".to_string()));
+    assert_eq!(get(&n, "/wf-find/SIGNUP/not%20an%20id").await, (200, "none".to_string()));
+    wf_create(&n, "found", serde_json::json!({ "name": "fay" })).await;
+    eventually("found", Duration::from_secs(10), async || {
+        let (s, body) = get(&n, "/wf-find/SIGNUP/found").await;
+        s == 200 && body != "none"
+    })
+    .await;
+    // The old call still errors for absence.
+    assert_eq!(get(&n, "/wf/SIGNUP/nobody").await.0, 404);
+    n.node.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn workflow_runs_steps_and_sleeps_via_alarm() {
     let fleet = qw_fleet().await;

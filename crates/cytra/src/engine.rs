@@ -1412,18 +1412,25 @@ impl HostState {
     /// Resolve a workflow instance that must already exist. Checking the
     /// ownership record first keeps unknown ids from creating cells.
     fn existing_instance(&self, binding: &str, id: &str) -> impl std::future::Future<Output = Result<Scope, String>> + Send + 'static {
+        let found = self.find_instance(binding, id);
+        async move { found.await?.ok_or_else(|| "workflow instance not found".into()) }
+    }
+
+    /// The cell of a workflow instance, or None when there is no such
+    /// instance (no ownership record, or not a valid id).
+    fn find_instance(&self, binding: &str, id: &str) -> impl std::future::Future<Output = Result<Option<Scope>, String>> + Send + 'static {
         let resolved = self.workflow_name(binding);
         let id = id.to_string();
         async move {
             let (node, name) = resolved?;
             if !crate::workflow::valid_id(&id) {
-                return Err("workflow instance not found".into());
+                return Ok(None);
             }
             let scope = Scope::Workflow { name, id };
             let key = format!("cells/{}/own.json", scope.key());
             match node.bucket.get(&key).await {
-                Ok(Some(_)) => Ok(scope),
-                Ok(None) => Err("workflow instance not found".into()),
+                Ok(Some(_)) => Ok(Some(scope)),
+                Ok(None) => Ok(None),
                 Err(e) => Err(format!("{e:#}")),
             }
         }
@@ -1508,16 +1515,22 @@ impl cytra::app::workflows::Host for HostState {
     }
 
     async fn status(&mut self, binding: String, id: String) -> Result<InstanceInfo, String> {
+        self.status_of(binding, id).await?.ok_or_else(|| "workflow instance not found".into())
+    }
+
+    async fn status_of(&mut self, binding: String, id: String) -> Result<Option<InstanceInfo>, String> {
         self.output_point().await?;
-        let scope = self.existing_instance(&binding, &id).await?;
+        let Some(scope) = self.find_instance(&binding, &id).await? else { return Ok(None) };
         match self.service(scope, Event::Workflow { op: types::WorkflowOp::Status }).await? {
             Reply::Bytes { data } => {
-                let info: crate::workflow::Info = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-                Ok(InstanceInfo {
+                let Some(info) = serde_json::from_slice::<Option<crate::workflow::Info>>(&data).map_err(|e| e.to_string())? else {
+                    return Ok(None);
+                };
+                Ok(Some(InstanceInfo {
                     status: instance_status(&info.status),
                     output: info.output.map(|v| serde_json::to_vec(&v).unwrap_or_default()),
                     error: info.error,
-                })
+                }))
             }
             other => Err(format!("unexpected reply {other:?}")),
         }

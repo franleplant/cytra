@@ -1530,6 +1530,13 @@ impl Workflow {
             id,
         })
     }
+    /// A handle to an existing instance, or None when there is no instance
+    /// with this id. An error is a failure to find out (retry it), never
+    /// "not found".
+    pub fn find(&self, id: &str) -> Result<Option<WorkflowInstance>> {
+        Ok(wit_workflows::status_of(&self.0, id)?.map(|_| WorkflowInstance { binding: self.0.clone(), id: id.to_string() }))
+    }
+
     /// A handle to an existing instance (an error when it does not exist).
     pub fn get(&self, id: &str) -> Result<WorkflowInstance> {
         let inst = WorkflowInstance {
