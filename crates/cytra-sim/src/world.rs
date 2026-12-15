@@ -259,7 +259,7 @@ impl World {
             let mine = self.mine(i);
             let n = &mut self.nodes[i];
             n.phase = match (&step.action, n.phase) {
-                (Action::Acquire, _) => Phase::Acquired,
+                (Action::Acquire | Action::Resume, _) => Phase::Acquired,
                 (Action::Restore, _) => Phase::Opening,
                 (Action::ProveOpen, _) => {
                     if mine {
@@ -413,12 +413,17 @@ impl SimEnv {
         Ok(())
     }
 
-    fn infer_cas(old: Option<&Own>, new: &Own) -> Action {
+    /// The spec action a CAS performed, for a CAS whose answer was lost (the
+    /// protocol never reports it). Settle is the activation's CAS, before
+    /// the restore: a node still in `Acquired`. An active cell's follower
+    /// change is Reconfigure, even from no followers (all of them were
+    /// replaced away).
+    fn infer_cas(old: Option<&Own>, new: &Own, phase: Phase) -> Action {
         match old {
             None => Action::Acquire,
             Some(o) if new.epoch > o.epoch => Action::Acquire,
             Some(_) if new.released() => Action::Release,
-            Some(o) if o.fol.is_empty() || !o.recs.is_empty() => Action::Settle,
+            Some(_) if phase == Phase::Acquired => Action::Settle,
             Some(_) => Action::Reconfigure,
         }
     }
@@ -474,7 +479,7 @@ impl Env for SimEnv {
             if t.to_string() != etag || own.epoch > w.cfg.max_epoch {
                 return Ok(Cas::Conflict);
             }
-            action = Self::infer_cas(Some(&cur), own);
+            action = Self::infer_cas(Some(&cur), own, w.nodes[self.i].phase);
             if own.epoch > cur.epoch {
                 w.writers.entry(own.epoch).or_default().insert(self.me.node.clone());
                 if !cur.released() && cur.node != self.me.node {
@@ -699,7 +704,9 @@ fn options(cfg: &Config) -> Options {
 
 /// After an activation or a cell step failed: a fenced cell stops; any
 /// other failure abandons the activation, which the specs model as a crash
-/// of the node's local state.
+/// of the node's local state (Crash, Restart). A later activation of the
+/// same cell either acquires a new epoch or, finding its own unsettled
+/// record, resumes it (Resume).
 fn give_up(w: &Rc<RefCell<World>>, i: usize, e: &anyhow::Error) {
     let mut ww = w.borrow_mut();
     let name = ww.nodes[i].name.clone();
