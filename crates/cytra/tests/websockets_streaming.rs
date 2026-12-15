@@ -812,3 +812,29 @@ async fn outbound_websocket_closes_when_the_owner_fails_over() {
     assert_eq!(alive.node.ws.clients(), 1);
     alive.node.shutdown().await;
 }
+
+/// A graceful shutdown of an edge node closes its client connections and
+/// tells their actor (owned by a peer) at once, with the close code the
+/// edge sent (1001, going away). (When the shutdown refused its own
+/// dispatches first, the actor was never told.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graceful_shutdown_of_an_edge_tells_the_actor() {
+    let fleet = chat().await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+    assert_eq!(json(&a, "/room/e/members").await, serde_json::json!([]));
+    let scope = Scope::actor("Room", "e");
+    let owner = fleet.owner(&scope).await.unwrap().node;
+    let (a, b) = if owner == "b" { (a, b) } else { (b, a) };
+    let mut bob = connect(&b, "e", "bob").await;
+    let mut alice = connect(&a, "e", "alice").await;
+    send(&mut alice, "x").await;
+    assert_eq!(recv(&mut bob).await, "alice: x");
+    assert_eq!(recv(&mut alice).await, "alice: x");
+    a.node.shutdown().await;
+    eventually("close event for alice", Duration::from_secs(5), async || {
+        json(&b, "/room/e/closes").await == serde_json::json!([{ "user": "alice", "code": 1001, "clean": true }])
+    })
+    .await;
+    b.node.shutdown().await;
+}

@@ -13,6 +13,10 @@ struct Args {
     /// Buckets to create at startup.
     #[arg(long = "bucket")]
     buckets: Vec<String>,
+    /// Keep object bodies in memory: nothing survives the process, and no
+    /// request waits on the disk.
+    #[arg(long)]
+    memory: bool,
 }
 
 #[tokio::main]
@@ -22,6 +26,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     let s3 = local_s3::LocalS3::new(&args.data)?;
+    let s3 = if args.memory { s3.in_memory() } else { s3 };
     for b in &args.buckets {
         s3.create_bucket(b)?;
     }

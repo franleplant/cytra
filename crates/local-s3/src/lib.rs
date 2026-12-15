@@ -17,6 +17,18 @@
 //! DeleteObjects, CopyObject, multipart uploads, and `x-amz-meta-*` metadata.
 //! Requests are path-style (`/bucket/key`). Signatures are not verified: this
 //! is a local development and test server, so bind it to loopback.
+//!
+//! [`LocalS3::in_memory`] keeps object bodies in memory instead of files
+//! (multipart parts are still staged on disk until completed). Nothing
+//! survives the process, and no request waits on the disk, which on a
+//! machine whose disk is also flushing other processes' writes keeps
+//! latency low enough for short node leases.
+//!
+//! On disk, a write is a temporary file, an `fsync`, a rename and an
+//! `fsync` of the directory. On macOS `fsync` hands data to the drive but
+//! does not flush the drive's cache (that is `F_FULLFSYNC`, which this
+//! development server does not issue), so a power loss can still lose
+//! recent writes there; a crash of the process cannot.
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
@@ -38,6 +50,16 @@ use std::sync::Mutex;
 /// keys like `a` and `a/b` never collide as file versus directory.
 const FILE_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.');
 
+/// Object file names: like FILE_SAFE but with `.` encoded too, so no object
+/// file name contains a dot, and temporary files (`<name>.tmp-<uuid>`) and
+/// the older layout's `<name>.meta` files can never be taken for objects.
+const OBJECT_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
+
+/// The first bytes of an object file: magic, then the metadata's length
+/// (u32 LE), the metadata (JSON) and the body. One file per object, so one
+/// rename commits an object, metadata and body together.
+const MAGIC: &[u8; 4] = b"LS3\x01";
+
 #[derive(Clone)]
 pub struct LocalS3 {
     root: Arc<PathBuf>,
@@ -50,9 +72,14 @@ pub struct LocalS3 {
     // update, which makes conditional writes atomic and reads see whole
     // objects. Requests on different keys run concurrently.
     stripes: Arc<Vec<tokio::sync::Mutex<()>>>,
+    // Object bodies by bucket and key, when the server keeps them in memory.
+    mem: Option<Arc<Mutex<MemBuckets>>>,
 }
 
 const STRIPES: usize = 256;
+
+/// In-memory object bodies: bucket -> key -> body.
+type MemBuckets = HashMap<String, HashMap<String, Bytes>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Meta {
@@ -62,17 +89,147 @@ struct Meta {
     content_type: Option<String>,
     #[serde(default)]
     user: BTreeMap<String, String>,
+    /// Stored in the older two-file layout (`<name>` + `<name>.meta`, with
+    /// dots kept in the name); read as such until the next write.
+    #[serde(skip)]
+    legacy: bool,
 }
 
 impl LocalS3 {
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
+        // Temporary files of writes that crashed before their rename were
+        // never committed. Swept here, before the server takes a request:
+        // later, a sweep could remove the file of a write in flight.
+        for bucket in std::fs::read_dir(&root)?.flatten() {
+            for e in std::fs::read_dir(bucket.path().join("objects")).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().contains(".tmp-") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
         Ok(LocalS3 {
             root: Arc::new(root),
             index: Arc::new(Mutex::new(HashMap::new())),
             stripes: Arc::new((0..STRIPES).map(|_| tokio::sync::Mutex::new(())).collect()),
+            mem: None,
         })
+    }
+
+    /// Keep object bodies in memory (see the module documentation). `root`
+    /// still holds multipart uploads in progress.
+    ///
+    /// Buckets already in `root` (from [`LocalS3::create_bucket`] or an
+    /// earlier run) stay, empty: objects on disk are not served, and a
+    /// warning says so.
+    pub fn in_memory(mut self) -> Self {
+        let mut buckets = MemBuckets::new();
+        for e in std::fs::read_dir(&*self.root).into_iter().flatten().flatten() {
+            let objects = e.path().join("objects");
+            if !objects.is_dir() {
+                continue;
+            }
+            let name = percent_decode_str(&e.file_name().to_string_lossy()).decode_utf8_lossy().to_string();
+            if std::fs::read_dir(&objects).map(|mut d| d.next().is_some()).unwrap_or(false) {
+                tracing::warn!(bucket = %name, dir = %objects.display(), "local-s3 keeps objects in memory: the objects already in this directory are not served");
+            }
+            buckets.insert(name, HashMap::new());
+        }
+        self.mem = Some(Arc::new(Mutex::new(buckets)));
+        self
+    }
+
+    /// Whether `bucket` exists; on disk, the first time, this also loads the
+    /// bucket's index (off the async workers).
+    async fn ensure_bucket(&self, bucket: &str) -> bool {
+        if let Some(m) = &self.mem {
+            return m.lock().unwrap().contains_key(bucket);
+        }
+        if self.index.lock().unwrap().contains_key(bucket) {
+            return true;
+        }
+        let (s3, b) = (self.clone(), bucket.to_string());
+        match io(move || s3.objects_dir(&b).is_dir().then(|| all_keys_from_disk(&s3, &b))).await {
+            Some(keys) => {
+                self.index
+                    .lock()
+                    .unwrap()
+                    .entry(bucket.to_string())
+                    .or_insert_with(|| keys.into_iter().collect());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Store an object's body and metadata. The caller holds the key's lock
+    /// and updates the index afterwards.
+    async fn store(&self, bucket: &str, key: &str, body: Bytes, meta: &Meta) -> std::io::Result<()> {
+        if let Some(m) = &self.mem {
+            m.lock().unwrap().entry(bucket.to_string()).or_default().insert(key.to_string(), body);
+            return Ok(());
+        }
+        let (path, legacy, meta) = (self.object_path(bucket, key), self.legacy_path(bucket, key), meta.clone());
+        io(move || {
+            write_object(&path, &body, &meta)?;
+            // A key the older layout held: its files go once the new one is
+            // committed (a crash in between leaves both; the new one wins).
+            if legacy != path {
+                let _ = std::fs::remove_file(meta_path(&legacy));
+                let _ = std::fs::remove_file(&legacy);
+            } else {
+                let _ = std::fs::remove_file(meta_path(&legacy));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// An object's body. The caller holds the key's lock.
+    async fn load(&self, bucket: &str, key: &str) -> std::io::Result<Bytes> {
+        if let Some(m) = &self.mem {
+            return m
+                .lock()
+                .unwrap()
+                .get(bucket)
+                .and_then(|b| b.get(key))
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, key.to_string()));
+        }
+        if self.meta(bucket, key).is_some_and(|m| m.legacy) {
+            let path = self.legacy_path(bucket, key);
+            return io(move || std::fs::read(&path)).await.map(Bytes::from);
+        }
+        let path = self.object_path(bucket, key);
+        let file = io(move || std::fs::read(&path)).await?;
+        let (_, at) = parse_header(&file).ok_or_else(|| std::io::Error::other("corrupt object file"))?;
+        Ok(Bytes::from(file).slice(at..))
+    }
+
+    /// Remove an object's body. The caller holds the key's lock.
+    async fn erase(&self, bucket: &str, key: &str) {
+        if let Some(m) = &self.mem {
+            if let Some(b) = m.lock().unwrap().get_mut(bucket) {
+                b.remove(key);
+            }
+            return;
+        }
+        let (p, legacy) = (self.object_path(bucket, key), self.legacy_path(bucket, key));
+        io(move || {
+            // The older layout's commit marker goes first, so a crash part
+            // way can never bring an old version back; then the object, and
+            // the removals reach the device with the directory.
+            let _ = std::fs::remove_file(meta_path(&legacy));
+            let _ = std::fs::remove_file(&legacy);
+            let _ = std::fs::remove_file(&p);
+            if let Some(dir) = p.parent() {
+                if let Err(e) = std::fs::File::open(dir).and_then(|d| fsync(&d)) {
+                    tracing::warn!(dir = %dir.display(), "fsync after a delete: {e}");
+                }
+            }
+        })
+        .await;
     }
 
     /// The lock of `bucket`/`key`, held across a whole request on that key.
@@ -101,6 +258,9 @@ impl LocalS3 {
 
     /// Create a bucket directory up front (also possible with `PUT /bucket`).
     pub fn create_bucket(&self, bucket: &str) -> std::io::Result<()> {
+        if let Some(m) = &self.mem {
+            m.lock().unwrap().entry(bucket.to_string()).or_default();
+        }
         std::fs::create_dir_all(self.objects_dir(bucket))?;
         std::fs::create_dir_all(self.uploads_dir(bucket))
     }
@@ -143,8 +303,11 @@ impl LocalS3 {
         self.bucket_dir(bucket).join("uploads")
     }
     fn object_path(&self, bucket: &str, key: &str) -> PathBuf {
-        self.objects_dir(bucket)
-            .join(utf8_percent_encode(key, FILE_SAFE).to_string())
+        self.objects_dir(bucket).join(utf8_percent_encode(key, OBJECT_SAFE).to_string())
+    }
+    /// Where the older layout kept `key`'s body (its metadata: `<path>.meta`).
+    fn legacy_path(&self, bucket: &str, key: &str) -> PathBuf {
+        self.objects_dir(bucket).join(utf8_percent_encode(key, FILE_SAFE).to_string())
     }
 }
 
@@ -153,7 +316,7 @@ type Index = HashMap<String, BTreeMap<String, Meta>>;
 /// The bucket's index, loading it from disk on first use.
 fn bucket_index<'a>(s3: &LocalS3, idx: &'a mut Index, bucket: &str) -> &'a mut BTreeMap<String, Meta> {
     idx.entry(bucket.to_string())
-        .or_insert_with(|| all_keys_from_disk(s3, bucket).into_iter().collect())
+        .or_insert_with(|| if s3.mem.is_some() { BTreeMap::new() } else { all_keys_from_disk(s3, bucket).into_iter().collect() })
 }
 
 fn meta_path(data: &Path) -> PathBuf {
@@ -162,24 +325,93 @@ fn meta_path(data: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn read_meta(data: &Path) -> Option<Meta> {
+/// An older-layout object's metadata.
+fn read_legacy_meta(data: &Path) -> Option<Meta> {
     let bytes = std::fs::read(meta_path(data)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let mut m: Meta = serde_json::from_slice(&bytes).ok()?;
+    m.legacy = true;
+    Some(m)
 }
 
-/// Write data and metadata via temp files and renames. The metadata rename is
-/// the commit point: an object without a `.meta` file does not exist.
-fn write_object(data_path: &Path, body: &[u8], meta: &Meta) -> std::io::Result<()> {
-    let tmp_data = data_path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let tmp_meta = data_path.with_extension(format!("tmpm-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp_data, body)?;
-    std::fs::write(&tmp_meta, serde_json::to_vec(meta).unwrap())?;
-    // Remove the old commit marker first so a crash between the renames
-    // leaves "absent", never new metadata over old data.
-    let _ = std::fs::remove_file(meta_path(data_path));
-    std::fs::rename(&tmp_data, data_path)?;
-    std::fs::rename(&tmp_meta, meta_path(data_path))?;
-    Ok(())
+/// The metadata in an object file's header, and where its body starts.
+fn parse_header(file: &[u8]) -> Option<(Meta, usize)> {
+    if file.len() < 8 || &file[..4] != MAGIC {
+        return None;
+    }
+    let n = u32::from_le_bytes(file[4..8].try_into().ok()?) as usize;
+    let meta = serde_json::from_slice(file.get(8..8 + n)?).ok()?;
+    Some((meta, 8 + n))
+}
+
+/// An object file's metadata, reading only its header.
+fn read_header(path: &Path) -> Option<Meta> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    if &head[..4] != MAGIC {
+        return None;
+    }
+    let n = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
+    let mut meta = vec![0u8; n];
+    f.read_exact(&mut meta).ok()?;
+    serde_json::from_slice(&meta).ok()
+}
+
+/// Write an object (header and body) to a temporary file, flush it to the
+/// device, and rename it over the object's path: the rename is the commit
+/// point, so the object is either the old one or the new one, whole, even
+/// across a crash or an error part way.
+fn write_object(path: &Path, body: &[u8], meta: &Meta) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let meta = serde_json::to_vec(meta).unwrap();
+    let result = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(MAGIC)?;
+        f.write_all(&(meta.len() as u32).to_le_bytes())?;
+        f.write_all(&meta)?;
+        f.write_all(body)?;
+        fsync(&f)?;
+        std::fs::rename(&tmp, path)?;
+        // Committed. The rename reaches the device with the directory; a
+        // failure there is logged, not returned: the object is the new one
+        // now, and the caller must index it as such.
+        if let Some(dir) = path.parent() {
+            if let Err(e) = std::fs::File::open(dir).and_then(|d| fsync(&d)) {
+                tracing::warn!(dir = %dir.display(), "fsync after a write: {e}");
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Hand a file's data to the device (`fsync`, not a full cache flush: this
+/// is a development server, and a full flush per write is what makes disks
+/// stall for everyone else).
+fn fsync(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    f.sync_data()
+}
+
+/// Run file IO on the blocking pool. Under disk pressure (another process
+/// flushing the drive cache, say) a write or rename can block for a long
+/// time; on the async workers it would hold up every request, including
+/// reads of other keys that need no IO at all.
+async fn io<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.expect("local-s3 file IO panicked")
 }
 
 fn etag_of(body: &[u8]) -> String {
@@ -255,6 +487,20 @@ fn etag_matches(cond: &str, etag: &str) -> bool {
 
 async fn handle(State(s3): State<LocalS3>, req: Request<Body>) -> Response {
     let (parts, body) = req.into_parts();
+    let body = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "IncompleteBody", &e.to_string()),
+    };
+    // From here a request runs to the end in its own task, even if the
+    // client goes away and the server drops this future: a write must not
+    // stop between its precondition check, its file IO and its index update
+    // (or with its key lock released while its IO still runs).
+    tokio::spawn(serve(s3, parts, body))
+        .await
+        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()))
+}
+
+async fn serve(s3: LocalS3, parts: axum::http::request::Parts, body: Bytes) -> Response {
     let raw_path = parts.uri.path().to_string();
     let path = percent_decode_str(raw_path.trim_start_matches('/'))
         .decode_utf8_lossy()
@@ -264,19 +510,20 @@ async fn handle(State(s3): State<LocalS3>, req: Request<Body>) -> Response {
         None => (path.clone(), String::new()),
     };
     let q = query_map(&parts.uri);
-    let body = match axum::body::to_bytes(body, usize::MAX).await {
-        Ok(b) => b,
-        Err(e) => return error(StatusCode::BAD_REQUEST, "IncompleteBody", &e.to_string()),
-    };
     tracing::debug!(method = %parts.method, bucket, key, "local-s3 request");
     if bucket.is_empty() {
         return list_buckets(&s3).await;
     }
-    let bucket_exists = s3.objects_dir(&bucket).is_dir();
+    let bucket_exists = s3.ensure_bucket(&bucket).await;
     let m = &parts.method;
     if key.is_empty() {
         return match *m {
-            Method::PUT => match s3.create_bucket(&bucket) {
+            Method::PUT => match io({
+                let (s3, bucket) = (s3.clone(), bucket.clone());
+                move || s3.create_bucket(&bucket)
+            })
+            .await
+            {
                 Ok(()) => empty(StatusCode::OK),
                 Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
             },
@@ -291,6 +538,13 @@ async fn handle(State(s3): State<LocalS3>, req: Request<Body>) -> Response {
     if !bucket_exists {
         return error(StatusCode::NOT_FOUND, "NoSuchBucket", &bucket);
     }
+    // Upload ids are ours (32 hex digits) and name a directory: refuse any
+    // other, such as `../x`.
+    if let Some(id) = q.get("uploadId") {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return error(StatusCode::NOT_FOUND, "NoSuchUpload", id);
+        }
+    }
     match *m {
         Method::PUT if q.contains_key("uploadId") => upload_part(&s3, &bucket, &q, body).await,
         Method::PUT => {
@@ -302,15 +556,14 @@ async fn handle(State(s3): State<LocalS3>, req: Request<Body>) -> Response {
         }
         Method::GET | Method::HEAD => get_object(&s3, &bucket, &key, &parts.headers, *m == Method::HEAD).await,
         Method::DELETE if q.contains_key("uploadId") => {
-            let _ = std::fs::remove_dir_all(s3.uploads_dir(&bucket).join(&q["uploadId"]));
+            let dir = s3.uploads_dir(&bucket).join(&q["uploadId"]);
+            io(move || std::fs::remove_dir_all(dir)).await.ok();
             empty(StatusCode::NO_CONTENT)
         }
         Method::DELETE => {
             let _k = s3.key_lock(&bucket, &key).await;
             s3.index_remove(&bucket, &key);
-            let p = s3.object_path(&bucket, &key);
-            let _ = std::fs::remove_file(meta_path(&p));
-            let _ = std::fs::remove_file(&p);
+            s3.erase(&bucket, &key).await;
             empty(StatusCode::NO_CONTENT)
         }
         Method::POST if q.contains_key("uploads") => create_multipart(&s3, &bucket, &key, &parts.headers).await,
@@ -364,7 +617,6 @@ fn write_precondition(h: &HeaderMap, existing: Option<&Meta>) -> Option<Response
 
 async fn put_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, body: Bytes) -> Response {
     let _k = s3.key_lock(bucket, key).await;
-    let path = s3.object_path(bucket, key);
     if let Some(resp) = write_precondition(h, s3.meta(bucket, key).as_ref()) {
         return resp;
     }
@@ -374,8 +626,9 @@ async fn put_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, body: 
         last_modified: now_millis(),
         content_type: header(h, "content-type").map(String::from),
         user: user_meta(h),
+        legacy: false,
     };
-    if let Err(e) = write_object(&path, &body, &meta) {
+    if let Err(e) = s3.store(bucket, key, body, &meta).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
     s3.index_insert(bucket, key, meta.clone());
@@ -391,27 +644,29 @@ async fn copy_object(s3: &LocalS3, bucket: &str, key: &str, src: &str, h: &Heade
     };
     // The source as one committed version (under its lock), then the
     // destination under its own: never two key locks at once.
+    if !s3.ensure_bucket(src_bucket).await {
+        return error(StatusCode::NOT_FOUND, "NoSuchBucket", src_bucket);
+    }
     let (src_meta, data) = {
         let _k = s3.key_lock(src_bucket, src_key).await;
-        let src_path = s3.object_path(src_bucket, src_key);
         let Some(src_meta) = s3.meta(src_bucket, src_key) else {
             return error(StatusCode::NOT_FOUND, "NoSuchKey", src_key);
         };
-        match std::fs::read(&src_path) {
+        match s3.load(src_bucket, src_key).await {
             Ok(d) => (src_meta, d),
             Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
         }
     };
     let _k = s3.key_lock(bucket, key).await;
-    let dst = s3.object_path(bucket, key);
     if let Some(resp) = write_precondition(h, s3.meta(bucket, key).as_ref()) {
         return resp;
     }
     let meta = Meta {
         last_modified: now_millis(),
+        legacy: false,
         ..src_meta
     };
-    if let Err(e) = write_object(&dst, &data, &meta) {
+    if let Err(e) = s3.store(bucket, key, data, &meta).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
     s3.index_insert(bucket, key, meta.clone());
@@ -441,7 +696,6 @@ fn parse_range(spec: &str, size: u64) -> Option<(u64, u64)> {
 
 async fn get_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, head: bool) -> Response {
     let _k = s3.key_lock(bucket, key).await;
-    let path = s3.object_path(bucket, key);
     let Some(meta) = s3.meta(bucket, key) else {
         return if head { empty(StatusCode::NOT_FOUND) } else { error(StatusCode::NOT_FOUND, "NoSuchKey", key) };
     };
@@ -456,9 +710,9 @@ async fn get_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, head: 
         }
     }
     let data = if head {
-        Vec::new()
+        Bytes::new()
     } else {
-        match std::fs::read(&path) {
+        match s3.load(bucket, key).await {
             Ok(d) => d,
             Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
         }
@@ -479,7 +733,7 @@ async fn get_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, head: 
             return error(StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange", range);
         };
         let len = end - start + 1;
-        let body = if head { Vec::new() } else { data[start as usize..=end as usize].to_vec() };
+        let body = if head { Bytes::new() } else { data.slice(start as usize..=end as usize) };
         return builder
             .status(StatusCode::PARTIAL_CONTENT)
             .header("content-range", format!("bytes {start}-{end}/{}", meta.size))
@@ -498,14 +752,28 @@ async fn get_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, head: 
 fn all_keys_from_disk(s3: &LocalS3, bucket: &str) -> Vec<(String, Meta)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(s3.objects_dir(bucket)) else { return out };
+    let mut current = HashMap::new();
+    let mut legacy = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let Some(stem) = name.strip_suffix(".meta") else { continue };
-        let key = percent_decode_str(stem).decode_utf8_lossy().to_string();
-        if let Some(meta) = read_meta(&entry.path().with_file_name(stem)) {
-            out.push((key, meta));
+        if let Some(stem) = name.strip_suffix(".meta") {
+            // The older layout: `<stem>` holds the body (dots kept).
+            let key = percent_decode_str(stem).decode_utf8_lossy().to_string();
+            if let Some(meta) = read_legacy_meta(&entry.path().with_file_name(stem)) {
+                legacy.push((key, meta));
+            }
+        } else if !name.contains('.') {
+            if let Some(meta) = read_header(&entry.path()) {
+                current.insert(percent_decode_str(&name).decode_utf8_lossy().to_string(), meta);
+            }
         }
     }
+    // An object in both layouts (a crash after the new write committed,
+    // before the old files went): the new one.
+    for (key, meta) in legacy {
+        current.entry(key).or_insert(meta);
+    }
+    out.extend(current);
     out
 }
 
@@ -592,11 +860,25 @@ async fn list_objects(s3: &LocalS3, bucket: &str, q: &BTreeMap<String, String>) 
 
 async fn list_buckets(s3: &LocalS3) -> Response {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListAllMyBucketsResult><Buckets>");
-    if let Ok(rd) = std::fs::read_dir(&*s3.root) {
-        for e in rd.flatten().filter(|e| e.path().is_dir()) {
-            let name = percent_decode_str(&e.file_name().to_string_lossy()).decode_utf8_lossy().to_string();
-            out += &format!("<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(&name), iso8601(0));
+    let mut names: Vec<String> = match &s3.mem {
+        Some(m) => m.lock().unwrap().keys().cloned().collect(),
+        None => {
+            let root = s3.root.clone();
+            io(move || {
+                std::fs::read_dir(&*root)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| percent_decode_str(&e.file_name().to_string_lossy()).decode_utf8_lossy().to_string())
+                    .collect()
+            })
+            .await
         }
+    };
+    names.sort();
+    for name in names {
+        out += &format!("<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(&name), iso8601(0));
     }
     out += "</Buckets></ListAllMyBucketsResult>";
     xml(StatusCode::OK, out)
@@ -629,9 +911,7 @@ async fn delete_objects(s3: &LocalS3, bucket: &str, body: &[u8]) -> Response {
     for key in xml_texts(body, "Key") {
         let _k = s3.key_lock(bucket, &key).await;
         s3.index_remove(bucket, &key);
-        let p = s3.object_path(bucket, &key);
-        let _ = std::fs::remove_file(meta_path(&p));
-        let _ = std::fs::remove_file(&p);
+        s3.erase(bucket, &key).await;
         out += &format!("<Deleted><Key>{}</Key></Deleted>", xml_escape(&key));
     }
     out += "</DeleteResult>";
@@ -653,9 +933,8 @@ async fn create_multipart(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap) 
         content_type: header(h, "content-type").map(String::from),
         user: user_meta(h),
     };
-    if let Err(e) = std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::write(dir.join("info.json"), serde_json::to_vec(&info).unwrap()))
-    {
+    let info = serde_json::to_vec(&info).unwrap();
+    if let Err(e) = io(move || std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("info.json"), info))).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
     xml(
@@ -673,14 +952,21 @@ async fn upload_part(s3: &LocalS3, bucket: &str, q: &BTreeMap<String, String>, b
     let Some(n) = q.get("partNumber").and_then(|v| v.parse::<u32>().ok()) else {
         return error(StatusCode::BAD_REQUEST, "InvalidArgument", "partNumber");
     };
-    if !dir.is_dir() {
-        return error(StatusCode::NOT_FOUND, "NoSuchUpload", &q["uploadId"]);
-    }
-    if let Err(e) = std::fs::write(dir.join(format!("part-{n:05}")), &body) {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
+    let etag = etag_of(&body);
+    let written = io(move || {
+        if !dir.is_dir() {
+            return Ok(false);
+        }
+        std::fs::write(dir.join(format!("part-{n:05}")), &body).map(|_| true)
+    })
+    .await;
+    match written {
+        Ok(true) => {}
+        Ok(false) => return error(StatusCode::NOT_FOUND, "NoSuchUpload", &q["uploadId"]),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
     }
     let mut r = empty(StatusCode::OK);
-    r.headers_mut().insert("etag", HeaderValue::from_str(&etag_of(&body)).unwrap());
+    r.headers_mut().insert("etag", HeaderValue::from_str(&etag).unwrap());
     r
 }
 
@@ -693,22 +979,36 @@ async fn complete_multipart(
     body: &[u8],
 ) -> Response {
     let dir = s3.uploads_dir(bucket).join(upload_id);
-    let Ok(info) = std::fs::read(dir.join("info.json"))
-        .map_err(|_| ())
-        .and_then(|b| serde_json::from_slice::<UploadInfo>(&b).map_err(|_| ()))
-    else {
-        return error(StatusCode::NOT_FOUND, "NoSuchUpload", upload_id);
-    };
-    let mut data = Vec::new();
     let numbers: Vec<u32> = xml_texts(body, "PartNumber").iter().filter_map(|n| n.parse().ok()).collect();
-    for n in &numbers {
-        match std::fs::read(dir.join(format!("part-{n:05}"))) {
-            Ok(p) => data.extend_from_slice(&p),
-            Err(_) => return error(StatusCode::BAD_REQUEST, "InvalidPart", &n.to_string()),
-        }
+    enum Read {
+        NoUpload,
+        BadPart(u32),
+        Parts(UploadInfo, Vec<u8>),
     }
+    let (d, nums) = (dir.clone(), numbers.clone());
+    let read = io(move || {
+        let Ok(info) = std::fs::read(d.join("info.json"))
+            .map_err(|_| ())
+            .and_then(|b| serde_json::from_slice::<UploadInfo>(&b).map_err(|_| ()))
+        else {
+            return Read::NoUpload;
+        };
+        let mut data = Vec::new();
+        for n in nums {
+            match std::fs::read(d.join(format!("part-{n:05}"))) {
+                Ok(p) => data.extend_from_slice(&p),
+                Err(_) => return Read::BadPart(n),
+            }
+        }
+        Read::Parts(info, data)
+    })
+    .await;
+    let (info, data) = match read {
+        Read::NoUpload => return error(StatusCode::NOT_FOUND, "NoSuchUpload", upload_id),
+        Read::BadPart(n) => return error(StatusCode::BAD_REQUEST, "InvalidPart", &n.to_string()),
+        Read::Parts(info, data) => (info, data),
+    };
     let _k = s3.key_lock(bucket, key).await;
-    let path = s3.object_path(bucket, key);
     if let Some(resp) = write_precondition(h, s3.meta(bucket, key).as_ref()) {
         return resp;
     }
@@ -718,12 +1018,13 @@ async fn complete_multipart(
         last_modified: now_millis(),
         content_type: info.content_type,
         user: info.user,
+        legacy: false,
     };
-    if let Err(e) = write_object(&path, &data, &meta) {
+    if let Err(e) = s3.store(bucket, key, Bytes::from(data), &meta).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
     s3.index_insert(bucket, key, meta.clone());
-    let _ = std::fs::remove_dir_all(&dir);
+    io(move || std::fs::remove_dir_all(dir)).await.ok();
     debug_assert_eq!(info.key, key);
     xml(
         StatusCode::OK,

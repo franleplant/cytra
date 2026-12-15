@@ -130,6 +130,10 @@ enum Cmd {
         listen: SocketAddr,
         #[arg(long = "create-bucket")]
         buckets: Vec<String>,
+        /// Keep object bodies in memory: nothing survives the process, and
+        /// no request waits on the disk.
+        #[arg(long)]
+        memory: bool,
     },
 }
 
@@ -348,12 +352,14 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::D1 { op } => d1_cli(op).await,
-        Cmd::S3 { data, listen, buckets } => {
+        Cmd::S3 { data, listen, buckets, memory } => {
             let s3 = local_s3::LocalS3::new(&data)?;
+            let s3 = if memory { s3.in_memory() } else { s3 };
             for b in &buckets {
                 s3.create_bucket(b)?;
             }
-            eprintln!("local-s3 serving {} on http://{listen}", data.display());
+            let what = if memory { "objects in memory".to_string() } else { data.display().to_string() };
+            eprintln!("local-s3 serving {what} on http://{listen}");
             s3.serve(listen).await
         }
     }
@@ -530,6 +536,11 @@ async fn diagnose(bucket: Bucket) -> Result<()> {
     let mut failures = 0;
     for (key, _) in bucket.list("nodes/").await? {
         let Some((lease, _)) = bucket.get_json::<NodeLease>(&key).await? else { continue };
+        if lease.expires_ms == 0 {
+            // A graceful shutdown's release; the next session replaces it.
+            println!("-- node {} stopped (lease released)", lease.node);
+            continue;
+        }
         if lease.expires_ms <= now_ms() {
             println!("-- node {} lease expired {}ms ago", lease.node, now_ms() - lease.expires_ms);
             continue;

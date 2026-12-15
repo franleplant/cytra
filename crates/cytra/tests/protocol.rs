@@ -28,35 +28,6 @@ async fn epochs(fleet: &Fleet, scope: &Scope) -> Vec<u64> {
     v
 }
 
-/// A node whose lease writes are slow (4 s of a 9 s lease) keeps its lease:
-/// renewals are due every 3 s, counted from the previous start, so with
-/// 4 s writes each starts as the previous one ends, 4 s into the lease it
-/// extends, and lands at 8 s, 1 s early. Counted from the end of the
-/// previous write, a renewal starts 7 s into that lease and lands at 11 s,
-/// 2 s late, and the node fences itself on the next request while healthy
-/// (about 12 s in).
-#[tokio::test(flavor = "multi_thread")]
-async fn slow_lease_writes_do_not_fence_a_healthy_node() {
-    let fleet = Fleet::new(&[]).await;
-    let a = fleet
-        .node("a", |c| {
-            c.ttl = Duration::from_millis(9000);
-            c.lease_write_delay = Some(Duration::from_millis(4000));
-        })
-        .await;
-    let until = std::time::Instant::now() + Duration::from_secs(16);
-    let mut n = 0;
-    while std::time::Instant::now() < until {
-        let (status, body) = post(&a, "/counter/lease/inc").await;
-        assert_eq!(status, 200, "request {n}: {body}");
-        assert!(!a.node.is_fenced(), "fenced after {n} requests");
-        n += 1;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(n > 20, "only {n} requests in 16 s");
-    a.node.shutdown().await;
-}
-
 /// A takeover whose recovery cannot finish (the only follower of the owed
 /// epoch is down) keeps its epoch while it retries: each attempt resumes
 /// the record it acquired instead of acquiring a new epoch. (Every retry
@@ -438,14 +409,25 @@ fn which(bin: &str) -> Result<std::path::PathBuf, ()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn placement_spreads_unowned_cells() {
     let fleet = Fleet::new(&[]).await;
-    let a = fleet.node("a", |_| {}).await;
-    let b = fleet.node("b", |_| {}).await;
+    // Placement only: rebalancing would release idle cells while the 30
+    // requests run (on a loaded machine they take long enough for the first
+    // cells to count as idle), and a released cell is resident nowhere.
+    let a = fleet.node("a", |c| c.rebalance = false).await;
+    let b = fleet.node("b", |c| c.rebalance = false).await;
     // Both nodes see each other's leases.
     tokio::time::sleep(Duration::from_millis(500)).await;
     for i in 0..30 {
         assert_eq!(post(&a, &format!("/counter/p{i}/inc")).await.1, "1");
     }
-    let (on_a, on_b) = (a.node.resident().len(), b.node.resident().len());
+    // Count by ownership record, which is what placement decided.
+    let (mut on_a, mut on_b) = (0, 0);
+    for i in 0..30 {
+        match fleet.owner(&Scope::actor("Counter", &format!("p{i}"))).await.map(|o| o.node) {
+            Some(n) if n == "a" => on_a += 1,
+            Some(n) if n == "b" => on_b += 1,
+            _ => {}
+        }
+    }
     assert!(on_a >= 5 && on_b >= 5, "unbalanced placement: a={on_a} b={on_b}");
     for i in 0..30 {
         assert_eq!(value(&get(&b, &format!("/counter/p{i}")).await.1), 1);

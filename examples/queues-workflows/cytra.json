@@ -7,7 +7,8 @@
       { "binding": "JOBS", "queue": "jobs" },
       { "binding": "BATCH", "queue": "batched" },
       { "binding": "SERIAL", "queue": "serial" },
-      { "binding": "PAIR", "queue": "pair" }
+      { "binding": "PAIR", "queue": "pair" },
+      { "binding": "SPREAD", "queue": "spread" }
     ],
     "consumers": [
       {
@@ -21,7 +22,8 @@
       { "queue": "jobs-dlq", "max_batch_timeout": 0 },
       { "queue": "batched", "max_batch_size": 5, "max_batch_timeout": 2 },
       { "queue": "serial", "max_batch_size": 1, "max_batch_timeout": 0, "max_concurrency": 1 },
-      { "queue": "pair", "max_batch_size": 1, "max_batch_timeout": 0, "max_concurrency": 2 }
+      { "queue": "pair", "max_batch_size": 1, "max_batch_timeout": 0, "max_concurrency": 2 },
+      { "queue": "spread", "max_batch_size": 1, "max_batch_timeout": 0, "max_concurrency": 6 }
     ]
   },
   "workflows": [

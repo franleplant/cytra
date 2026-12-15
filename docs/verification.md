@@ -155,7 +155,12 @@ static assets, cron, alarms).
   recovery seals every follower that answers and takes the longest
   fragment, which tolerates one follower losing its disk but not all.
 - Reads by a deposed owner are bounded by its lease (plus a 1 s guard
-  band at takeover), not by the protocol.
+  band at takeover), not by the protocol. The node enforces the bound with
+  a timer that fences it at its lease expiry and by refusing a renewal that
+  lands after it; `crates/cytra/tests/hardening.rs` tests both. The specs
+  and the simulator do not model reads, clocks or in-flight renewals (a
+  renewal is instant in the simulator), so this bound is outside what they
+  check.
 
 - The models grant a linearizable store and atomic listings. Real S3 is
   strongly consistent for objects and listings, but a chain build is

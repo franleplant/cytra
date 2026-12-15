@@ -1,0 +1,20 @@
+[package]
+name = "render"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cytra-sdk = { path = "../../crates/cytra-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+
+# Built on its own for wasm32-wasip2, never as part of a parent workspace.
+[workspace]

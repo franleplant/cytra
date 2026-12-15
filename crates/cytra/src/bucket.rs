@@ -18,7 +18,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use futures_util::TryStreamExt;
-use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::path::Path;
 use object_store::{
     GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion,
@@ -35,6 +35,12 @@ pub struct Bucket {
     /// which may be the thread driving some of `store`'s pooled
     /// connections; sharing them would deadlock.
     pub fault_store: Arc<dyn ObjectStore>,
+    /// A third client, used only to renew the node lease. A pooled
+    /// connection is driven by the runtime that opened it, and cells run on
+    /// their own threads: a lease renewal sharing `store` can wait behind a
+    /// connection whose cell thread is busy, and a late renewal fences the
+    /// node.
+    pub lease_store: Arc<dyn ObjectStore>,
     /// Key prefix with no leading or trailing slash; may be empty.
     pub prefix: String,
     /// The bucket name, for display and for the LTX client config.
@@ -56,6 +62,24 @@ pub struct BucketOptions {
     pub url: String,
     pub endpoint: Option<String>,
     pub region: Option<String>,
+}
+
+/// The lease client's settings. The lease loop bounds each renewal by the
+/// time left on the current lease and tries again on its next tick, so the
+/// client must not retry on its own (object_store's default retries for up
+/// to 3 minutes). The loop abandons an attempt after a third of the TTL (or
+/// the time left on the lease, if less), so three attempts fit in a lease;
+/// the client's own 5 s timeout is only a backstop.
+pub fn lease_client(b: AmazonS3Builder) -> AmazonS3Builder {
+    b.with_retry(object_store::RetryConfig {
+        max_retries: 0,
+        retry_timeout: std::time::Duration::from_secs(5),
+        ..Default::default()
+    })
+    // Through config keys: `with_client_options` would replace the options
+    // already set (such as allow_http).
+    .with_config(AmazonS3ConfigKey::Client(object_store::ClientConfigKey::Timeout), "5s")
+    .with_config(AmazonS3ConfigKey::Client(object_store::ClientConfigKey::ConnectTimeout), "1s")
 }
 
 impl Bucket {
@@ -80,13 +104,20 @@ impl Bucket {
             b = b.with_region("us-east-1");
         }
         let fault_store = b.clone().build().context("building S3 client")?;
+        let lease_store = lease_client(b.clone()).build().context("building S3 client")?;
         let store = b.build().context("building S3 client")?;
         Ok(Bucket {
             store: Arc::new(store),
             fault_store: Arc::new(fault_store),
+            lease_store: Arc::new(lease_store),
             prefix: prefix.trim_matches('/').to_string(),
             name: name.to_string(),
         })
+    }
+
+    /// This bucket through the lease client (see `lease_store`).
+    pub fn for_leases(&self) -> Bucket {
+        Bucket { store: self.lease_store.clone(), ..self.clone() }
     }
 
     pub fn path(&self, key: &str) -> Path {

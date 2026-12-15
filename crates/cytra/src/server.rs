@@ -173,6 +173,7 @@ pub fn internal_router(node: Arc<Node>) -> Router {
         .route("/peer/seal", post(peer_seal))
         .route("/peer/fetch", post(peer_fetch))
         .route("/peer/forget", post(peer_forget))
+        .route("/peer/deliver", post(peer_deliver))
         .route("/healthz", get(|| async { "ok" }))
         .route("/state", get(state))
         .route("/workflow/:name/:id", get(workflow_status))
@@ -188,6 +189,9 @@ async fn workflow_status(
     headers: axum::http::HeaderMap,
 ) -> Response {
     use crate::types::{Event, Reply, Scope, WorkflowOp};
+    if let Some(resp) = not_serving(&node) {
+        return resp;
+    }
     if !node.verify_headers(&headers, uri.path(), b"") {
         return (StatusCode::UNAUTHORIZED, "bad signature").into_response();
     }
@@ -284,9 +288,47 @@ async fn peer_forget(State(node): State<Arc<Node>>, req: Request<Body>) -> Respo
     json_or_500(tokio::task::block_in_place(|| node.follower.forget(&r)))
 }
 
-async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+/// Run a queue batch another node leased (see `queue::spawn_delivery`).
+/// Answers 200 once the batch has run (settled, or stopped when its lease
+/// was lost), or 410 when it skipped the batch because its lease had
+/// expired. Every refusal (503: still starting, another deployment version,
+/// no consumer) comes before the batch starts, so the sender may run a
+/// refused batch itself.
+/// The batch runs in its own task: if the sender goes away, it still
+/// finishes and settles.
+async fn peer_deliver(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+    let d: crate::queue::Delivery = match signed_json(&node, "/peer/deliver", req).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let app = match crate::queue::accept_delivery(&node, &d) {
+        Ok(app) => app,
+        Err(why) => return (StatusCode::SERVICE_UNAVAILABLE, why).into_response(),
+    };
+    match tokio::spawn(crate::queue::run_delivery(node.clone(), d, app, false)).await {
+        Ok(crate::queue::Ran::Skipped) => {
+            (StatusCode::from_u16(crate::queue::SKIPPED_STATUS).unwrap(), "lease expired, batch skipped").into_response()
+        }
+        _ => axum::Json(()).into_response(),
+    }
+}
+
+/// 503 while the node is fenced or still starting (it has not loaded the
+/// deployment): the sender treats it as not the owner and activates the
+/// cell itself, instead of this node acquiring cells it cannot run yet.
+fn not_serving(node: &Node) -> Option<Response> {
     if node.is_fenced() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response();
+        return Some((StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response());
+    }
+    if !node.is_serving() {
+        return Some((StatusCode::SERVICE_UNAVAILABLE, "starting").into_response());
+    }
+    None
+}
+
+async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
+    if let Some(resp) = not_serving(&node) {
+        return resp;
     }
     let (parts, body) = req.into_parts();
     let (head, rest) = match body::read_frame(stream_of(body), MAX_FRAME_HEAD).await {
@@ -337,8 +379,8 @@ async fn peer_ws(State(node): State<Arc<Node>>, req: Request<Body>) -> Response 
 /// `cytra d1`: run a D1 operation, routed to the database's owner. Signed
 /// with the fleet secret like peer dispatch.
 async fn admin_d1(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
-    if node.is_fenced() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "fenced").into_response();
+    if let Some(resp) = not_serving(&node) {
+        return resp;
     }
     let (parts, body) = req.into_parts();
     let Ok(body) = axum::body::to_bytes(body, MAX_PEER_JSON).await else {

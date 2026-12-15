@@ -1,0 +1,23 @@
+{
+  "name": "render",
+  "main": "target/wasm32-wasip2/release/render.wasm",
+  "build": "cargo build --release --target wasm32-wasip2",
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": false
+  },
+  "r2_buckets": [{ "binding": "RENDERS", "bucket_name": "renders" }],
+  "queues": {
+    "producers": [
+      { "binding": "TILES", "queue": "tiles" },
+      { "binding": "RETRIES", "queue": "tiles-retry" }
+    ],
+    "consumers": [
+      { "queue": "tiles", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 20, "retry_delay": 1, "max_concurrency": 9 },
+      { "queue": "tiles-retry", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 20, "retry_delay": 1, "max_concurrency": 6 }
+    ]
+  },
+  "workflows": [{ "binding": "RENDER", "name": "render", "class_name": "RenderJob" }]
+}

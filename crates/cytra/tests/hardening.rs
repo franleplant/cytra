@@ -1,5 +1,6 @@
 //! Regression tests for the critique findings: alarms after outbound calls,
-//! unproven KV writes, the SQL guard, and deadlines on host calls.
+//! unproven KV writes, the SQL guard, and deadlines on host calls. The lease
+//! tests are in leases.rs.
 
 mod common;
 
@@ -124,3 +125,4 @@ async fn private_egress_is_refused_even_through_a_redirect() {
     let (_, body) = get(&m, &format!("/counter/e2/fetch?url=http://{addr}/")).await;
     assert!(!body.contains("deny_private_egress"), "{body}");
 }
+

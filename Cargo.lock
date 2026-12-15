@@ -1595,6 +1595,7 @@ dependencies = [
  "futures-util",
  "hex",
  "httpdate",
+ "libc",
  "md-5",
  "object_store",
  "percent-encoding",
