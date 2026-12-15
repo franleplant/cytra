@@ -429,10 +429,11 @@ impl Node {
                     }
                 }
             }
-            match self.local(&scope, event.clone(), chain.clone(), body.clone()).await {
+            match self.local(&scope, event.clone(), chain.clone(), body.clone(), false).await {
                 CellOutcome::Done(r, s) => return Ok((r, s)),
                 CellOutcome::Failed(m) => bail!("{m}"),
-                CellOutcome::Retry => continue,
+                // Not asked for here (the local path may activate).
+                CellOutcome::Retry | CellOutcome::NotActive => continue,
                 CellOutcome::Remote { addr } => match self.forward(&addr, &scope, &event, &chain, body.clone(), false).await {
                     Ok((PeerOutcome::Done { reply }, s)) => {
                         self.set_owner_hint(&scope, &addr);
@@ -468,19 +469,35 @@ impl Node {
     }
 
     /// Deliver to the local cell task for `scope`, starting it if needed.
-    async fn local(self: &Arc<Self>, scope: &Scope, event: Event, chain: Vec<String>, body: Option<SharedBody>) -> CellOutcome {
+    /// Deliver `event` to this node's task for `scope`, starting one unless
+    /// `active_only` (then a cell not active here is `NotActive`).
+    async fn local(
+        self: &Arc<Self>,
+        scope: &Scope,
+        event: Event,
+        chain: Vec<String>,
+        body: Option<SharedBody>,
+        active_only: bool,
+    ) -> CellOutcome {
         let handle = {
             let mut cells = self.cells.lock().unwrap();
             if self.is_fenced() {
                 return CellOutcome::Failed("node is fenced".into());
             }
-            cells
-                .entry(scope.clone())
-                .or_insert_with(|| {
-                    let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
-                    cell::spawn(self.clone(), scope.clone(), gen)
-                })
-                .clone()
+            if active_only {
+                match cells.get(scope) {
+                    Some(h) => h.clone(),
+                    None => return CellOutcome::NotActive,
+                }
+            } else {
+                cells
+                    .entry(scope.clone())
+                    .or_insert_with(|| {
+                        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+                        cell::spawn(self.clone(), scope.clone(), gen)
+                    })
+                    .clone()
+            }
         };
         handle.last_used.store(now_ms(), Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -508,18 +525,18 @@ impl Node {
             return (PeerOutcome::Failed { message: e.to_string() }, None);
         }
         // A hinted dispatch never activates a cell here: that would undo a
-        // shed, rebalance or release, or repopulate a draining node.
-        if d.active_only && !self.cells.lock().unwrap().contains_key(&d.scope) {
-            return (PeerOutcome::NotOwner, None);
-        }
+        // shed, rebalance or release, or repopulate a draining node. The
+        // check is made under the cells lock on every attempt, so a cell that
+        // leaves the map while a hinted event waits (and is answered Retry)
+        // is not started again by the next attempt.
         for _ in 0..5 {
             if body.as_ref().is_some_and(|b| b.is_taken()) {
                 break;
             }
-            match self.local(&d.scope, d.event.clone(), d.chain.clone(), body.clone()).await {
+            match self.local(&d.scope, d.event.clone(), d.chain.clone(), body.clone(), d.active_only).await {
                 CellOutcome::Done(reply, s) => return (PeerOutcome::Done { reply }, s),
                 CellOutcome::Failed(message) => return (PeerOutcome::Failed { message }, None),
-                CellOutcome::Remote { .. } => return (PeerOutcome::NotOwner, None),
+                CellOutcome::Remote { .. } | CellOutcome::NotActive => return (PeerOutcome::NotOwner, None),
                 CellOutcome::Retry => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         }

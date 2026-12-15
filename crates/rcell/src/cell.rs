@@ -61,6 +61,9 @@ pub enum CellOutcome {
     Remote { addr: String },
     /// This task stopped; dispatch again.
     Retry,
+    /// The cell is not active here and the caller asked not to activate it
+    /// (`PeerDispatch::active_only`).
+    NotActive,
     Failed(String),
 }
 
