@@ -139,6 +139,8 @@ pub struct Node {
     pub group_commit: GroupCommitStats,
     next_gen: AtomicU64,
     fenced: AtomicBool,
+    /// A graceful shutdown is draining the cells.
+    draining: AtomicBool,
     /// The published lease's expiry (wall clock, Unix ms) as peers judge it.
     lease_expires: AtomicI64,
     /// The same expiry on the monotonic clock (send instant + TTL), so a
@@ -259,6 +261,7 @@ impl Node {
             group_commit: GroupCommitStats::default(),
             next_gen: AtomicU64::new(1),
             fenced: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             lease_expires: AtomicI64::new(lease.expires_ms),
             lease_deadline: Mutex::new(sent_at + cfg.ttl),
             lease_etag: tokio::sync::Mutex::new(etag),
@@ -292,8 +295,19 @@ impl Node {
         self.shutdown_tx.subscribe()
     }
 
-    /// A routed request is safe only while the published lease is unexpired.
+    /// New work is accepted only while the published lease is unexpired and
+    /// the node is not shutting down.
     pub(crate) fn check_live(&self) -> Result<()> {
+        if self.draining.load(Ordering::SeqCst) {
+            bail!("node is shutting down");
+        }
+        self.may_answer()
+    }
+
+    /// Whether this node may still let an answer or other output leave: it
+    /// is not fenced and its lease is unexpired. A graceful drain still
+    /// answers the events it finishes under a valid lease.
+    pub(crate) fn may_answer(&self) -> Result<()> {
         if self.is_fenced() {
             bail!("node is fenced");
         }
@@ -336,14 +350,12 @@ impl Node {
     /// Graceful shutdown: release every cell and delete the lease so peers
     /// can take over immediately.
     pub async fn shutdown(self: &Arc<Self>) {
-        if self.is_fenced() {
+        // Draining: no new work, but events finishing under a valid lease
+        // are still answered, and the lease is still renewed.
+        if self.is_fenced() || self.draining.swap(true, Ordering::SeqCst) {
             return;
         }
         self.ws_shutdown().await;
-        if self.fenced.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let _ = self.shutdown_tx.send(true);
         let handles: Vec<_> = self.cells.lock().unwrap().drain().map(|(_, h)| h).collect();
         for h in handles {
             let (tx, rx) = oneshot::channel();
@@ -351,7 +363,30 @@ impl Node {
                 let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
             }
         }
-        let _ = self.bucket.delete(&lease_key(&self.cfg.node_id)).await;
+        self.fenced.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+        // Release the lease by replacing the record this session holds with
+        // an expired one: conditional on its ETag, so a new session that has
+        // already claimed the node id keeps its record (an unconditional
+        // delete would remove it, and peers would take its cells while it
+        // still serves them).
+        let etag = self.lease_etag.lock().await;
+        let tombstone = NodeLease {
+            node: self.cfg.node_id.clone(),
+            session: self.session.clone(),
+            advertise: self.cfg.advertise.clone(),
+            expires_ms: 0,
+            started_ms: self.started_ms,
+            resident_cells: 0,
+            capacity: self.cfg.max_resident,
+        };
+        let (bucket, key) = (self.bucket.for_leases(), lease_key(&self.cfg.node_id));
+        match tokio::time::timeout(Duration::from_secs(2), bucket.update_json(&key, &etag, &tombstone)).await {
+            Ok(Ok(Cas::Applied(_))) => {}
+            Ok(Ok(Cas::Conflict)) => tracing::info!(node = %self.cfg.node_id, "the lease record changed hands; not releasing it"),
+            Ok(Err(e)) => tracing::warn!(node = %self.cfg.node_id, "releasing the lease: {e:#}"),
+            Err(_) => tracing::warn!(node = %self.cfg.node_id, "releasing the lease timed out; it expires on its own"),
+        }
         tracing::info!(node = %self.cfg.node_id, "node stopped");
     }
 
@@ -545,7 +580,7 @@ impl Node {
         // An answer from this node's cell leaves only while the node may
         // still serve: events queued or running when it fenced (or when its
         // lease ran out) are not answered, whatever they computed.
-        match (&out, self.check_live()) {
+        match (&out, self.may_answer()) {
             (CellOutcome::Done(..), Err(e)) => CellOutcome::Failed(format!("{}: {e}", scope.display())),
             _ => out,
         }

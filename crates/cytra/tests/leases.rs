@@ -340,7 +340,9 @@ async fn a_slow_lease_read_does_not_depose_a_healthy_owner() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_waits_out_the_previous_sessions_lease() {
     let fleet = counter_fleet(|r| r).await;
-    let ttl = Duration::from_millis(2000);
+    // Long enough that a loaded machine does not let the old lease lapse
+    // while the new session waits (that would be a correct start).
+    let ttl = Duration::from_millis(5000);
     let old = fleet.node("a", |c| c.ttl = ttl).await;
     // The previous session is alive and renewing: the new one gives up.
     let t0 = Instant::now();
@@ -355,4 +357,165 @@ async fn a_restart_waits_out_the_previous_sessions_lease() {
     assert!(fenced.elapsed() >= Duration::from_millis(900), "claimed after {:?}", fenced.elapsed());
     assert!(fenced.elapsed() <= ttl + Duration::from_millis(1500), "claimed after {:?}", fenced.elapsed());
     assert!(!new.node.is_fenced());
+}
+
+// ----- round 3 ------------------------------------------------------------------
+
+static HOLD_TOMBSTONE: AtomicBool = AtomicBool::new(false);
+static TOMBSTONE_HELD: AtomicBool = AtomicBool::new(false);
+static ARM_RELEASE: AtomicBool = AtomicBool::new(false);
+static RELEASE_TOMBSTONE: AtomicBool = AtomicBool::new(false);
+
+/// While HOLD_TOMBSTONE, the release of node a's lease (a write with
+/// `expires_ms` 0, the old session's graceful shutdown) is held until a
+/// renewal of the new session has landed (once ARM_RELEASE is set).
+async fn slow_release(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if !is_lease(&req, axum::http::Method::PUT, "a") {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes.clone()));
+    let tombstone = String::from_utf8_lossy(&bytes).contains("\"expires_ms\":0");
+    if tombstone && HOLD_TOMBSTONE.swap(false, Ordering::SeqCst) {
+        TOMBSTONE_HELD.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(60);
+        while !RELEASE_TOMBSTONE.load(Ordering::SeqCst) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    let resp = next.run(req).await;
+    if !tombstone && ARM_RELEASE.load(Ordering::SeqCst) {
+        RELEASE_TOMBSTONE.store(true, Ordering::SeqCst);
+    }
+    resp
+}
+
+/// The previous session's graceful shutdown releases only its own lease.
+/// Its release reaches the bucket after a new session of the same node id
+/// claimed the id: the release is conditional on the old record, so it
+/// fails, and the new session keeps its lease and its cells, served by one
+/// node only. (Before, the old session deleted the record unconditionally,
+/// peers took the new session's cells at once, and both answered.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_release_by_the_old_session_leaves_the_new_sessions_lease() {
+    let fleet = counter_fleet(|r| r.layer(axum::middleware::from_fn(slow_release))).await;
+    let ttl = Duration::from_millis(3000);
+    let old = fleet.node("a", |c| c.ttl = ttl).await;
+    let b = fleet.node("b", |c| c.ttl = ttl).await;
+    fleet.wait_version(&old, 1).await;
+    fleet.wait_version(&b, 1).await;
+    HOLD_TOMBSTONE.store(true, Ordering::SeqCst);
+    let o = old.node.clone();
+    let shutdown = tokio::spawn(async move { o.shutdown().await });
+    let until = Instant::now() + Duration::from_secs(30);
+    while !TOMBSTONE_HELD.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the old session never released its lease (fenced first?)");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The node id restarts: it waits out the old lease and claims the id.
+    let new = fleet.node("a", |c| c.ttl = ttl).await;
+    fleet.wait_version(&new, 1).await;
+    let (scope, path) = counter_on_a(&fleet, &new, "q").await;
+    ARM_RELEASE.store(true, Ordering::SeqCst);
+    shutdown.await.unwrap();
+    let rec = fleet.bucket.get_json::<cytra::types::NodeLease>("nodes/a.json").await.unwrap().map(|(l, _)| l);
+    assert!(rec.as_ref().is_some_and(|l| l.expires_ms > 0), "the old session's release replaced the new lease: {:?}", rec.map(|l| l.expires_ms));
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(4) {
+        let (sa, ba) = get(&new, &path).await;
+        let (sb, bb) = get(&b, &path).await;
+        assert!(!(sa == 200 && sb == 200 && value(&ba) != value(&bb)), "two nodes answer for the cell: a {ba}, b {bb}");
+        assert!(!new.node.is_fenced(), "the new session fenced");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(fleet.owner(&scope).await.unwrap().node, "a");
+}
+
+/// A graceful shutdown answers the events it finishes while its lease is
+/// valid; it refuses new ones. (Before, shutdown fenced the node first, and
+/// every in-flight event failed with "node is fenced".)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graceful_shutdown_answers_the_events_it_finishes() {
+    let slow = slow_server().await;
+    let fleet = counter_fleet(|r| r).await;
+    let a = fleet.node("a", |_| {}).await;
+    fleet.wait_version(&a, 1).await;
+    assert_eq!(post(&a, "/counter/g/inc").await.0, 200);
+    let a2 = a.public_addr;
+    let pending = tokio::spawn(async move {
+        let r = reqwest::get(format!("http://{a2}/counter/g/fetch?url=http://{slow}/")).await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let n = a.node.clone();
+    let shutdown = tokio::spawn(async move { n.shutdown().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (refused, _) = post(&a, "/counter/g/inc").await;
+    assert_ne!(refused, 200, "a draining node took new work");
+    let (status, body) = pending.await.unwrap();
+    assert_eq!(status, 200, "a graceful shutdown failed an event it finished: {body}");
+    shutdown.await.unwrap();
+}
+
+static HOLD_GHOST_READ: AtomicBool = AtomicBool::new(false);
+static GHOST_READ_HELD: AtomicBool = AtomicBool::new(false);
+
+/// While HOLD_GHOST_READ, the first read of node ghost's lease is answered
+/// with the record as it was when the request arrived, 1.5 s later (under
+/// the 2 s at which a takeover gives up on a read).
+async fn slow_ghost_read(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let hold = is_lease(&req, axum::http::Method::GET, "ghost") && HOLD_GHOST_READ.swap(false, Ordering::SeqCst);
+    let resp = next.run(req).await;
+    if hold {
+        GHOST_READ_HELD.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    resp
+}
+
+/// The clock before the read decides, on its own: an owner's lease that
+/// had 300 ms left when a peer asked, and that the owner renewed while the
+/// answer (the old record) was on its way for 1.5 s, does not get the owner
+/// deposed. Judged by the clock after the answer, the old record looked
+/// expired past the guard band, and the peer took the cell over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_renewed_during_a_slow_read_still_counts() {
+    let fleet = counter_fleet(|r| r.layer(axum::middleware::from_fn(slow_ghost_read))).await;
+    let b = fleet.node("b", |_| {}).await;
+    fleet.wait_version(&b, 1).await;
+    // A counter, then released by a graceful shutdown and handed to "ghost"
+    // (session "s"), whose lease is about to expire.
+    assert_eq!(post(&b, "/counter/gh/inc").await.1, "1");
+    b.node.shutdown().await;
+    let scope = Scope::actor("Counter", "gh");
+    fleet.steal(&scope).await;
+    let epoch = fleet.owner(&scope).await.unwrap().epoch;
+    let lease = |expires_ms: i64| cytra::types::NodeLease {
+        node: "ghost".into(),
+        session: "s".into(),
+        advertise: "127.0.0.1:1".into(),
+        expires_ms,
+        started_ms: 0,
+        resident_cells: 1,
+        capacity: 0,
+    };
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let c = fleet.node("c", |_| {}).await;
+    fleet.wait_version(&c, 1).await;
+    fleet.bucket.put_json("nodes/ghost.json", &lease(now() + 300)).await.unwrap();
+    HOLD_GHOST_READ.store(true, Ordering::SeqCst);
+    let c2 = c.public_addr;
+    let request = tokio::spawn(async move { reqwest::get(format!("http://{c2}/counter/gh")).await.map(|r| r.status().as_u16()) });
+    let until = Instant::now() + Duration::from_secs(30);
+    while !GHOST_READ_HELD.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "c never read the ghost's lease");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // The owner renews in time, while the old record is on its way.
+    fleet.bucket.put_json("nodes/ghost.json", &lease(now() + 60_000)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let rec = fleet.owner(&scope).await.unwrap();
+    assert_eq!((rec.node.as_str(), rec.epoch), ("ghost", epoch), "c deposed an owner that renewed in time");
+    request.abort();
 }

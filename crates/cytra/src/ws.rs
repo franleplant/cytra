@@ -247,7 +247,7 @@ impl Node {
         }
         // A fenced node (or one whose lease ran out) sends nothing: a peer
         // may own the actor by now.
-        if let Err(e) = self.check_live() {
+        if let Err(e) = self.may_answer() {
             tracing::debug!(scope = %scope.display(), "dropping {} WebSocket frames: {e}", frames.len());
             return;
         }
@@ -347,6 +347,12 @@ impl Node {
                     }
                     frames.push((conn, out));
                 }
+            }
+            // Queued while the node could still answer; checked again now,
+            // as the node may have fenced (or its lease run out) since.
+            if let Err(e) = self.may_answer() {
+                tracing::debug!(edge = %edge.node, "dropping {} queued WebSocket frames: {e}", frames.len());
+                continue;
             }
             let missing = match self.send_to_edge(&edge, frames).await {
                 Ok(r) => r.missing,
