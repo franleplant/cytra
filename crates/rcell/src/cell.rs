@@ -84,6 +84,21 @@ impl SharedReply {
 /// Most queue sends one transaction (and one durability proof) covers.
 const MAX_SEND_BATCH: usize = 256;
 
+/// Most message bytes one group commit covers: its frame must stay well
+/// under what a follower accepts in one peer request (`MAX_PEER_JSON`,
+/// after base64), or fleet proofs of that frame fail.
+const MAX_SEND_BATCH_BYTES: usize = 4 << 20;
+
+/// The message bytes of a queue send that may join a group commit.
+fn batchable_send(m: &CellMsg) -> Option<usize> {
+    match m {
+        CellMsg::Event { event: Event::Queue { op: QueueOp::Send { messages } }, body: None, .. } => {
+            Some(messages.iter().map(|m| m.body.len() + m.content_type.len()).sum())
+        }
+        _ => None,
+    }
+}
+
 pub fn spawn(node: Arc<Node>, scope: Scope, gen: u64) -> CellHandle {
     let (tx, rx) = cell_channel();
     let (reentry, reentry_rx) = cell_channel();
@@ -262,19 +277,26 @@ async fn run(
             {
                 // Sends queued behind this one join it (group commit): the
                 // queue cell is one writer for every producer in the fleet.
+                let mut bytes: usize = messages.iter().map(|m| m.body.len() + m.content_type.len()).sum();
                 let mut sends = vec![messages];
                 let mut replies = vec![reply];
                 while sends.len() < MAX_SEND_BATCH {
-                    match rx.try_recv() {
-                        Ok(CellMsg::Event { event: Event::Queue { op: QueueOp::Send { messages } }, body: None, reply, .. }) => {
+                    let Ok(m) = rx.try_recv() else { break };
+                    match batchable_send(&m) {
+                        Some(n) if bytes + n <= MAX_SEND_BATCH_BYTES => {
+                            let CellMsg::Event { event: Event::Queue { op: QueueOp::Send { messages } }, reply, .. } = m else {
+                                unreachable!("batchable_send matched a send")
+                            };
+                            bytes += n;
                             sends.push(messages);
                             replies.push(reply);
                         }
-                        Ok(other) => {
-                            held = Some(other);
+                        // Not a send, or over the byte budget: served next
+                        // (an over-budget send starts the next batch).
+                        _ => {
+                            held = Some(m);
                             break;
                         }
-                        Err(_) => break,
                     }
                 }
                 tracing::trace!(scope = %scope.display(), sends = sends.len(), "queue sends in one transaction");
