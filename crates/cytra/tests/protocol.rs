@@ -329,9 +329,78 @@ async fn fleet_traces_conform_to_the_specs() {
         post(alive, "/counter/t1/inc").await;
     }
     alive.node.shutdown().await;
+    let checked = conform_traces(&es, &dir);
+    assert!(checked >= 4, "only {checked} traces written");
+}
 
+/// A takeover whose recovery cannot finish, retried by resuming its record
+/// and completed when the follower is back: the host's traces (Acquire,
+/// the abandoned attempt, Resume, Seal, RecoverUpload, Settle...) conform
+/// to both specs.
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_recovery_traces_conform_to_the_specs() {
+    let Ok(es) = which("everystate") else {
+        eprintln!("everystate not on PATH: skipping trace conformance");
+        return;
+    };
+    let fleet = Fleet::new(&[]).await;
+    let dir = fleet.dir.path().join("traces");
+    let flags: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::new(AtomicBool::new(false))).collect();
+    let ids = ["a", "b", "c"];
+    let mut nodes = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let (f, d) = (flags[i].clone(), dir.clone());
+        nodes.push(Some(fleet.node(id, move |c| {
+            c.fail_uploads = Some(f);
+            c.trace_dir = Some(d);
+        }).await));
+    }
+    let scope = Scope::actor("Counter", "resumed");
+    assert_eq!(post(nodes[0].as_ref().unwrap(), "/counter/resumed/inc").await.1, "1");
+    let rec = fleet.owner(&scope).await.unwrap();
+    let owner = ids.iter().position(|n| *n == rec.node).unwrap();
+    let follower = ids.iter().position(|n| *n == rec.fol[0]).unwrap();
+    let third = 3 - owner - follower;
+    flags[owner].store(true, Ordering::SeqCst);
+    assert_eq!(post(nodes[owner].as_ref().unwrap(), "/counter/resumed/inc").await.1, "2");
+    nodes[owner].as_ref().unwrap().node.fence("test: simulated crash");
+    let f = nodes[follower].take().unwrap();
+    f.node.shutdown().await;
+    drop(f);
+    // A few failed takeover attempts, each resumed by the next.
+    let other = nodes[third].as_ref().unwrap();
+    let mut tries = 0;
+    let until = std::time::Instant::now() + Duration::from_secs(25);
+    while std::time::Instant::now() < until && tries < 4 {
+        let (s, _) = get(other, "/counter/resumed").await;
+        assert_ne!(s, 200);
+        if fleet.owner(&scope).await.unwrap().node == ids[third] {
+            tries += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(tries >= 4, "the takeover was not tried");
+    let d = dir.clone();
+    let f = fleet.node(ids[follower], move |c| c.trace_dir = Some(d)).await;
+    eventually("the takeover recovers", Duration::from_secs(30), async || get(other, "/counter/resumed").await.0 == 200).await;
+    assert_eq!(post(other, "/counter/resumed/inc").await.1, "3");
+    other.node.shutdown().await;
+    f.node.shutdown().await;
+    let checked = conform_traces(&es, &dir);
+    assert!(checked >= 2, "only {checked} traces written");
+    let resumes = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.unwrap().path()).ok())
+        .map(|t| t.matches("\"action\":\"Resume\"").count())
+        .sum::<usize>();
+    assert!(resumes > 0, "no Resume step was traced");
+}
+
+/// Check every trace in `dir` against its spec with `everystate conform`;
+/// returns how many were checked.
+fn conform_traces(es: &std::path::Path, dir: &std::path::Path) -> usize {
     let mut checked = 0;
-    for entry in std::fs::read_dir(&dir).unwrap() {
+    for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let spec = if name.ends_with(".cp.jsonl") {
@@ -355,7 +424,7 @@ async fn fleet_traces_conform_to_the_specs() {
         assert!(out.status.success(), "{name} does not conform to {spec}:\n{text}");
         checked += 1;
     }
-    assert!(checked >= 4, "only {checked} traces written");
+    checked
 }
 
 fn which(bin: &str) -> Result<std::path::PathBuf, ()> {

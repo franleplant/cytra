@@ -45,7 +45,8 @@ CONSTANTS
   BreakGCReread,    \* epoch GC deletes without re-reading own.json
   BreakGCOwnTop,    \* epoch GC plans when its own epoch is not the chain top
   BreakGCPinned,    \* epoch GC ignores a paged activation still reading
-  BreakPruneReread  \* compaction prunes L0 without re-reading own.json
+  BreakPruneReread, \* compaction prunes L0 without re-reading own.json
+  BreakResume       \* resume an epoch that already restored, wrote or uploaded
 
 Epochs == 1..MaxEpoch
 NoObj == [l0lo |-> 0, l0hi |-> 0, snaps |-> {}]
@@ -347,13 +348,24 @@ Crash(n) ==
   /\ crashes' = crashes + 1
   /\ UNCHANGED <<own, prefix, wlog, acked, ep, seen, upl, first, full, writers, faults>>
 
+\* An abandoned activation is continued by a later one (FleetDurability's
+\* Resume: its recovery could not finish). This spec does not model owed
+\* recoveries, so the guard is what they imply: the record is still ours at
+\* our epoch, and nothing was restored, written or uploaded in that epoch
+\* (the implementation restores only after settling).
+Resume(n) ==
+  /\ st[n] = "idle" /\ Mine(n)
+  /\ BreakResume \/ (prefix[ep[n]] = NoObj /\ wlog[ep[n]] = <<>>)
+  /\ st' = [st EXCEPT ![n] = "acquired"]
+  /\ UNCHANGED <<own, prefix, wlog, acked, ep, seen, upl, first, full, pinned, cpt, gc, writers, crashes, faults>>
+
 Next ==
   \E n \in Nodes :
     \/ Acquire(n) \/ AcquireRead(n) \/ AcquireWrite(n)
     \/ Restore(n) \/ Upload(n) \/ ProveOpen(n) \/ Write(n) \/ Prove(n)
     \/ CompactUpload(n) \/ CompactCheck(n) \/ CompactPrune(n) \/ Hydrate(n)
     \/ GCList(n) \/ GCCheck(n) \/ GCDelete(n)
-    \/ Release(n) \/ Stop(n) \/ Crash(n)
+    \/ Release(n) \/ Stop(n) \/ Crash(n) \/ Resume(n)
 
 Spec == Init /\ [][Next]_vars
 

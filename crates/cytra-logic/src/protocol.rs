@@ -3,6 +3,7 @@
 //! | step | spec action |
 //! | --- | --- |
 //! | [`activate`]: CAS own.json to a new epoch | `Acquire` |
+//! | [`activate`]: our own unsettled record, left by an abandoned attempt | `Resume` |
 //! | seal one follower per owed epoch, upload its fragment | `Seal`, `RecoverUpload` |
 //! | CAS own.json: clear owed recoveries, name followers | `Settle` |
 //! | restore along the chain, open the epoch | `Restore` |
@@ -129,6 +130,7 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
         // node `recovering` until its owed epochs are in the bucket).
         if let Some((o, etag)) = &current {
             if o.node == me.node && o.session == me.session && !o.recs.is_empty() && o.fol.is_empty() {
+                env.trace(Step::new(Action::Resume, &me.node).own(o));
                 acquired = Some((o.clone(), etag.clone()));
                 break;
             }
