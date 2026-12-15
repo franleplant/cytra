@@ -317,6 +317,7 @@ function caption() {
   const signed = state.order.length - (st.queued ?? 0);
   if (v?.running) return "Bots stopped. Every workflow finishes; then the tenants are checked against the provider's and the email service's ledgers.";
   if (v) return v.ok ? "Verified against the provider's and the email service's ledgers." : "Verification failed.";
+  if (f && !f.done && f.key && f.late) return `kill -9 node ${f.node} while the provider held its request for ${f.tenant}'s charge. It executes later; the workflow, on another node, keeps posting the same key until it does.`;
   if (f && !f.done && f.key) return `kill -9 node ${f.node} as it waited for ${f.tenant}'s charge. The provider made it; the workflow resumes on another node and retries the same key.`;
   if (f && !f.done) return `kill -9 node ${f.node}: its workflows resume on the other nodes.`;
   if (f?.done && Date.now() - f.done < 8000) { const x = state.failoverLog.at(-1); return `${x.s.toFixed(1)} s later node ${x.by} retried ${x.tenant}'s charge: the provider answered from its record. One charge, not two.`; }
