@@ -384,6 +384,7 @@ async fn a_group_commit_that_cannot_be_proven_acknowledges_nothing() {
     let a = fleet.node("a", move |c| c.fail_uploads = Some(o2)).await;
     assert!(matches!(a.node.dispatch(jobs(), send_op("before"), vec![]).await, Ok(Reply::Unit)));
 
+    let (grouped_before, _) = grouped(&[&a]);
     outage.store(true, Ordering::SeqCst);
     let mut tasks = Vec::new();
     for i in 0..40 {
@@ -394,6 +395,8 @@ async fn a_group_commit_that_cannot_be_proven_acknowledges_nothing() {
         let r = t.await.unwrap();
         assert!(!matches!(r, Ok(Reply::Unit)), "a send was acknowledged during the outage: {r:?}");
     }
+    let (grouped_after, _) = grouped(&[&a]);
+    assert!(grouped_after > grouped_before, "no group commit formed during the outage");
     outage.store(false, Ordering::SeqCst);
 
     // The cell fenced itself; the next dispatch restores from the bucket.
@@ -410,6 +413,65 @@ async fn a_group_commit_that_cannot_be_proven_acknowledges_nothing() {
     let by_body = attempts_by_body(&a, "jobs").await;
     let lost: Vec<_> = by_body.keys().filter(|k| k.starts_with("lost-")).collect();
     assert!(lost.is_empty(), "unacknowledged sends survived: {lost:?}");
+    a.node.shutdown().await;
+}
+
+/// A group commit stops at its byte budget: the send that would exceed it
+/// is held and starts the next batch, and every send is acknowledged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_commit_stops_at_its_byte_budget() {
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", |_| {}).await;
+    // No consumer: the messages stay, so the count is exact.
+    let scope = Scope::Queue { name: "unconsumed".into() };
+    let big = "x".repeat(120_000);
+    let mut tasks = Vec::new();
+    // 60 x 120 KB = 7.2 MB: more than one 4 MB batch.
+    for i in 0..60 {
+        let (node, scope, body) = (a.node.clone(), scope.clone(), format!("{i}:{big}"));
+        tasks.push(tokio::spawn(async move { node.dispatch(scope, send_op(&body), vec![]).await }));
+    }
+    for t in tasks {
+        let r = t.await.unwrap();
+        assert!(matches!(r, Ok(Reply::Unit)), "send not acknowledged: {:?}", r.map(|_| ()));
+    }
+    let (grouped_sends, held) = grouped(&[&a]);
+    assert!(grouped_sends > 1, "no sends shared a transaction");
+    assert!(held > 0, "no over-budget send started a new batch");
+    assert_eq!(queue_stats(&a, "unconsumed").await["messages"], 60);
+    a.node.shutdown().await;
+}
+
+/// A dispatch routed by an owner hint (`active_only`) never starts a cell:
+/// not one that was never active on the node, and not one it released.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hinted_dispatch_never_activates_a_cell() {
+    use rcell::types::{PeerDispatch, PeerOutcome};
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", |c| c.idle_evict = Duration::from_millis(300)).await;
+    let scope = Scope::Queue { name: "hinted".into() };
+    let hinted = |scope: &Scope| PeerDispatch {
+        scope: scope.clone(),
+        event: Event::Queue { op: QueueOp::Stats },
+        chain: vec![],
+        stream: false,
+        active_only: true,
+    };
+    let (out, _) = a.node.handle_peer(hinted(&scope), None).await;
+    assert!(matches!(out, PeerOutcome::NotOwner), "{out:?}");
+    assert!(!a.node.resident().contains(&scope), "a hinted dispatch activated the cell");
+    assert!(fleet.owner(&scope).await.is_none(), "a hinted dispatch acquired the cell");
+
+    // Active: served.
+    assert!(matches!(a.node.dispatch(scope.clone(), send_op("m"), vec![]).await, Ok(Reply::Unit)));
+    let (out, _) = a.node.handle_peer(hinted(&scope), None).await;
+    assert!(matches!(out, PeerOutcome::Done { .. }), "{out:?}");
+
+    // Released after idling: not started again.
+    eventually("the cell is evicted", Duration::from_secs(10), async || !a.node.resident().contains(&scope)).await;
+    let (out, _) = a.node.handle_peer(hinted(&scope), None).await;
+    assert!(matches!(out, PeerOutcome::NotOwner), "{out:?}");
+    assert!(!a.node.resident().contains(&scope), "a hinted dispatch restarted a released cell");
     a.node.shutdown().await;
 }
 
