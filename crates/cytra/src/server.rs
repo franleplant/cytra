@@ -286,10 +286,11 @@ async fn peer_forget(State(node): State<Arc<Node>>, req: Request<Body>) -> Respo
 }
 
 /// Run a queue batch another node leased (see `queue::spawn_delivery`).
-/// Answers once the batch has run and been settled (or skipped, its lease
-/// having expired); every refusal (still starting, another deployment
-/// version, no consumer) comes before the batch starts, so the sender may
-/// run a refused batch itself.
+/// Answers 200 once the batch has run (settled, or stopped when its lease
+/// was lost), or 410 when it skipped the batch because its lease had
+/// expired. Every refusal (503: still starting, another deployment version,
+/// no consumer) comes before the batch starts, so the sender may run a
+/// refused batch itself.
 /// The batch runs in its own task: if the sender goes away, it still
 /// finishes and settles.
 async fn peer_deliver(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
@@ -297,11 +298,16 @@ async fn peer_deliver(State(node): State<Arc<Node>>, req: Request<Body>) -> Resp
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    if let Some(why) = crate::queue::refuse_delivery(&node, &d) {
-        return (StatusCode::SERVICE_UNAVAILABLE, why).into_response();
+    let app = match crate::queue::accept_delivery(&node, &d) {
+        Ok(app) => app,
+        Err(why) => return (StatusCode::SERVICE_UNAVAILABLE, why).into_response(),
+    };
+    match tokio::spawn(crate::queue::run_delivery(node.clone(), d, app, false)).await {
+        Ok(crate::queue::Ran::Skipped) => {
+            (StatusCode::from_u16(crate::queue::SKIPPED_STATUS).unwrap(), "lease expired, batch skipped").into_response()
+        }
+        _ => axum::Json(()).into_response(),
     }
-    let _ = tokio::spawn(crate::queue::run_delivery(node.clone(), d)).await;
-    axum::Json(()).into_response()
 }
 
 async fn peer_dispatch(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
