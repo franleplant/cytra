@@ -17,6 +17,12 @@
 //! DeleteObjects, CopyObject, multipart uploads, and `x-amz-meta-*` metadata.
 //! Requests are path-style (`/bucket/key`). Signatures are not verified: this
 //! is a local development and test server, so bind it to loopback.
+//!
+//! [`LocalS3::in_memory`] keeps object bodies in memory instead of files
+//! (multipart parts are still staged on disk until completed). Nothing
+//! survives the process, and no request waits on the disk, which on a
+//! machine whose disk is also flushing other processes' writes keeps
+//! latency low enough for short node leases.
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
@@ -50,6 +56,8 @@ pub struct LocalS3 {
     // update, which makes conditional writes atomic and reads see whole
     // objects. Requests on different keys run concurrently.
     stripes: Arc<Vec<tokio::sync::Mutex<()>>>,
+    // Object bodies by bucket and key, when the server keeps them in memory.
+    mem: Option<Arc<Mutex<HashMap<String, HashMap<String, Bytes>>>>>,
 }
 
 const STRIPES: usize = 256;
@@ -72,7 +80,64 @@ impl LocalS3 {
             root: Arc::new(root),
             index: Arc::new(Mutex::new(HashMap::new())),
             stripes: Arc::new((0..STRIPES).map(|_| tokio::sync::Mutex::new(())).collect()),
+            mem: None,
         })
+    }
+
+    /// Keep object bodies in memory (see the module documentation). `root`
+    /// still holds multipart uploads in progress.
+    pub fn in_memory(mut self) -> Self {
+        self.mem = Some(Arc::new(Mutex::new(HashMap::new())));
+        self
+    }
+
+    fn bucket_exists(&self, bucket: &str) -> bool {
+        match &self.mem {
+            Some(m) => m.lock().unwrap().contains_key(bucket),
+            None => self.objects_dir(bucket).is_dir(),
+        }
+    }
+
+    /// Store an object's body and metadata. The caller holds the key's lock
+    /// and updates the index afterwards.
+    async fn store(&self, bucket: &str, key: &str, body: Bytes, meta: &Meta) -> std::io::Result<()> {
+        if let Some(m) = &self.mem {
+            m.lock().unwrap().entry(bucket.to_string()).or_default().insert(key.to_string(), body);
+            return Ok(());
+        }
+        let (path, meta) = (self.object_path(bucket, key), meta.clone());
+        io(move || write_object(&path, &body, &meta)).await
+    }
+
+    /// An object's body. The caller holds the key's lock.
+    async fn load(&self, bucket: &str, key: &str) -> std::io::Result<Bytes> {
+        if let Some(m) = &self.mem {
+            return m
+                .lock()
+                .unwrap()
+                .get(bucket)
+                .and_then(|b| b.get(key))
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, key.to_string()));
+        }
+        let path = self.object_path(bucket, key);
+        io(move || std::fs::read(&path)).await.map(Bytes::from)
+    }
+
+    /// Remove an object's body. The caller holds the key's lock.
+    async fn erase(&self, bucket: &str, key: &str) {
+        if let Some(m) = &self.mem {
+            if let Some(b) = m.lock().unwrap().get_mut(bucket) {
+                b.remove(key);
+            }
+            return;
+        }
+        let p = self.object_path(bucket, key);
+        io(move || {
+            let _ = std::fs::remove_file(meta_path(&p));
+            let _ = std::fs::remove_file(&p);
+        })
+        .await;
     }
 
     /// The lock of `bucket`/`key`, held across a whole request on that key.
@@ -101,6 +166,9 @@ impl LocalS3 {
 
     /// Create a bucket directory up front (also possible with `PUT /bucket`).
     pub fn create_bucket(&self, bucket: &str) -> std::io::Result<()> {
+        if let Some(m) = &self.mem {
+            m.lock().unwrap().entry(bucket.to_string()).or_default();
+        }
         std::fs::create_dir_all(self.objects_dir(bucket))?;
         std::fs::create_dir_all(self.uploads_dir(bucket))
     }
@@ -153,7 +221,7 @@ type Index = HashMap<String, BTreeMap<String, Meta>>;
 /// The bucket's index, loading it from disk on first use.
 fn bucket_index<'a>(s3: &LocalS3, idx: &'a mut Index, bucket: &str) -> &'a mut BTreeMap<String, Meta> {
     idx.entry(bucket.to_string())
-        .or_insert_with(|| all_keys_from_disk(s3, bucket).into_iter().collect())
+        .or_insert_with(|| if s3.mem.is_some() { BTreeMap::new() } else { all_keys_from_disk(s3, bucket).into_iter().collect() })
 }
 
 fn meta_path(data: &Path) -> PathBuf {
@@ -180,6 +248,14 @@ fn write_object(data_path: &Path, body: &[u8], meta: &Meta) -> std::io::Result<(
     std::fs::rename(&tmp_data, data_path)?;
     std::fs::rename(&tmp_meta, meta_path(data_path))?;
     Ok(())
+}
+
+/// Run file IO on the blocking pool. Under disk pressure (another process
+/// flushing the drive cache, say) a write or rename can block for a long
+/// time; on the async workers it would hold up every request, including
+/// reads of other keys that need no IO at all.
+async fn io<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.expect("local-s3 file IO panicked")
 }
 
 fn etag_of(body: &[u8]) -> String {
@@ -272,7 +348,7 @@ async fn handle(State(s3): State<LocalS3>, req: Request<Body>) -> Response {
     if bucket.is_empty() {
         return list_buckets(&s3).await;
     }
-    let bucket_exists = s3.objects_dir(&bucket).is_dir();
+    let bucket_exists = s3.bucket_exists(&bucket);
     let m = &parts.method;
     if key.is_empty() {
         return match *m {
@@ -302,15 +378,14 @@ async fn handle(State(s3): State<LocalS3>, req: Request<Body>) -> Response {
         }
         Method::GET | Method::HEAD => get_object(&s3, &bucket, &key, &parts.headers, *m == Method::HEAD).await,
         Method::DELETE if q.contains_key("uploadId") => {
-            let _ = std::fs::remove_dir_all(s3.uploads_dir(&bucket).join(&q["uploadId"]));
+            let dir = s3.uploads_dir(&bucket).join(&q["uploadId"]);
+            io(move || std::fs::remove_dir_all(dir)).await.ok();
             empty(StatusCode::NO_CONTENT)
         }
         Method::DELETE => {
             let _k = s3.key_lock(&bucket, &key).await;
             s3.index_remove(&bucket, &key);
-            let p = s3.object_path(&bucket, &key);
-            let _ = std::fs::remove_file(meta_path(&p));
-            let _ = std::fs::remove_file(&p);
+            s3.erase(&bucket, &key).await;
             empty(StatusCode::NO_CONTENT)
         }
         Method::POST if q.contains_key("uploads") => create_multipart(&s3, &bucket, &key, &parts.headers).await,
@@ -364,7 +439,6 @@ fn write_precondition(h: &HeaderMap, existing: Option<&Meta>) -> Option<Response
 
 async fn put_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, body: Bytes) -> Response {
     let _k = s3.key_lock(bucket, key).await;
-    let path = s3.object_path(bucket, key);
     if let Some(resp) = write_precondition(h, s3.meta(bucket, key).as_ref()) {
         return resp;
     }
@@ -375,7 +449,7 @@ async fn put_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, body: 
         content_type: header(h, "content-type").map(String::from),
         user: user_meta(h),
     };
-    if let Err(e) = write_object(&path, &body, &meta) {
+    if let Err(e) = s3.store(bucket, key, body, &meta).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
     s3.index_insert(bucket, key, meta.clone());
@@ -393,17 +467,15 @@ async fn copy_object(s3: &LocalS3, bucket: &str, key: &str, src: &str, h: &Heade
     // destination under its own: never two key locks at once.
     let (src_meta, data) = {
         let _k = s3.key_lock(src_bucket, src_key).await;
-        let src_path = s3.object_path(src_bucket, src_key);
         let Some(src_meta) = s3.meta(src_bucket, src_key) else {
             return error(StatusCode::NOT_FOUND, "NoSuchKey", src_key);
         };
-        match std::fs::read(&src_path) {
+        match s3.load(src_bucket, src_key).await {
             Ok(d) => (src_meta, d),
             Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
         }
     };
     let _k = s3.key_lock(bucket, key).await;
-    let dst = s3.object_path(bucket, key);
     if let Some(resp) = write_precondition(h, s3.meta(bucket, key).as_ref()) {
         return resp;
     }
@@ -411,7 +483,7 @@ async fn copy_object(s3: &LocalS3, bucket: &str, key: &str, src: &str, h: &Heade
         last_modified: now_millis(),
         ..src_meta
     };
-    if let Err(e) = write_object(&dst, &data, &meta) {
+    if let Err(e) = s3.store(bucket, key, data, &meta).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
     s3.index_insert(bucket, key, meta.clone());
@@ -441,7 +513,6 @@ fn parse_range(spec: &str, size: u64) -> Option<(u64, u64)> {
 
 async fn get_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, head: bool) -> Response {
     let _k = s3.key_lock(bucket, key).await;
-    let path = s3.object_path(bucket, key);
     let Some(meta) = s3.meta(bucket, key) else {
         return if head { empty(StatusCode::NOT_FOUND) } else { error(StatusCode::NOT_FOUND, "NoSuchKey", key) };
     };
@@ -456,9 +527,9 @@ async fn get_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, head: 
         }
     }
     let data = if head {
-        Vec::new()
+        Bytes::new()
     } else {
-        match std::fs::read(&path) {
+        match s3.load(bucket, key).await {
             Ok(d) => d,
             Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
         }
@@ -479,7 +550,7 @@ async fn get_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, head: 
             return error(StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange", range);
         };
         let len = end - start + 1;
-        let body = if head { Vec::new() } else { data[start as usize..=end as usize].to_vec() };
+        let body = if head { Bytes::new() } else { data.slice(start as usize..=end as usize) };
         return builder
             .status(StatusCode::PARTIAL_CONTENT)
             .header("content-range", format!("bytes {start}-{end}/{}", meta.size))
@@ -592,7 +663,13 @@ async fn list_objects(s3: &LocalS3, bucket: &str, q: &BTreeMap<String, String>) 
 
 async fn list_buckets(s3: &LocalS3) -> Response {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListAllMyBucketsResult><Buckets>");
-    if let Ok(rd) = std::fs::read_dir(&*s3.root) {
+    if let Some(m) = &s3.mem {
+        let mut names: Vec<String> = m.lock().unwrap().keys().cloned().collect();
+        names.sort();
+        for name in names {
+            out += &format!("<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(&name), iso8601(0));
+        }
+    } else if let Ok(rd) = std::fs::read_dir(&*s3.root) {
         for e in rd.flatten().filter(|e| e.path().is_dir()) {
             let name = percent_decode_str(&e.file_name().to_string_lossy()).decode_utf8_lossy().to_string();
             out += &format!("<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(&name), iso8601(0));
@@ -629,9 +706,7 @@ async fn delete_objects(s3: &LocalS3, bucket: &str, body: &[u8]) -> Response {
     for key in xml_texts(body, "Key") {
         let _k = s3.key_lock(bucket, &key).await;
         s3.index_remove(bucket, &key);
-        let p = s3.object_path(bucket, &key);
-        let _ = std::fs::remove_file(meta_path(&p));
-        let _ = std::fs::remove_file(&p);
+        s3.erase(bucket, &key).await;
         out += &format!("<Deleted><Key>{}</Key></Deleted>", xml_escape(&key));
     }
     out += "</DeleteResult>";
@@ -653,9 +728,8 @@ async fn create_multipart(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap) 
         content_type: header(h, "content-type").map(String::from),
         user: user_meta(h),
     };
-    if let Err(e) = std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::write(dir.join("info.json"), serde_json::to_vec(&info).unwrap()))
-    {
+    let info = serde_json::to_vec(&info).unwrap();
+    if let Err(e) = io(move || std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("info.json"), info))).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
     xml(
@@ -673,14 +747,21 @@ async fn upload_part(s3: &LocalS3, bucket: &str, q: &BTreeMap<String, String>, b
     let Some(n) = q.get("partNumber").and_then(|v| v.parse::<u32>().ok()) else {
         return error(StatusCode::BAD_REQUEST, "InvalidArgument", "partNumber");
     };
-    if !dir.is_dir() {
-        return error(StatusCode::NOT_FOUND, "NoSuchUpload", &q["uploadId"]);
-    }
-    if let Err(e) = std::fs::write(dir.join(format!("part-{n:05}")), &body) {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
+    let etag = etag_of(&body);
+    let written = io(move || {
+        if !dir.is_dir() {
+            return Ok(false);
+        }
+        std::fs::write(dir.join(format!("part-{n:05}")), &body).map(|_| true)
+    })
+    .await;
+    match written {
+        Ok(true) => {}
+        Ok(false) => return error(StatusCode::NOT_FOUND, "NoSuchUpload", &q["uploadId"]),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
     }
     let mut r = empty(StatusCode::OK);
-    r.headers_mut().insert("etag", HeaderValue::from_str(&etag_of(&body)).unwrap());
+    r.headers_mut().insert("etag", HeaderValue::from_str(&etag).unwrap());
     r
 }
 
@@ -693,22 +774,36 @@ async fn complete_multipart(
     body: &[u8],
 ) -> Response {
     let dir = s3.uploads_dir(bucket).join(upload_id);
-    let Ok(info) = std::fs::read(dir.join("info.json"))
-        .map_err(|_| ())
-        .and_then(|b| serde_json::from_slice::<UploadInfo>(&b).map_err(|_| ()))
-    else {
-        return error(StatusCode::NOT_FOUND, "NoSuchUpload", upload_id);
-    };
-    let mut data = Vec::new();
     let numbers: Vec<u32> = xml_texts(body, "PartNumber").iter().filter_map(|n| n.parse().ok()).collect();
-    for n in &numbers {
-        match std::fs::read(dir.join(format!("part-{n:05}"))) {
-            Ok(p) => data.extend_from_slice(&p),
-            Err(_) => return error(StatusCode::BAD_REQUEST, "InvalidPart", &n.to_string()),
-        }
+    enum Read {
+        NoUpload,
+        BadPart(u32),
+        Parts(UploadInfo, Vec<u8>),
     }
+    let (d, nums) = (dir.clone(), numbers.clone());
+    let read = io(move || {
+        let Ok(info) = std::fs::read(d.join("info.json"))
+            .map_err(|_| ())
+            .and_then(|b| serde_json::from_slice::<UploadInfo>(&b).map_err(|_| ()))
+        else {
+            return Read::NoUpload;
+        };
+        let mut data = Vec::new();
+        for n in nums {
+            match std::fs::read(d.join(format!("part-{n:05}"))) {
+                Ok(p) => data.extend_from_slice(&p),
+                Err(_) => return Read::BadPart(n),
+            }
+        }
+        Read::Parts(info, data)
+    })
+    .await;
+    let (info, data) = match read {
+        Read::NoUpload => return error(StatusCode::NOT_FOUND, "NoSuchUpload", upload_id),
+        Read::BadPart(n) => return error(StatusCode::BAD_REQUEST, "InvalidPart", &n.to_string()),
+        Read::Parts(info, data) => (info, data),
+    };
     let _k = s3.key_lock(bucket, key).await;
-    let path = s3.object_path(bucket, key);
     if let Some(resp) = write_precondition(h, s3.meta(bucket, key).as_ref()) {
         return resp;
     }
@@ -719,11 +814,11 @@ async fn complete_multipart(
         content_type: info.content_type,
         user: info.user,
     };
-    if let Err(e) = write_object(&path, &data, &meta) {
+    if let Err(e) = s3.store(bucket, key, Bytes::from(data), &meta).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
     s3.index_insert(bucket, key, meta.clone());
-    let _ = std::fs::remove_dir_all(&dir);
+    io(move || std::fs::remove_dir_all(dir)).await.ok();
     debug_assert_eq!(info.key, key);
     xml(
         StatusCode::OK,

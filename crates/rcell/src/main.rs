@@ -130,6 +130,10 @@ enum Cmd {
         listen: SocketAddr,
         #[arg(long = "create-bucket")]
         buckets: Vec<String>,
+        /// Keep object bodies in memory: nothing survives the process, and
+        /// no request waits on the disk.
+        #[arg(long)]
+        memory: bool,
     },
 }
 
@@ -361,12 +365,14 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::D1 { op } => d1_cli(op).await,
-        Cmd::S3 { data, listen, buckets } => {
+        Cmd::S3 { data, listen, buckets, memory } => {
             let s3 = local_s3::LocalS3::new(&data)?;
+            let s3 = if memory { s3.in_memory() } else { s3 };
             for b in &buckets {
                 s3.create_bucket(b)?;
             }
-            eprintln!("local-s3 serving {} on http://{listen}", data.display());
+            let what = if memory { "objects in memory".to_string() } else { data.display().to_string() };
+            eprintln!("local-s3 serving {what} on http://{listen}");
             s3.serve(listen).await
         }
     }

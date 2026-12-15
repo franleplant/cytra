@@ -8,8 +8,13 @@ use object_store::{GetOptions, GetRange, ObjectStore, PutMode, PutOptions, PutPa
 use std::sync::Arc;
 
 async fn store() -> (Arc<dyn ObjectStore>, tempfile::TempDir) {
+    store_with(false).await
+}
+
+async fn store_with(memory: bool) -> (Arc<dyn ObjectStore>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let s3 = local_s3::LocalS3::new(dir.path()).unwrap();
+    let s3 = if memory { s3.in_memory() } else { s3 };
     s3.create_bucket("test").unwrap();
     let addr = s3.spawn("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let store = AmazonS3Builder::new()
@@ -27,7 +32,36 @@ async fn store() -> (Arc<dyn ObjectStore>, tempfile::TempDir) {
 
 #[tokio::test]
 async fn conditional_writes() {
-    let (s, _d) = store().await;
+    conditional_writes_on(store().await.0).await;
+}
+
+#[tokio::test]
+async fn conditional_writes_in_memory() {
+    let (s, d) = store_with(true).await;
+    conditional_writes_on(s).await;
+    // Nothing reached the disk but the bucket's (empty) directories.
+    let files: Vec<_> = walk(d.path()).into_iter().filter(|p| p.is_file()).collect();
+    assert!(files.is_empty(), "{files:?}");
+}
+
+#[tokio::test]
+async fn ranges_lists_deletes_multipart_in_memory() {
+    ranges_lists_deletes_multipart_on(store_with(true).await.0).await;
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        }
+        out.push(p);
+    }
+    out
+}
+
+async fn conditional_writes_on(s: Arc<dyn ObjectStore>) {
     let p = Path::from("cells/a/own.json");
     let create = PutOptions { mode: PutMode::Create, ..Default::default() };
     let r1 = s.put_opts(&p, PutPayload::from("v1"), create.clone()).await.unwrap();
@@ -51,6 +85,10 @@ async fn conditional_writes() {
 #[tokio::test]
 async fn ranges_lists_deletes_multipart() {
     let (s, _d) = store().await;
+    ranges_lists_deletes_multipart_on(s).await;
+}
+
+async fn ranges_lists_deletes_multipart_on(s: Arc<dyn ObjectStore>) {
     s.put(&Path::from("r/obj"), PutPayload::from("0123456789")).await.unwrap();
     let got = s
         .get_opts(&Path::from("r/obj"), GetOptions { range: Some(GetRange::Bounded(2..5)), ..Default::default() })
