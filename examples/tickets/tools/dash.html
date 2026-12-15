@@ -71,11 +71,12 @@
      caption. */
   body.stage { font-size: 18px; }
   body.stage .wrap { grid-template-columns: 960px 1fr; gap: 26px; padding: 22px 26px; }
-  body.stage header .sub, body.stage .disclose, body.stage .events { display: none; }
+  body.stage header .sub, body.stage .events { display: none; }
+  body.stage .disclose { font-size: 13px; line-height: 1.35; margin-top: auto; }
   body.stage header h1 { font-size: 30px; }
   body.stage .art { width: 960px; height: 960px; }
   body.stage aside { gap: 14px; }
-  body.stage .caption { font-size: 25px; font-weight: 750; min-height: 124px; line-height: 1.22; }
+  body.stage .caption { font-size: 23px; font-weight: 750; min-height: 116px; line-height: 1.22; flex: none; }
   body.stage .nodes { grid-template-columns: 1fr; gap: 9px; }
   body.stage .node { padding: 10px 14px; font-size: 21px; font-weight: 700; }
   body.stage .node .sw { width: 44px; height: 44px; font-size: 25px; border-radius: 10px; }
@@ -97,7 +98,9 @@
   body.stage.verified .minis, body.stage.verified #clock, body.stage.verified .human { display: none; }
   body.stage.verified .caption { min-height: 0; }
   body.stage.verified .hero { grid-template-columns: 1fr 1fr; }
-  body.stage.verified .hero .v { font-size: 44px; }
+  body.stage.verified .hero .v { font-size: 40px; }
+  body.stage.verified .check { font-size: 17px; gap: 5px; }
+  body.stage.verified .low h3 { font-size: 15px; }
 </style>
 </head>
 <body>
@@ -109,7 +112,7 @@
     </header>
     <div class="caption" id="caption"></div>
     <div class="art" id="art"><canvas id="map"></canvas></div>
-    <div class="disclose">3 cytra processes + local S3 on one machine · <span id="leasetxt">3 s leases</span> · real SIGKILL · mock payment provider with injected declines, 503s and timeouts · bots go through a front-door proxy</div>
+    <div class="disclose">3 cytra processes + local S3 on one machine · <span id="leasetxt">3 s leases</span> · real SIGKILL · mock payment provider: declines, 503s, failed charges, charges that land after the client gave up · bots go through a front-door proxy</div>
   </section>
   <aside>
     <div class="nodes" id="nodes"></div>
@@ -119,7 +122,7 @@
     </div>
     <div class="card minis">
       <div class="mini"><div class="v amber" id="held">0</div><div class="k">seats held</div></div>
-      <div class="mini"><div class="v" id="retries">0</div><div class="k">payment retries</div></div>
+      <div class="mini"><div class="v" id="retries">0</div><div class="k" id="retriesk">repeat charges</div></div>
       <div class="mini"><div class="v" id="refunds">0</div><div class="k" id="refundsk">refunds</div></div>
     </div>
     <div class="card clock" id="clock"><div class="mini"><div class="v" id="clockv">–</div><div class="k" id="clockk">no node killed yet</div></div></div>
@@ -134,7 +137,7 @@ import { layout, drawStage, drawSeat, sectionPath, buyerColor, COLORS } from "/v
 const NODE = { a: "#5b8cff", b: "#2fe0a0", c: "#ff7ac6" };
 const $ = (id) => document.getElementById(id);
 const STAGE = new URLSearchParams(location.search).has("stage");
-if (STAGE) { document.body.classList.add("stage"); document.querySelector("aside").insertBefore($("caption"), $("nodes").nextSibling); }
+if (STAGE) { document.body.classList.add("stage"); document.querySelector("aside").insertBefore($("caption"), $("nodes").nextSibling); document.querySelector("aside").appendChild(document.querySelector(".disclose")); }
 const PX = STAGE ? 960 : 620;
 const DPR = Math.max(1, Math.min(2, devicePixelRatio || 1));
 const canvas = $("map");
@@ -153,8 +156,14 @@ geo.seatR = 0.0064;
 // The screen is a client too: every section, through the front door.
 const clients = venueClients(venue, [state.door]);
 const fx = [];   // seat effects: { si, seat, kind, at }
+// Sold seats are coloured by the node that owned their section when this
+// screen saw the sale (polled every 0.3 s; seats sold before the screen
+// opened are grey).
+const soldBy = clients.map((c) => new Array(c.n).fill(null));
 clients.forEach((c, si) => {
   c.addEventListener("change", (e) => {
+    const owner = state.sections[c.section]?.owner ?? null;
+    for (const [seat, st] of e.detail.seats) if (st === SOLD && !soldBy[si][seat]) soldBy[si][seat] = e.detail.snap ? "?" : owner;
     if (e.detail.snap) return;
     const now = performance.now();
     for (const [seat, st, , , was] of e.detail.seats) {
@@ -232,7 +241,7 @@ function frame(now) {
         drawSeat(ctx, p, K, geo.seatR * 1.45, c.st[i], c.by[i], { mine: true, pulse: 1 });
         ctx.restore();
       } else {
-        drawSeat(ctx, p, K, geo.seatR, c.st[i], c.by[i], { pulse: c.st[i] === HELD ? pulse : 1 });
+        drawSeat(ctx, p, K, geo.seatR, c.st[i], c.by[i], { pulse: c.st[i] === HELD ? pulse : 1, color: NODE[soldBy[si][i]] ?? "#8a84b8" });
       }
     });
     // Owner badge and name.
@@ -301,15 +310,15 @@ function frame(now) {
     ctx.lineWidth = K * 0.009;
     ctx.strokeStyle = `rgba(7,5,15,${a})`;
     ctx.fillStyle = `rgba(255,255,255,${a})`;
-    ctx.strokeText(`kill -9 node ${f.node}`, PX / 2, PX * 0.56);
-    ctx.fillText(`kill -9 node ${f.node}`, PX / 2, PX * 0.56);
+    ctx.strokeText(`kill -9 node ${f.node}`, PX / 2, PX * 0.105);
+    ctx.fillText(`kill -9 node ${f.node}`, PX / 2, PX * 0.105);
     ctx.textAlign = "left";
   }
   // Legend.
   const ly = PX - K * 0.03;
   let lx = K * 0.03;
   ctx.font = `600 ${Math.round(K * 0.015)}px ui-sans-serif, system-ui`;
-  for (const [label, color] of [["available", COLORS.free], ["held", COLORS.held], ["sold (colour per buyer)", buyerColor("fan0007")], ["released", COLORS.released]]) {
+  for (const [label, color] of [["available", COLORS.free], ["held", COLORS.held], ["sold: colour of the owner node", NODE.a], ["sold while this screen reconnected", "#8a84b8"], ["released", COLORS.released]]) {
     ctx.beginPath();
     ctx.arc(lx + 6, ly - 5, 6, 0, Math.PI * 2);
     ctx.fillStyle = color;
@@ -326,17 +335,20 @@ requestAnimationFrame(frame);
 let lastKilled = new Set(), shown = 0;
 
 function caption() {
-  const f = state.failover, v = state.verify, s = state.stats, sale = state.sale;
+  const f = state.failover, v = state.verify, s = state.stats, sale = state.sale, m = state.midCharge;
   const left = state.total - state.spare;
-  if (v?.running) return "Doors closed. Every saga finishes, then every seat, ticket, charge and view is checked.";
+  if (v?.running) return "Doors closed: no new orders. Every saga finishes, then every seat, ticket, charge and view is checked.";
   if (v) return v.ok ? "Verified." : "Verification failed.";
+  if (m && Date.now() - m.at < 9000 && !m.repeat) return `${m.buyer}'s card was charged, and node ${m.node}, which sent the charge, was killed before the answer came back.`;
+  if (m?.repeat && Date.now() - m.repeat.at < 6000) return `Node ${m.repeat.from} replayed ${m.buyer}'s checkout and sent the charge again with the same key: same charge, ${m.charge_id}. Charged once.`;
   if (f && !f.done) return `kill -9 node ${f.node}: ${f.sections.length} sections and ${f.sagas ?? "their"} running checkouts lose their owner. Their buyers wait.`;
   if (f?.done && Date.now() - f.done < 7000) return `${((f.done - f.at) / 1000).toFixed(1)} s later (${state.config.lease / 1000} s lease + takeover), live nodes own them. Sagas resume from their last durable step.`;
   if (!sale.open) return `${state.total} seats in 12 sections, each a cell owned by one of 3 nodes. ${state.buyers.total.toLocaleString()} buyers wait for the doors.`;
   if (sale.soldOutAt) return `Sold out: ${s.sold} seats, ${money(s.revenue)}.`;
+  if (sale.closed) return "Doors closed: no new orders. The sagas in flight finish.";
   const t = (Date.now() - sale.at) / 1000;
-  if (t < 12) return `Doors open: ${state.buyers.total.toLocaleString()} buyers rush ${left} seats. Each hold is a write to its section's cell.`;
-  return "Held seats (amber) wait for payment. A declined card or an expired hold releases them (red) back on sale.";
+  if (t < 10) return `Doors open: ${state.buyers.total.toLocaleString()} buyers rush ${left} seats. Each hold is a write to its section's cell.`;
+  return "Held seats (amber) wait for payment. A declined card, a failed payment or an expired hold releases them (red) back on sale.";
 }
 
 function render() {
@@ -349,19 +361,20 @@ function render() {
   $("nodes").innerHTML = Object.entries(state.nodes).map(([id, n]) => `
     <div class="node ${n.up ? "" : "down"} ${fresh.includes(id) ? "fresh" : ""}">
       <div class="sw" style="background:${NODE[id]}">${id}</div>
-      <div><div>node ${id}</div><div class="meta">${n.up ? "up" : n.killed ? "KILLED" : n.started ? "starting…" : "down (lease lapsed)"}</div></div>
+      <div><div>node ${id}</div><div class="meta">${n.up ? (n.fenced ? `up · fenced ${n.fenced}× (lease lapsed), restarted` : n.started ? "restarted" : "up") : n.killed ? "KILLED" : n.started ? "starting…" : "down (lease lapsed)"}</div></div>
       <div class="owned">${owned[id] ?? 0}<small>sections</small></div>
     </div>`).join("");
 
   const s = state.stats, p = state.provider ?? {}, left = state.total;
   $("sold").textContent = s.sold.toLocaleString();
-  $("soldk").textContent = `of ${left} seats sold`;
+  $("soldk").textContent = state.verify && !state.verify.running ? `of ${left} · ${state.spare} kept for people` : `of ${left} seats sold · ${state.spare} front-row seats kept for people`;
   $("barSold").style.width = `${(100 * s.sold) / left}%`;
   $("barHeld").style.width = `${(100 * s.held) / left}%`;
   $("rev").textContent = money(s.revenue);
   $("revk").textContent = "revenue, from the sections";
   $("held").textContent = s.held;
-  $("retries").textContent = (p.retries ?? 0).toLocaleString();
+  $("retries").textContent = (p.repeats ?? 0).toLocaleString();
+  $("retriesk").textContent = "repeat charges, answered with the first";
   $("refunds").textContent = (p.refunds ?? 0).toLocaleString();
   $("refundsk").textContent = p.refundedAmount ? `refunds · ${money(p.refundedAmount)}` : "refunds";
 
@@ -378,18 +391,21 @@ function render() {
     $("clockk").textContent = log.map((x) => `${x.sections} sections of ${x.node}`).join(" · ") + " re-homed";
   }
 
-  const h = state.human;
+  const h = state.human, m = state.midCharge;
   $("human").className = `card human ${h ? "on" : ""}`;
   if (h) {
     const res = h.output?.result;
-    const faults = (h.faults ?? []).filter((x) => x.startsWith("timeout")).length;
-    const step = res === "confirmed" ? `<b>tickets issued</b> · charged once after ${h.attempts} attempt${h.attempts === 1 ? "" : "s"}${faults ? ` (${faults} timed out)` : ""}` :
+    const charges = h.log ?? [];
+    const trail = m && m.key === h.key
+      ? `charge ${m.charge_id} from node ${m.node} · kill -9 ${m.node}${m.repeat ? ` · repeat from node ${m.repeat.from} → ${m.repeat.charge_id}${m.repeat.charge_id === m.charge_id ? " (same)" : ""}` : " · waiting for a repeat"}`
+      : charges.length ? `${charges.length} charge request${charges.length === 1 ? "" : "s"}` : "";
+    const step = res === "confirmed" ? `<b>tickets issued</b> · charged once (${h.charge_id})` :
       res ? `<b>${res}</b>${h.ledgerState === "refunded" ? " · refunded" : ""}` :
       h.status === "waiting" ? "<b>seats held</b> · entering card details" :
-      h.attempts ? `<b>charging</b> · attempt ${h.attempts}${faults ? `, ${faults} timed out` : ""}${h.charged ? " · card charged" : ""}` :
+      charges.length ? "<b>charging</b>" :
       h.seatState === HELD ? "<b>seats held</b> · paying" : "<b>checking out</b>";
     $("hwho").textContent = `${h.buyer} · ${h.seats.length} seat${h.seats.length === 1 ? "" : "s"} in ${h.section}`;
-    $("hst").innerHTML = step;
+    $("hst").innerHTML = step + (trail ? `<br>${trail}` : "");
   }
   $("caption").textContent = caption();
   $("leasetxt").textContent = `${state.config.lease / 1000} s leases`;
@@ -401,26 +417,24 @@ function render() {
     $("low").style.display = "";
     $("low").innerHTML = `<h3>Verification could not finish</h3><div class="check"><div class="x in"><b>✗</b><span>${v.error}</span></div></div>`;
   } else if (v && !v.running) {
-    const n = (x) => (x ?? 0).toLocaleString();
+    const n = (x) => (x ?? 0).toLocaleString(), c = v.checks;
     const items = [
-      [!v.soldTwice && !v.ticketDup && !v.badTransitions && !v.audit.soldTwice, `${n(v.sold)} seats sold, none twice`, `in every section log, the ticket table and the live audit`],
-      [!v.ticketMismatch && !v.replay, `${n(v.tickets)} tickets = the sold seats, buyer for buyer`, `each section's log replays to its seats`],
-      [v.chargeToTicket + v.chargeRefunded === v.charges && !v.chargeUnmatched && !v.refundedButSold && !v.soldUnpaid && !v.amountMismatch, `${n(v.charges)} charges = ${n(v.chargeToTicket)} paid orders + ${n(v.chargeRefunded)} refunds`, `every charge in the provider's ledger`],
-      [!v.seatPaidTwice && !v.botPaidTwice, `0 double charges, after ${n(v.chargeRequests - v.charges - v.declines)} repeated charge requests`, `one idempotency key per order`],
-      [!v.heldOrders && !v.held, `0 holds leaked: ${n(v.orderStates?.sold)} sold, ${n(v.orderStates?.released)} released`, ""],
-      [!v.unfinished && !v.resultMismatch, `${n(v.sagas)} sagas finished, each matching its order`, Object.entries(v.results ?? {}).map(([k, x]) => `${x} ${k}`).join(" · ")],
-      [!v.divergent && !v.stuck && !v.violations && !v.buyerMismatch, `${v.views} seat-map views and ${n(state.buyers.total)} buyers agree with storage`, ""],
-      [v.revenueOk, `revenue ${money(v.dashboardRevenue)} = ledger net of refunds`, `${money(v.gross)} charged − ${money(v.refundedAmount)} refunded`],
+      [c.neverOversold, `${n(v.sold)} seats sold, none twice`, `in every section log, the ticket table and the live audit`],
+      [c.chargesAccounted, `${n(v.charges)} charges = ${n(v.chargeToTicket)} paid orders + ${n(v.chargeRefunded)} refunds`, `every charge in the provider's ledger; ${n(v.tickets)} tickets = the sold seats`],
+      [c.noDoubleCharge, `0 double charges; ${n(v.repeats)} repeat charge requests got the first charge`, `one idempotency key per order`],
+      [c.noHoldLeaked, `0 holds leaked: ${n(v.orderStates?.sold)} sold, ${n(v.orderStates?.released)} released`, ""],
+      [c.sagasFinished, `${n(v.sagas - v.sagaMissing)} sagas finished, each matching its order${v.sagaMissing ? ` (+${v.sagaMissing} holds with no saga, released)` : ""}`, Object.entries(v.results ?? {}).map(([k, x]) => `${x} ${k}`).join(" · ")],
+      [c.viewsAgree, `${v.views} seat-map views and ${n(v.buyersHolding)} buyers with tickets agree with storage`, ""],
+      [c.revenue, `revenue ${money(v.dashboardRevenue)} = ledger net of refunds`, `${money(v.gross)} charged − ${money(v.refundedAmount)} refunded`],
     ];
-    const hv = state.humanView;
-    if (state.human) items.push([hv ? hv.equal === hv.sections && !hv.violations : null,
-      hv ? `${state.human.buyer}'s page: ${hv.equal}/${hv.sections} sections match storage` : `${state.human.buyer}'s page: checking…`, "the browser reports its own view"]);
+    if (v.midCharge) items.push([c.midCharge, `${v.midCharge.killed} killed mid-charge; ${v.midCharge.repeatFrom ?? "no node"} repeated it: ${v.midCharge.repeatCharge === v.midCharge.charge ? "same charge" : "NOT the same charge"}`, v.midCharge.key]);
+    if (v.humanView || state.human) items.push([c.humanView, v.humanView ? `${state.human?.buyer ?? "the person"}'s page: ${v.humanView.equal}/${v.humanView.sections} sections match storage` : "the person's page did not report its view", "the browser reports its own view"]);
     if (v.timeouts?.length) items.push([false, `timed out: ${v.timeouts.join(", ")}`, ""]);
-    const head = `<h3>${v.ok ? "Verified" : "Verification failed"} after ${v.kills} kill${v.kills === 1 ? "" : "s"}: ${v.failovers} section failovers</h3>`;
+    const head = `<h3>${v.ok ? "Verified" : "Verification failed"} after ${v.kills} kill${v.kills === 1 ? "" : "s"}${v.fences?.length ? ` and ${v.fences.length} self-fence${v.fences.length === 1 ? "" : "s"}` : ""}: ${v.failovers} section failovers</h3>`;
     if (shown === 0) shown = performance.now();
     $("low").style.display = "";
     $("low").innerHTML = head + `<div class="check">` + items.map(([ok, t, sub], i) =>
-      `<div class="${ok === false ? "x" : ""} ${performance.now() - shown > i * 400 ? "in" : ""}"><b>${ok === null ? "…" : ok ? "✓" : "✗"}</b><span>${t}<br><small>${sub}</small></span></div>`).join("") + `</div>`;
+      `<div class="${ok === false ? "x" : ""} ${performance.now() - shown > i * 400 ? "in" : ""}"><b>${ok ? "✓" : "✗"}</b><span>${t}<br><small>${sub}</small></span></div>`).join("") + `</div>`;
   } else if (STAGE) {
     shown = 0;
     $("low").style.display = "none";
@@ -429,8 +443,8 @@ function render() {
     $("low").style.display = "";
     const o = state.orders, a = state.audit;
     $("low").innerHTML = `<h3>orders</h3><div class="log"><div>${o.started} started · ${o.inflight} in flight · ${o.confirmed} confirmed · ${o.declined} declined · ${o.expired} expired · ${o.failed} payment failed · ${o.abandoned} abandoned · ${o.taken.toLocaleString()} lost the race</div>
-      <div>audit: ${a?.seats ?? 0} sold seats, ${a?.soldTwice ?? 0} sold twice, ${a?.unpaid ?? 0} unpaid</div>
-      <div>provider: ${p.requests ?? 0} charge requests, ${p.timeouts ?? 0} timeouts (${p.timeoutsCharged ?? 0} after charging), ${p.errors ?? 0} 503s, ${p.declines ?? 0} declines, ${p.repeats ?? 0} repeats</div></div>
+      <div>audit: ${a?.seats ?? 0} sold seats, ${a?.soldTwice ?? 0} sold twice, ${a?.unpaid ?? 0} unpaid, ${a?.rolledBack ?? 0} rolled back</div>
+      <div>provider: ${p.requests ?? 0} charge requests, ${p.slowCharged ?? 0} charged after the client gave up, ${p.inUse ?? 0} answered 409 in use, ${p.errors ?? 0} 503s, ${p.failures ?? 0} processing failures, ${p.declines ?? 0} declines, ${p.repeats ?? 0} repeats; ${p.refundErrors ?? 0} refund 503s</div></div>
       <h3 class="events" style="margin-top:6px">events</h3><div class="log events">` +
       state.events.slice(-9).map((e) => `<div class="${e.kind}"><time>+${Math.round((e.at - state.started) / 1000)} s</time>${e.text}</div>`).join("") + `</div>`;
   }

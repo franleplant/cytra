@@ -89,7 +89,7 @@ async function buy() {
   if (!pick.seats.length) return;
   const s = geo.sections[pick.section];
   const order = `o-${user}-${Date.now().toString(36)}-${++nOrders}`;
-  current = { order, section: pick.section, seats: pick.seats.slice().sort((a, b) => a - b), amount: pick.seats.length * s.price,
+  current = { order, section: pick.section, sectionId: s.id, seats: pick.seats.slice().sort((a, b) => a - b), amount: pick.seats.length * s.price,
     phase: "holding", started: Date.now(), tries: 0, done: false };
   orders.push(current);
   pick = { section: -1, seats: [] };
@@ -101,7 +101,7 @@ async function buy() {
     o.tries++;
     try {
       const r = await post("/api/checkout", { order: o.order, buyer: user, section: s.id, seats: o.seats, hold_ms: HOLD_MS });
-      if (r.status === 202 || r.status === 200) { o.phase = "held"; o.expires = r.body?.expires_ms; break; }
+      if (r.status === 202 || r.status === 200) { o.phase = "held"; o.expires = r.body?.pay_by_ms ?? r.body?.expires_ms; break; }
       if (r.status === 409) { finish(o, "lost", "Someone held one of those seats first."); return; }
     } catch {}
     o.retrying = true;
@@ -123,7 +123,7 @@ async function pay() {
   renderOrder();
   for (let tries = 1; !o.done; tries++) {
     try {
-      const r = await post(`/api/orders/${o.order}/pay`, { card: `tok_${user}` });
+      const r = await post(`/api/orders/${o.sectionId}/${o.order}/pay`, { card: `tok_${user}` });
       if (r.status === 202) return;
     } catch {}
     o.retrying = true;
@@ -138,7 +138,7 @@ async function follow(o) {
   for (;;) {
     await sleep(400);
     try {
-      const r = await fetch(`/api/orders/${o.order}`);
+      const r = await fetch(`/api/orders/${o.sectionId}/${o.order}`);
       if (!r.ok) continue;
       const st = await r.json();
       o.status = st.status;
@@ -184,7 +184,7 @@ function renderOrder() {
   const charging = o.phase === "paying";
   const steps = [
     ["Hold seats", o.phase === "holding" ? (o.retrying ? "no answer yet, asking again with the same order id" : "asking the section") :
-      sold ? "held, then sold to you" : held && !o.done ? `held for you · ${left ?? "–"} s left` : "held", o.phase === "holding" ? "now" : o.result === "lost" ? "fail" : "done"],
+      sold ? "held, then sold to you" : held && !o.done ? `held for you · pay within ${left ?? "–"} s` : "held", o.phase === "holding" ? "now" : o.result === "lost" ? "fail" : "done"],
     ["Payment details", o.phase === "holding" ? "" : o.phase === "held" ? (o.done ? "not sent in time" : "card ending 4242") : "sent",
       o.phase === "holding" ? "" : o.phase === "held" ? (o.done ? "fail" : "now") : "done"],
     ["Charge card", !charging ? "" : o.result === "declined" ? "declined" : o.result === "payment-failed" ? "no answer after retries" :

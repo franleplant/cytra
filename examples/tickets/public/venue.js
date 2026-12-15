@@ -131,7 +131,7 @@ export function drawSeat(ctx, p, k, r, st, by, opts = {}) {
     ctx.fill();
     ctx.globalAlpha = 1;
   } else if (st === SOLD) {
-    ctx.fillStyle = opts.mine ? COLORS.you : buyerColor(by ?? "");
+    ctx.fillStyle = opts.mine ? COLORS.you : opts.color ?? buyerColor(by ?? "");
     ctx.fill();
   }
   if (opts.mine) {
