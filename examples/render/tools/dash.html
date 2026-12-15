@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tessera farm</title>
+<style>
+  :root {
+    --bg: #06070d; --panel: #10131f; --line: #232a40; --text: #eef2ff; --soft: #a5aec8; --dim: #687192;
+    --a: #4f9dff; --b: #ffb43a; --c: #c08bff;
+    --bad: #ff4d6d; --good: #33e0a1; --accent: #7cf0ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 15px/1.35 ui-sans-serif, system-ui, -apple-system, sans-serif; overflow: hidden; }
+  body.hit { box-shadow: inset 0 0 0 5px var(--bad); }
+  .wrap { display: grid; grid-template-columns: 640px minmax(0, 1fr); gap: 18px; padding: 12px 16px 10px; height: 100%; }
+  .stage { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  header { display: flex; align-items: baseline; gap: 10px; }
+  header h1 { margin: 0; font-size: 22px; letter-spacing: -0.5px; background: linear-gradient(90deg, var(--accent), var(--c)); -webkit-background-clip: text; color: transparent; }
+  header .sub { color: var(--soft); font-size: 14px; }
+  .caption { font-size: 18px; font-weight: 650; min-height: 46px; line-height: 1.25; }
+  .grid { position: relative; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .job { display: flex; flex-direction: column; gap: 5px; }
+  .job .head { display: flex; align-items: center; gap: 7px; font-size: 13px; min-height: 22px; white-space: nowrap; overflow: hidden; }
+  .job .head b { font-weight: 750; overflow: hidden; text-overflow: ellipsis; }
+  .job .head .n { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--soft); }
+  .badge { font-size: 11px; font-weight: 750; padding: 1px 7px; border-radius: 99px; background: var(--line); color: var(--soft); text-transform: uppercase; letter-spacing: .3px; }
+  .badge.running, .badge.waiting, .badge.rendering { background: #12324a; color: var(--accent); }
+  .badge.complete { background: #0f3a2c; color: var(--good); }
+  .badge.errored { background: #4a1020; color: var(--bad); }
+  .own { font-size: 11px; font-weight: 800; padding: 1px 6px; border-radius: 5px; color: var(--bg); transition: box-shadow .3s; }
+  .own.moved { box-shadow: 0 0 0 3px #fff; }
+  .job canvas { width: 100%; aspect-ratio: 1; border-radius: 6px; background: #0b0e18; box-shadow: 0 0 0 1px var(--line); display: block; }
+  .job.ok canvas { box-shadow: 0 0 0 3px var(--good); }
+  .job.empty canvas { opacity: .35; }
+  #flash { position: absolute; inset: 0; pointer-events: none; display: grid; place-items: center; font-weight: 900; font-size: 64px; color: #fff; -webkit-text-stroke: 3px #06070d; paint-order: stroke fill; text-shadow: 0 4px 30px rgba(0,0,0,.9); opacity: 0; border-radius: 8px; }
+  .disclose { color: var(--dim); font-size: 12px; }
+  aside { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .card { background: var(--panel); border-radius: 12px; padding: 10px 14px; }
+  .nodes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .node { background: var(--panel); border-radius: 12px; padding: 9px 12px; display: flex; align-items: center; gap: 10px; border: 2px solid transparent; }
+  .node .sw { width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; font-weight: 800; font-size: 18px; color: var(--bg); flex: none; }
+  .node .meta { color: var(--soft); font-size: 13px; }
+  .node .owned { margin-left: auto; font-size: 26px; font-weight: 800; font-variant-numeric: tabular-nums; text-align: right; }
+  .node .owned small { display: block; font-size: 11px; font-weight: 600; color: var(--soft); }
+  .node.down { background: #2a0a18; border-color: var(--bad); box-shadow: 0 0 24px rgba(255,77,109,.45); }
+  .node.down .meta { color: var(--bad); font-weight: 800; }
+  .node.fresh { animation: hit .5s 3; }
+  @keyframes hit { 50% { transform: scale(1.04); } }
+  .hero { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .hero .card { min-width: 0; overflow: hidden; }
+  body.verified .hero .card:nth-child(n+3) { display: none; }
+  body.stage.verified .caption { min-height: 0; }
+  .hero .v { font-size: 40px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; }
+  .hero .k { color: var(--soft); font-size: 14px; margin-top: 4px; }
+  .clock .v { white-space: nowrap; }
+  .clock.run .v { color: var(--bad); }
+  .clock.done .v { color: var(--good); }
+  .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px 14px; }
+  .metric .v { font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .metric .k { color: var(--soft); font-size: 12px; }
+  .metric.good .v { color: var(--good); }
+  .metric.bad .v { color: var(--bad); }
+  .metric.warn .v { color: var(--b); }
+  .low { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; overflow: hidden; }
+  .low h3 { margin: 0; font-size: 13px; color: var(--soft); font-weight: 600; }
+  .log { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+  .log div { color: var(--soft); }
+  .log .bad { color: var(--bad); font-weight: 700; }
+  .log .good { color: var(--good); font-weight: 700; }
+  .log .move { color: var(--text); }
+  .log time { color: var(--dim); margin-right: 6px; font-variant-numeric: tabular-nums; }
+  .check { display: flex; flex-direction: column; gap: 3px; font-size: 15px; line-height: 1.2; }
+  .check div { display: flex; gap: 10px; align-items: baseline; opacity: 0; transform: translateX(-6px); transition: opacity .3s, transform .3s; }
+  .check div.in { opacity: 1; transform: none; }
+  .check b { width: 18px; color: var(--good); flex: none; }
+  .check .x b { color: var(--bad); }
+  .check small { color: var(--soft); font-size: 12px; }
+  .stageonly { display: none; }
+  /* ?stage: a layout for recording at 1400x1080. The jobs are the picture;
+     the side column keeps the nodes, a few large numbers and one caption. */
+  body.stage { font-size: 18px; }
+  body.stage .wrap { grid-template-columns: 960px minmax(0, 1fr); gap: 26px; padding: 18px 24px; }
+  body.stage header .sub, body.stage .disclose, body.stage .metrics, body.stage .normalonly { display: none; }
+  body.stage .stageonly { display: block; }
+  body.stage header h1 { font-size: 30px; }
+  body.stage .grid { gap: 14px; }
+  body.stage .job .head { font-size: 17px; min-height: 28px; }
+  body.stage .badge { font-size: 13px; }
+  body.stage .own { font-size: 13px; }
+  body.stage #flash { font-size: 96px; }
+  body.stage aside { gap: 14px; }
+  body.stage .caption { font-size: 26px; font-weight: 750; min-height: 128px; line-height: 1.22; }
+  body.stage .nodes { grid-template-columns: 1fr; gap: 10px; }
+  body.stage .node { padding: 11px 16px; font-size: 22px; font-weight: 700; }
+  body.stage .node .sw { width: 46px; height: 46px; font-size: 26px; border-radius: 10px; }
+  body.stage .node .meta { font-size: 16px; }
+  body.stage .node.down .meta { font-size: 20px; }
+  body.stage .node .owned { font-size: 38px; }
+  body.stage .node .owned small { font-size: 13px; }
+  body.stage .hero { grid-template-columns: 1fr 1fr; gap: 14px; }
+  body.stage .card { padding: 14px 18px; }
+  body.stage .hero .v { font-size: 50px; }
+  body.stage .hero .k { font-size: 16px; }
+  body.stage .low h3 { font-size: 17px; }
+  body.stage .check { font-size: 19px; gap: 7px; }
+  body.stage .check small, body.stage .check br { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="stage">
+    <header>
+      <h1>Tessera · render farm on rcell</h1>
+      <span class="sub">each job a workflow · tiles on a queue · rendered in wasm on every node</span>
+    </header>
+    <div class="caption normalonly" id="caption"></div>
+    <div class="grid" id="grid">
+      <div id="flash"></div>
+    </div>
+    <div class="disclose">3 rcell processes + local S3 on one machine · 3 s leases · real SIGKILL · tile outline = the node that rendered it · red hatching = its node was killed mid-render</div>
+  </section>
+  <aside>
+    <div class="nodes" id="nodes"></div>
+    <div class="caption stageonly" id="caption2"></div>
+    <div class="hero">
+      <div class="card"><div class="v" id="tiles">0</div><div class="k" id="tilesk">tiles stored</div></div>
+      <div class="card clock" id="clock"><div class="v" id="clockv">–</div><div class="k" id="clockk">no node killed yet</div></div>
+      <div class="card"><div class="v" id="dupes">0</div><div class="k" id="dupesk">duplicates dropped</div></div>
+      <div class="card"><div class="v" id="ref">–</div><div class="k" id="refk">tiles equal to the reference</div></div>
+    </div>
+    <div class="card metrics">
+      <div class="metric"><div class="v" id="inflight">0</div><div class="k">tiles rendering</div></div>
+      <div class="metric"><div class="v" id="requeued">0</div><div class="k">tiles re-queued</div></div>
+      <div class="metric"><div class="v" id="tput">–</div><div class="k">G iterations/s, last 5 s</div></div>
+      <div class="metric" id="vio-box"><div class="v" id="violations">0</div><div class="k">view invariant violations</div></div>
+    </div>
+    <div class="card low" id="low"></div>
+  </aside>
+</div>
+<script type="module">
+import { JobView } from "/render-client.js";
+import { tileCount, cols } from "/fractal.js";
+
+const NODE = { a: "#4f9dff", b: "#ffb43a", c: "#c08bff" };
+const $ = (id) => document.getElementById(id);
+const STAGE = new URLSearchParams(location.search).has("stage");
+if (STAGE) document.body.classList.add("stage");
+const SLOTS = 4;
+const PANEL = STAGE ? 473 : 314;
+let state = await (await fetch("/state")).json();
+
+// Four panels; a job keeps its panel until it is complete and a newer job
+// needs one.
+const slots = Array.from({ length: SLOTS }, (_, k) => {
+  const el = document.createElement("div");
+  el.className = "job empty";
+  el.innerHTML = `<div class="head"><span class="badge">idle</span><b>waiting for a job</b><span class="n"></span></div><canvas width="${PANEL * 2}" height="${PANEL * 2}"></canvas>`;
+  $("grid").insertBefore(el, $("flash"));
+  const canvas = el.querySelector("canvas");
+  return { k, el, canvas, ctx: canvas.getContext("2d"), job: null, view: null, img: null, dirty: false, since: 0 };
+});
+const views = new Map(); // id -> JobView (the screen's own, through the front door)
+
+function viewOf(id) {
+  if (views.has(id)) return views.get(id);
+  const v = new JobView({ bases: [state.door], id });
+  v.landed = new Map(); // i -> time it landed live
+  v.addEventListener("tile", (e) => { if (!e.detail.sync) v.landed.set(e.detail.i, performance.now()); v.dirty = true; });
+  v.connect();
+  views.set(id, v);
+  return v;
+}
+
+function assign() {
+  const js = state.jobStates ?? [];
+  const byId = new Map(js.map((j) => [j.id, j]));
+  for (const j of js) {
+    if (slots.some((s) => s.job === j.id)) continue;
+    // A job that finished before it got a panel is shown only to fill a
+    // panel nothing else wants (the newest first).
+    if (j.wf === "complete" && j.doneAt && Date.now() - j.doneAt > 6000) continue;
+    const free = slots.find((s) => !s.job) ??
+      slots.filter((s) => { const o = byId.get(s.job); return o?.wf === "complete" && Date.now() - o.doneAt > 8000; })
+        .sort((x, y) => byId.get(x.job).doneAt - byId.get(y.job).doneAt)[0];
+    if (!free) break;
+    free.job = j.id;
+    free.view = viewOf(j.id);
+    free.since = performance.now();
+    free.off = null;
+  }
+  for (const j of [...js].reverse()) {
+    if (slots.some((s) => s.job === j.id) || j.wf !== "complete") continue;
+    const free = slots.find((s) => !s.job);
+    if (!free) break;
+    free.job = j.id;
+    free.view = viewOf(j.id);
+    free.off = null;
+  }
+}
+
+function hatch(ctx, x, y, w, h, now, colour) {
+  ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+  ctx.strokeStyle = colour; ctx.lineWidth = 4;
+  const off = (now / 25) % 16;
+  for (let k = -h; k < w + h; k += 16) { ctx.beginPath(); ctx.moveTo(x + k + off, y); ctx.lineTo(x + k + off - h, y + h); ctx.stroke(); }
+  ctx.restore();
+}
+
+function draw(slot, now) {
+  const { ctx, view: v } = slot;
+  const W = slot.canvas.width;
+  ctx.fillStyle = "#0b0e18"; ctx.fillRect(0, 0, W, W);
+  if (!v?.spec) return;
+  const s = v.spec, c = cols(s), n = tileCount(s), T = W / c;
+  if (!slot.off) {
+    slot.off = new OffscreenCanvas(s.width, s.height);
+    slot.octx = slot.off.getContext("2d");
+    slot.idata = slot.octx.createImageData(s.width, s.height);
+    v.dirty = true;
+  }
+  if (v.dirty) {
+    const d = slot.idata.data, img = v.img;
+    for (let p = 0, q = 0; p < img.length; p += 3, q += 4) { d[q] = img[p]; d[q + 1] = img[p + 1]; d[q + 2] = img[p + 2]; d[q + 3] = 255; }
+    slot.octx.putImageData(slot.idata, 0, 0);
+    v.dirty = false;
+  }
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(slot.off, 0, 0, W, W);
+  const done = !!v.done;
+  const fade = done ? Math.max(0, 1 - (Date.now() - (v.doneSeen ??= Date.now())) / 2500) : 1;
+  for (let i = 0; i < n; i++) {
+    const x = (i % c) * T, y = Math.floor(i / c) * T;
+    const t = v.tiles.get(i), f = v.inflight.get(i), rq = v.requeued.get(i);
+    if (!t) {
+      ctx.fillStyle = "rgba(11,14,24,.92)"; ctx.fillRect(x, y, T, T);
+      ctx.strokeStyle = "rgba(255,255,255,.05)"; ctx.lineWidth = 1; ctx.strokeRect(x + .5, y + .5, T - 1, T - 1);
+      if (f) {
+        const dead = !state.nodes[f.node]?.up;
+        if (dead) {
+          ctx.fillStyle = "rgba(90,10,30,.55)"; ctx.fillRect(x, y, T, T);
+          hatch(ctx, x, y, T, T, now, "rgba(255,77,109,.85)");
+          ctx.fillStyle = "#fff"; ctx.font = `900 ${T * 0.3}px ui-sans-serif, system-ui`; ctx.textAlign = "center";
+          ctx.fillText(`✕ ${f.node}`, x + T / 2, y + T * 0.6); ctx.textAlign = "left";
+        } else {
+          // Rendering: the rows done so far in the node's colour, and a
+          // pulse on the band in progress.
+          const col = NODE[f.node] ?? "#888";
+          const done = ((f.rows ?? 0) / s.tile) * T, band = (12 / s.tile) * T;
+          ctx.fillStyle = col + "55"; ctx.fillRect(x, y, T, done);
+          const pulse = 0.25 + 0.25 * Math.sin(now / 120);
+          ctx.fillStyle = col + Math.round(pulse * 255).toString(16).padStart(2, "0");
+          ctx.fillRect(x, y + done, T, Math.min(band, T - done));
+          ctx.strokeStyle = col; ctx.lineWidth = 4; ctx.strokeRect(x + 2, y + 2, T - 4, T - 4);
+          ctx.fillStyle = col; ctx.font = `800 ${T * 0.22}px ui-sans-serif, system-ui`;
+          ctx.fillText(f.node, x + 8, y + T * 0.28);
+        }
+      } else if (rq) {
+        // Back on the queue, waiting for a consumer.
+        hatch(ctx, x, y, T, T, now, "rgba(255,77,109,.4)");
+      }
+      continue;
+    }
+    const col = NODE[t.node] ?? "#888";
+    const age = now - (v.landed.get(i) ?? -1e9);
+    if (rq && age < 3000) {
+      // Re-rendered after its node died: wash in the new node's colour.
+      const a = 1 - age / 3000;
+      ctx.fillStyle = col + Math.round(a * 0x90).toString(16).padStart(2, "0"); ctx.fillRect(x, y, T, T);
+      ctx.fillStyle = `rgba(255,255,255,${a})`; ctx.font = `900 ${T * 0.22}px ui-sans-serif, system-ui`;
+      ctx.fillText(`${rq.from ?? "?"} → ${t.node}`, x + 6, y + T - 10);
+    }
+    if (age < 1200) {
+      ctx.strokeStyle = col; ctx.lineWidth = 7 * (1 - age / 1200) + 2; ctx.strokeRect(x + 2, y + 2, T - 4, T - 4);
+    } else if (fade > 0) {
+      ctx.globalAlpha = 0.75 * fade;
+      ctx.strokeStyle = col; ctx.lineWidth = 2.5; ctx.strokeRect(x + 1.5, y + 1.5, T - 3, T - 3);
+      ctx.globalAlpha = 1;
+    }
+    if (rq) {
+      // A small red corner: this tile was re-rendered after a kill.
+      ctx.fillStyle = "#ff4d6d"; ctx.beginPath(); ctx.moveTo(x + T, y); ctx.lineTo(x + T - T * 0.18, y); ctx.lineTo(x + T, y + T * 0.18); ctx.fill();
+    }
+  }
+}
+
+function frame(now) {
+  for (const s of slots) draw(s, now);
+  const f = state.failover, since = f ? Date.now() - f.at : Infinity;
+  const fl = $("flash");
+  if (since < 2000) {
+    const a = 1 - since / 2000;
+    fl.style.opacity = Math.min(1, 3 * a); fl.style.background = `rgba(255,30,70,${0.35 * a})`;
+    fl.textContent = `kill -9 node ${f.node}`;
+  } else fl.style.opacity = 0;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+function ownBadge(label, c) {
+  if (!c?.owner) return "";
+  const moved = c.move && !c.move.rebalance && Date.now() - c.move.at < 4000;
+  const dead = !state.nodes[c.owner]?.up;
+  return `<span class="own ${moved ? "moved" : ""}" title="${label} owned by node ${c.owner}" style="background:${dead ? "#ff4d6d" : NODE[c.owner]}">${label} ${moved ? `${c.move.from}→` : ""}${c.owner}</span>`;
+}
+
+function heads() {
+  const byId = new Map((state.jobStates ?? []).map((j) => [j.id, j]));
+  for (const s of slots) {
+    const j = byId.get(s.job);
+    if (!j) continue;
+    s.el.className = `job ${j.wf === "complete" ? "ok" : ""}`;
+    // A workflow in its watchdog loop is "waiting"; show what the job is doing.
+    const wf = j.wf === "waiting" || j.wf === "running" ? (j.stored || j.inflight.length ? "rendering" : "queued") : j.wf;
+    s.el.querySelector(".head").innerHTML =
+      `<span class="badge ${wf}">${wf}</span><b>${j.title}</b>${STAGE ? "" : `<span style="color:var(--dim)">${j.by}</span>`}` +
+      ownBadge("job", j.cell) + ownBadge("flow", j.wfCell) +
+      `<span class="n">${j.stored}/${j.total || "–"}</span>`;
+  }
+}
+
+let lastKilled = new Set(), shown = 0;
+function caption() {
+  const f = state.failover, v = state.verify, st = state.stats ?? {};
+  if (v?.running) return "Bots stopped. Every job finishes; then each image is checked against a reference rendered in JavaScript.";
+  if (v) return v.ok ? "Verified: every image bit-exact, every tile stored once." : "Verification failed.";
+  if (f && !f.done) return `kill -9 node ${f.node}: ${f.orphans.length} tile${f.orphans.length === 1 ? " was" : "s were"} rendering there. Each workflow notices and re-queues them.`;
+  if (f?.done && Date.now() - f.done < 8000) return `Re-rendered on the live nodes ${((f.done - f.at) / 1000).toFixed(1)} s after the kill. Late duplicates get dropped.`;
+  if (st.inflight) return `${st.jobs} jobs: each a workflow, its tiles on a queue that every node consumes.`;
+  return "Idle: submit a job, or start the bots.";
+}
+
+function render() {
+  assign();
+  heads();
+  const killedNow = new Set(Object.entries(state.nodes).filter(([, n]) => n.killed).map(([id]) => id));
+  const fresh = [...killedNow].filter((id) => !lastKilled.has(id));
+  if (fresh.length) { document.body.classList.add("hit"); setTimeout(() => document.body.classList.remove("hit"), 600); }
+  lastKilled = killedNow;
+  $("nodes").innerHTML = Object.entries(state.nodes).map(([id, n]) => `
+    <div class="node ${n.up ? "" : "down"} ${fresh.includes(id) ? "fresh" : ""}">
+      <div class="sw" style="background:${NODE[id]}">${id}</div>
+      <div><div>node ${id}</div><div class="meta">${n.up ? `up · ${n.inflight ?? 0} rendering` : n.killed ? "KILLED" : n.started ? "starting…" : "unreachable"}</div></div>
+      <div class="owned">${n.tiles ?? 0}<small>tiles rendered</small></div>
+    </div>`).join("");
+  const st = state.stats ?? {}, a = state.audit;
+  $("tiles").textContent = `${(st.tiles ?? 0).toLocaleString()}`;
+  $("tilesk").textContent = `of ${(st.total ?? 0).toLocaleString()} tiles stored · ${st.complete ?? 0}/${st.jobs ?? 0} jobs done`;
+  $("dupes").textContent = `${(st.skipped ?? 0) + (st.discarded ?? 0)}`;
+  $("dupesk").textContent = `duplicates dropped · ${st.requeued ?? 0} tiles re-queued`;
+  $("ref").textContent = a.checked ? a.checked.toLocaleString() : "–";
+  $("ref").style.color = a.bad ? "var(--bad)" : a.checked ? "var(--good)" : "";
+  $("refk").textContent = a.bad ? `${a.bad} tiles DIFFER from the reference` : `tiles = JS reference, byte for byte · ${a.bad} differ`;
+  $("inflight").textContent = st.inflight ?? 0;
+  $("requeued").textContent = st.requeued ?? 0;
+  $("tput").textContent = st.itersPerSec ? (st.itersPerSec / 1e9).toFixed(2) : "–";
+  $("violations").textContent = st.violations ?? 0;
+  $("vio-box").className = `metric ${st.violations ? "bad" : "good"}`;
+
+  const f = state.failover;
+  if (!f) $("clock").className = "card clock";
+  else if (!f.done) {
+    $("clock").className = "card clock run";
+    $("clockv").textContent = `${((Date.now() - f.at) / 1000).toFixed(1)} s`;
+    $("clockk").textContent = `since kill -9 ${f.node} · ${f.orphans.length} orphaned tile${f.orphans.length === 1 ? "" : "s"} not re-rendered yet`;
+  } else {
+    $("clock").className = "card clock done";
+    const log = state.failoverLog.slice(-2);
+    $("clockv").textContent = log.length ? log.map((x) => `${x.s.toFixed(1)} s`).join(" · ") : "0 s";
+    $("clockv").style.fontSize = log.length > 1 ? (STAGE ? "22px" : "20px") : "";
+    $("clockk").textContent = log.length ? log.map((x) => `${x.orphans} tiles of ${x.node}`).join(" · ") + " re-rendered after the kill" : `nothing was rendering on ${f.node}`;
+  }
+  const cap = caption();
+  $("caption").textContent = cap; $("caption2").textContent = cap;
+
+  const v = state.verify;
+  document.body.classList.toggle("verified", !!(v && !v.running));
+  if (v && !v.running && v.error) {
+    $("low").innerHTML = `<h3>Verification could not finish</h3><div class="check"><div class="x in"><b>✗</b><span>${v.error}</span></div></div>`;
+  } else if (v && !v.running) {
+    const n = (x) => (x ?? 0).toLocaleString();
+    const h = state.human;
+    const items = [
+      [v.complete === v.jobs && !v.errored && !v.stuck, `${v.complete}/${v.jobs} workflows complete · ${v.errored} errored · ${v.stuck} stuck`, ""],
+      [!v.imageBad && !v.outputBad && v.images === v.jobs, `${v.images - v.imageBad}/${v.jobs} PNGs bit-exact to the reference`, "the reference: every tile rendered again in JavaScript"],
+      [!v.storedTwice && !v.missing && !v.tileBad, `${n(v.tiles)} tiles, each stored once, each equal to its reference`, ""],
+      [!v.differs, `${n(v.skipped + v.discarded)} duplicate deliveries dropped (${n(v.skipped)} before rendering, ${n(v.discarded)} after)`, `${n(v.requeues)} tiles re-queued by the workflows`],
+      [!v.lostUnexplained, `${n(v.lostWithKilled)} renders lost with killed nodes, ${n(v.lostRetried)} with failed handlers (redelivered), ${n(v.lostUnexplained)} unexplained`, `${n(v.claims)} deliveries claimed, ${n(v.renders)} rendered to the end`],
+      [!v.viewBad && !v.violations, `${v.views - v.viewBad}/${v.views} bot views hold the stored image`, ""],
+      [h ? h.equal === h.views : null, h ? `the browser page: ${h.equal}/${h.views} views equal their images` : "the browser page: not checked", "the page checks its own views"],
+    ];
+    if (v.timeouts?.length) items.push([false, `timed out: ${v.timeouts.join(", ")}`, ""]);
+    if (shown === 0) shown = performance.now();
+    $("low").innerHTML = `<h3>${v.ok ? "Verified" : "Verification failed"} after ${v.kills} kill${v.kills === 1 ? "" : "s"}</h3><div class="check">` + items.map(([ok, t, sub], i) =>
+      `<div class="${ok === false ? "x" : ""} ${performance.now() - shown > i * 450 ? "in" : ""}"><b>${ok === null ? "…" : ok ? "✓" : "✗"}</b><span>${t}<br><small>${sub}</small></span></div>`).join("") + `</div>`;
+  } else if (STAGE) {
+    shown = 0;
+    $("low").innerHTML = `<h3>events</h3><div class="log">` + state.events.filter((e) => e.kind !== "info" || /kill|job /.test(e.text)).slice(-5).map((e) =>
+      `<div class="${e.kind}"><time>+${Math.round((e.at - state.started) / 1000)} s</time>${e.text}</div>`).join("") + `</div>`;
+  } else {
+    shown = 0;
+    $("low").innerHTML = `<h3>events</h3><div class="log">` + state.events.slice(-10).map((e) =>
+      `<div class="${e.kind}"><time>+${Math.round((e.at - state.started) / 1000)} s</time>${e.text}</div>`).join("") + `</div>`;
+  }
+}
+
+async function tick() {
+  try { state = await (await fetch("/state")).json(); render(); } catch {}
+  setTimeout(tick, 300);
+}
+tick();
+</script>
+</body>
+</html>
