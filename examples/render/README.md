@@ -37,7 +37,7 @@ queue tiles / tiles-retry ──▶ worker.queue on any node:
   - **Lost tiles.** Consumers report progress to the job and beat to
     `Beats:main` (an actor that keeps each node's last beat in memory)
     about once a second while they render. A claimed tile is lost when its
-    consumer has been silent for 3.5 s and so has its node (no beat from
+    consumer has been silent for 2.5 s and so has its node (no beat from
     any of its consumers, on any job): the node is gone. A tile whose node
     still beats waits 8 s: on a loaded machine a job's cell can miss a live
     consumer for a few seconds (say, while the cell fails over), and such a

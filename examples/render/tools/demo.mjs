@@ -252,16 +252,24 @@ const nodeUrls = NODES.map((n) => n.url);
 let tilesThisSecond = 0, itersThisSecond = 0;
 
 function landed(job, t) {
-  // A failover's orphans are done when every one is stored, by a node other
-  // than the one that died.
+  // A failover's orphans are done when every one is stored by a node other
+  // than the one that died. A tile the dead node itself stored finished
+  // before the kill (its frame was still on the way): not an orphan.
   for (const f of state.failovers) {
     if (f.done || !f.orphans.some(([j, i]) => j === job.id && i === t.i)) continue;
-    f.by[`${job.id}/${t.i}`] = t.node;
+    if (t.node === f.node && Date.now() - f.at < 5000 && !state.nodes[f.node].up) {
+      f.orphans = f.orphans.filter(([j, i]) => !(j === job.id && i === t.i));
+      f.finishedBefore = (f.finishedBefore ?? 0) + 1;
+      const k = state.kills.find((k) => k.at === f.at && k.node === f.node);
+      if (k) k.orphans = f.orphans.length;
+    } else {
+      f.by[`${job.id}/${t.i}`] = t.node;
+    }
+    if (!f.orphans.length) { f.done = f.at; continue; }
     if (f.orphans.every(([j, i]) => jobs.get(j).witness.tiles.has(i))) {
       f.done = Date.now();
-      const elsewhere = f.orphans.every(([j, i]) => jobs.get(j).witness.tiles.get(i).node !== f.node);
-      f.elsewhere = elsewhere;
-      event(`all ${f.orphans.length} tiles node ${f.node} was rendering are stored again ${elsewhere ? "by other nodes" : "(one by the restarted node itself)"}, ${((f.done - f.at) / 1000).toFixed(1)} s after the kill`, "good");
+      f.elsewhere = f.orphans.every(([j, i]) => jobs.get(j).witness.tiles.get(i).node !== f.node);
+      event(`all ${f.orphans.length} tiles node ${f.node} was rendering are stored again ${f.elsewhere ? "by other nodes" : "(one by the restarted node itself)"}, ${((f.done - f.at) / 1000).toFixed(1)} s after the kill`, "good");
     }
   }
 }

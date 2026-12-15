@@ -37,7 +37,7 @@ const ROUND: Duration = Duration::from_secs(1);
 const WINDOW: u32 = 8;
 /// A claimed tile whose consumer and node have both been silent this long
 /// is lost: its node is gone.
-pub const DEAD_MS: i64 = 3_500;
+pub const DEAD_MS: i64 = 2_500;
 /// A claimed tile whose consumer has been silent this long is lost, even
 /// though its node still beats.
 pub const SILENT_MS: i64 = 8_000;
