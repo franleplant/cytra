@@ -353,7 +353,7 @@ function render() {
       <div class="owned">${owned[id] ?? 0}<small>sections</small></div>
     </div>`).join("");
 
-  const s = state.stats, p = state.provider ?? {}, left = state.total - state.spare;
+  const s = state.stats, p = state.provider ?? {}, left = state.total;
   $("sold").textContent = s.sold.toLocaleString();
   $("soldk").textContent = `of ${left} seats sold`;
   $("barSold").style.width = `${(100 * s.sold) / left}%`;

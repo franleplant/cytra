@@ -521,6 +521,7 @@ and refuses a store that ignores conditions.
 | `examples/chat` | WebSocket chat rooms and streamed bodies (test fixture) |
 | `examples/chat-app` | a complete chat app with a web UI, plus a correctness and latency harness |
 | `examples/canvas` | a shared pixel canvas in 16 tile cells, with a fleet demo that kills nodes and proves the picture, logs, views and leaderboard agree |
+| `examples/tickets` | a ticket drop: 516 seats in 12 section cells, a checkout saga per order (hold, wait for payment, charge with retries and an idempotency key, confirm, ticket; release and refund on failure), with a fleet demo that kills nodes mid-checkout and proves no seat sold twice and every charge a ticket or a refund |
 | `examples/queues-workflows` | a queue consumer and a workflow |
 
 ## License
