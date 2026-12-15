@@ -460,6 +460,9 @@ pub(crate) struct ActiveCell {
     /// The alarm could not be read after a durable write: re-read it and
     /// reconcile the hints in `background`.
     wake_recheck: bool,
+    /// The wake hints this cell published (their times), as far as it
+    /// knows: None until it lists them (after activation or an error).
+    wake_published: Option<Vec<i64>>,
     /// Writes in a row the fleet could not prove (a follower stopped
     /// answering): past a few, the cell replaces dead followers.
     fleet_misses: u32,
@@ -608,6 +611,7 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
         fleet_misses: 0,
         wake_dirty,
         wake_recheck: false,
+        wake_published: None,
         frames_since_snapshot: 0,
         last_gc_ms: now_ms(),
         hydrated,
@@ -779,7 +783,7 @@ impl ActiveCell {
         if let Some(alarm) = self.wake_dirty {
             // A hint that still cannot be published must not hold up the
             // compaction and GC below; it is tried again next time.
-            match publish_wake(node.bucket.clone(), self.scope.clone(), self.epoch, alarm).await {
+            match self.publish_wake(node, alarm).await {
                 Ok(()) => self.wake_dirty = None,
                 Err(e) => tracing::debug!(scope = %self.scope.display(), "wake hint still not published: {e:#}"),
             }
@@ -1227,9 +1231,14 @@ impl ActiveCell {
         Ok((reply, outbox))
     }
 
-    /// Make the bucket's wake hints for this cell match its SQLite alarm.
-    fn publish_wake(&self, node: &Node, alarm: Option<i64>) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
-        publish_wake(node.bucket.clone(), self.scope.clone(), self.epoch, alarm)
+    /// Make the bucket's wake hints for this cell cover its SQLite alarm
+    /// (see [`wake_plan`]). The hints it published are remembered, so the
+    /// bucket is listed only when that is unknown.
+    async fn publish_wake(&mut self, node: &Node, alarm: Option<i64>) -> Result<()> {
+        let known = self.wake_published.take();
+        let published = publish_wake(node.bucket.clone(), self.scope.clone(), self.epoch, known, alarm).await?;
+        self.wake_published = Some(published);
+        Ok(())
     }
 
     async fn stop(&mut self, node: &Node, release: bool) {
@@ -1408,24 +1417,83 @@ fn retry_alarm(c: &rusqlite::Connection, fired: Option<(i64, i64)>) -> Result<()
 }
 
 /// Make the bucket's wake hints for a cell match its SQLite alarm.
-async fn publish_wake(bucket: crate::bucket::Bucket, scope: Scope, epoch: u64, alarm: Option<i64>) -> Result<()> {
+/// Which wake hints to write and delete so that the published hints (their
+/// times) cover `alarm` at `now`. A hint makes some node's scan dispatch the
+/// cell's alarm once its time has passed; the cell re-checks the deadline,
+/// so a hint that fires early only costs a reconcile.
+///
+/// - No alarm: delete every hint.
+/// - An alarm that is already due: any due hint covers it (a scan would
+///   dispatch the cell now either way), so keep the hints as they are. A
+///   workflow sets its alarm to "now" after every step and kicks itself;
+///   rewriting the hint each time cost three bucket round trips per step.
+/// - A future alarm: exactly one hint, at its time, and no other (a due
+///   hint left behind would fire, find the alarm not due, and come back
+///   here; an earlier future one would fire early for nothing).
+pub fn wake_plan(published: &[i64], alarm: Option<i64>, now: i64) -> (Option<i64>, Vec<i64>) {
+    match alarm {
+        None => (None, published.to_vec()),
+        Some(at) if at <= now && published.iter().any(|&p| p <= now) => (None, Vec::new()),
+        Some(at) => {
+            let put = (!published.contains(&at)).then_some(at);
+            (put, published.iter().copied().filter(|&p| p != at).collect())
+        }
+    }
+}
+
+/// Publish the hints [`wake_plan`] asks for; returns the cell's hints after.
+/// `known` is what the cell last published, or None to list the bucket.
+async fn publish_wake(bucket: crate::bucket::Bucket, scope: Scope, epoch: u64, known: Option<Vec<i64>>, alarm: Option<i64>) -> Result<Vec<i64>> {
     // One directory per cell: listing a cell's hints lists only them
     // (object_store lists whole path segments).
     let base = format!("wake/{}/", enc(&scope.key()));
     // Hints in the older `wake/<cell>@<at>` form are rewritten into this
     // layout by the node's `wake/` scan (node.rs scan_alarms), so this list
     // stays one directory.
-    let existing = bucket.list(&base).await?;
-    let want = alarm.map(|at| format!("{base}{at}"));
-    if let Some(w) = &want {
-        if !existing.iter().any(|(k, _)| k == w) {
-            bucket.put(w, epoch.to_string()).await?;
-        }
+    let published: Vec<i64> = match known {
+        Some(k) => k,
+        None => bucket.list(&base).await?.iter().filter_map(|(k, _)| k[base.len()..].parse().ok()).collect(),
+    };
+    let (put, delete) = wake_plan(&published, alarm, now_ms());
+    let mut after: Vec<i64> = published.iter().copied().filter(|p| !delete.contains(p)).collect();
+    if let Some(at) = put {
+        bucket.put(&format!("{base}{at}"), epoch.to_string()).await?;
+        after.push(at);
     }
-    for (k, _) in existing {
-        if Some(&k) != want.as_ref() {
-            bucket.delete(&k).await?;
-        }
+    for at in delete {
+        bucket.delete(&format!("{base}{at}")).await?;
     }
-    Ok(())
+    Ok(after)
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::wake_plan;
+
+    #[test]
+    fn a_due_alarm_keeps_a_due_hint() {
+        // A workflow step after step: the alarm is "now" each time.
+        assert_eq!(wake_plan(&[1_000], Some(2_000), 2_000), (None, vec![]));
+        assert_eq!(wake_plan(&[1_000], Some(1_500), 2_000), (None, vec![]));
+    }
+
+    #[test]
+    fn a_due_alarm_without_a_due_hint_gets_one() {
+        assert_eq!(wake_plan(&[], Some(2_000), 2_000), (Some(2_000), vec![]));
+        // Only a future hint: it would fire too late.
+        assert_eq!(wake_plan(&[9_000], Some(2_000), 2_000), (Some(2_000), vec![9_000]));
+    }
+
+    #[test]
+    fn a_future_alarm_gets_exactly_its_hint() {
+        assert_eq!(wake_plan(&[1_000], Some(9_000), 2_000), (Some(9_000), vec![1_000]));
+        assert_eq!(wake_plan(&[9_000], Some(9_000), 2_000), (None, vec![]));
+        assert_eq!(wake_plan(&[5_000, 9_000], Some(9_000), 2_000), (None, vec![5_000]));
+    }
+
+    #[test]
+    fn no_alarm_deletes_every_hint() {
+        assert_eq!(wake_plan(&[1_000, 9_000], None, 2_000), (None, vec![1_000, 9_000]));
+        assert_eq!(wake_plan(&[], None, 2_000), (None, vec![]));
+    }
 }
