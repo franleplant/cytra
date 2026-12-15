@@ -59,12 +59,12 @@
   .log .good { color: var(--good); font-weight: 700; }
   .log .move { color: var(--text); }
   .log time { color: var(--dim); margin-right: 6px; font-variant-numeric: tabular-nums; }
-  .check { display: flex; flex-direction: column; gap: 6px; font-size: 16px; }
+  .check { display: flex; flex-direction: column; gap: 3px; font-size: 15px; line-height: 1.2; }
   .check div { display: flex; gap: 10px; align-items: baseline; opacity: 0; transform: translateX(-6px); transition: opacity .3s, transform .3s; }
   .check div.in { opacity: 1; transform: none; }
   .check b { width: 18px; color: var(--good); }
   .check .x b { color: var(--bad); }
-  .check small { color: var(--soft); font-size: 13px; }
+  .check small { color: var(--soft); font-size: 12px; }
   .board { display: grid; grid-template-columns: 90px 1fr 70px; gap: 6px 10px; align-items: center; font-size: 14px; }
   .board i { height: 8px; border-radius: 99px; display: block; }
   .board span:nth-child(3n) { text-align: right; color: var(--soft); font-variant-numeric: tabular-nums; }
@@ -219,6 +219,7 @@ function render() {
     $("clock").className = "card clock done";
     const log = state.failoverLog ?? [];
     $("clockv").textContent = log.map((x) => `≈${x.s.toFixed(1)} s`).join(" · ");
+    $("clockv").style.fontSize = log.length > 1 ? "32px" : "";
     $("clockk").textContent = log.map((x) => `${x.tiles} tiles of ${x.node}`).join(" · ") + " re-homed (polled every 0.5 s)";
   }
 
@@ -229,7 +230,7 @@ function render() {
 
   const s = state.stats, a = state.audit;
   $("audit").textContent = a?.checked ? `${a.checked.toLocaleString()}${a.missing || a.wrong ? ` · ${a.missing + a.wrong} bad` : ""}` : "–";
-  const stale = a?.at && Date.now() - a.at > 10_000;
+  const stale = a?.at && Date.now() - a.at > 20_000;
   $("auditk").textContent = stale ? "acknowledged paints found in the logs · audit stalled" : a?.unreachable ? `acknowledged paints found in the logs · ${a.unreachable} tile${a.unreachable > 1 ? "s" : ""} unreachable, retrying` : "acknowledged paints found in the logs, re-checked every 2 s";
   $("audit-box").className = `metric ${a?.checked ? (a.missing || a.wrong ? "bad" : "good") : ""}`;
   $("lat").textContent = s.p50 ? `${s.p50} · ${s.p99}` : "–";

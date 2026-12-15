@@ -34,10 +34,11 @@ const args = Object.fromEntries(
 const PORT = Number(args.port ?? 9300);
 const DOOR_PORT = Number(args.door ?? 8100);
 const S3_PORT = Number(args.s3 ?? 9100);
-const PAINT_MS = Number(args["paint-ms"] ?? 60);   // pause between a painter's paints, per tile
+const PAINT_MS = Number(args["paint-ms"] ?? 120);   // pause between a painter's paints, per tile
 const INFLIGHT = Number(args.inflight ?? 1);       // a painter's unconfirmed paints per tile
-const VANDALS = Number(args.vandals ?? 4);
-const SPLASH_MS = Number(args["splash-ms"] ?? 350);
+// Kept below the fleet's capacity, so a paint waits on a commit, not a queue.
+const VANDALS = Number(args.vandals ?? 3);
+const SPLASH_MS = Number(args["splash-ms"] ?? 1200);
 const STATE = join(ROOT, `.rcell/canvas-demo-${Date.now().toString(36)}`);
 const NODES = [
   { id: "a", port: 8101 },
@@ -401,7 +402,7 @@ async function auditLoop() {
             for (const cid of s.ops.keys()) if (!now.has(cid)) audit.rolledBack++;
           }
           for (;;) {
-            const page = await viaDoor(`/api/tiles/${tile}/ops?after=${s.after}&limit=5000`, 3000);
+            const page = await viaDoor(`/api/tiles/${tile}/ops?after=${s.after}&limit=5000`, 8000);
             if (page.v < s.after) audit.rolledBack++; // the log got shorter
             for (const o of page.ops) s.ops.set(o.cid, o);
             if (page.ops.length) s.after = page.ops.at(-1).seq;
