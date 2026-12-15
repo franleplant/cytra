@@ -221,6 +221,16 @@ impl Node {
     /// Run the storage self-test, join the fleet (peer secret + lease), and
     /// start the background loops. `cfg.advertise` must already be set.
     pub async fn start(cfg: NodeConfig, bucket: Bucket, engine: Arc<Engine>) -> Result<Arc<Node>> {
+        let node = Node::join(cfg, bucket, engine).await?;
+        node.finish_start().await;
+        Ok(node)
+    }
+
+    /// The first half of [`Node::start`]: the storage self-test, the peer
+    /// secret, and a lease that says `starting`, renewed from here on. The
+    /// node can answer peers now (refusing queue batches); call
+    /// [`Node::finish_start`] to load the deployment and serve.
+    pub async fn join(cfg: NodeConfig, bucket: Bucket, engine: Arc<Engine>) -> Result<Arc<Node>> {
         if cfg.advertise.is_empty() {
             bail!("advertise address is not set");
         }
@@ -303,6 +313,13 @@ impl Node {
         });
         // Renew the lease before anything slow (compiling the deployment).
         tokio::spawn(node.clone().lease_loop());
+        Ok(node)
+    }
+
+    /// The second half of [`Node::start`]: load the deployment (compiling
+    /// it can take seconds), then say so in the lease and start the tick.
+    pub async fn finish_start(self: &Arc<Self>) {
+        let node = self;
         if let Err(e) = node.poll_deployment().await {
             tracing::warn!("no deployment loaded yet: {e:#}");
         }
@@ -311,7 +328,6 @@ impl Node {
         node.lease_now.notify_one();
         tokio::spawn(node.clone().tick_loop());
         tracing::info!(node = %node.cfg.node_id, session = %node.session, advertise = %node.cfg.advertise, "node started");
-        Ok(node)
     }
 
     pub fn app(&self) -> Option<Arc<LoadedApp>> {
@@ -843,7 +859,9 @@ impl Node {
         if self.cells.lock().unwrap().contains_key(scope) {
             return None;
         }
-        let peers = self.peers.read().unwrap().clone();
+        // A peer still starting cannot run a cell yet.
+        let starting = self.starting_peers.read().unwrap().clone();
+        let peers: Vec<_> = self.peers.read().unwrap().iter().filter(|(l, _)| !starting.contains(&l.node)).cloned().collect();
         if peers.len() < 2 {
             return None;
         }
