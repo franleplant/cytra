@@ -254,3 +254,17 @@ async fn bad_copy_sources_and_upload_ids_are_refused() {
     assert!(out.starts_with("HTTP/1.1 404") && out.contains("NoSuchUpload"), "{out}");
     assert!(d.path().join("test/secret").exists(), "a crafted upload id removed a directory");
 }
+
+/// A write that crashed before its rename leaves a temporary file; a
+/// server started on the directory removes it and serves the committed
+/// object.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_write_leaves_nothing_behind() {
+    let (s, _, d) = server(false).await;
+    s.put(&Path::from("k"), PutPayload::from("committed")).await.unwrap();
+    let stray = d.path().join("test/objects/k.tmp-0123");
+    std::fs::write(&stray, b"half a write").unwrap();
+    let s2 = client(local_s3::LocalS3::new(d.path()).unwrap().spawn("127.0.0.1:0".parse().unwrap()).await.unwrap());
+    assert_eq!(&s2.get(&Path::from("k")).await.unwrap().bytes().await.unwrap()[..], b"committed");
+    assert!(!stray.exists(), "the temporary file of a crashed write is still there");
+}

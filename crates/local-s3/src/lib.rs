@@ -23,6 +23,12 @@
 //! survives the process, and no request waits on the disk, which on a
 //! machine whose disk is also flushing other processes' writes keeps
 //! latency low enough for short node leases.
+//!
+//! On disk, a write is a temporary file, an `fsync`, a rename and an
+//! `fsync` of the directory. On macOS `fsync` hands data to the drive but
+//! does not flush the drive's cache (that is `F_FULLFSYNC`, which this
+//! development server does not issue), so a power loss can still lose
+//! recent writes there; a crash of the process cannot.
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
@@ -201,9 +207,17 @@ impl LocalS3 {
         }
         let (p, legacy) = (self.object_path(bucket, key), self.legacy_path(bucket, key));
         io(move || {
-            let _ = std::fs::remove_file(&p);
+            // The older layout's commit marker goes first, so a crash part
+            // way can never bring an old version back; then the object, and
+            // the removals reach the device with the directory.
             let _ = std::fs::remove_file(meta_path(&legacy));
             let _ = std::fs::remove_file(&legacy);
+            let _ = std::fs::remove_file(&p);
+            if let Some(dir) = p.parent() {
+                if let Err(e) = std::fs::File::open(dir).and_then(|d| fsync(&d)) {
+                    tracing::warn!(dir = %dir.display(), "fsync after a delete: {e}");
+                }
+            }
         })
         .await;
     }
@@ -350,9 +364,13 @@ fn write_object(path: &Path, body: &[u8], meta: &Meta) -> std::io::Result<()> {
         f.write_all(body)?;
         fsync(&f)?;
         std::fs::rename(&tmp, path)?;
-        // The rename itself reaches the device with the directory.
+        // Committed. The rename reaches the device with the directory; a
+        // failure there is logged, not returned: the object is the new one
+        // now, and the caller must index it as such.
         if let Some(dir) = path.parent() {
-            fsync(&std::fs::File::open(dir)?)?;
+            if let Err(e) = std::fs::File::open(dir).and_then(|d| fsync(&d)) {
+                tracing::warn!(dir = %dir.display(), "fsync after a write: {e}");
+            }
         }
         Ok(())
     })();
@@ -734,6 +752,9 @@ fn all_keys_from_disk(s3: &LocalS3, bucket: &str) -> Vec<(String, Meta)> {
             if let Some(meta) = read_legacy_meta(&entry.path().with_file_name(stem)) {
                 legacy.push((key, meta));
             }
+        } else if name.contains(".tmp-") {
+            // A write that never reached its rename (a crash): never committed.
+            let _ = std::fs::remove_file(entry.path());
         } else if !name.contains('.') {
             if let Some(meta) = read_header(&entry.path()) {
                 current.insert(percent_decode_str(&name).decode_utf8_lossy().to_string(), meta);
