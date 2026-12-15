@@ -162,15 +162,23 @@ impl Job {
         let latest = latest()?;
         // How long since each node last beat; asked only when a tile has
         // been silent long enough to matter.
-        let mut ages: Option<HashMap<String, i64>> = None;
+        let mut ages: Option<(HashMap<String, i64>, i64)> = None;
         let mut lost = Vec::new();
         let mut outstanding = 0u32;
         for (&i, (kind, node, _, _, at)) in &latest {
             let age = now - at;
-            let node_silent = |ages: &mut Option<HashMap<String, i64>>| -> bool {
-                let ages = ages.get_or_insert_with(|| actor("Beats", "main").call_json("ages", &()).unwrap_or_default());
-                // An unknown node (no beat heard yet) counts as alive.
-                ages.get(node).is_some_and(|a| *a > r.dead_ms)
+            let node_silent = |ages: &mut Option<(HashMap<String, i64>, i64)>| -> bool {
+                let (ages, up) = ages.get_or_insert_with(|| {
+                    let v: Value = actor("Beats", "main").call_json("ages", &()).unwrap_or(Value::Null);
+                    (serde_json::from_value(v["ages"].clone()).unwrap_or_default(), v["up_ms"].as_i64().unwrap_or(0))
+                });
+                // A node never heard from is silent only if `Beats` has
+                // been listening longer than the threshold (it forgets its
+                // beats when it fails over, say with the node that died).
+                match ages.get(node) {
+                    Some(a) => *a > r.dead_ms,
+                    None => *up > r.dead_ms,
+                }
             };
             if kind == "claim" && age > r.silent_ms {
                 lost.push((i, node.clone(), "silent".to_string()));

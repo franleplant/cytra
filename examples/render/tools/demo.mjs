@@ -257,7 +257,7 @@ function landed(job, t) {
   // before the kill (its frame was still on the way): not an orphan.
   for (const f of state.failovers) {
     if (f.done || !f.orphans.some(([j, i]) => j === job.id && i === t.i)) continue;
-    if (t.node === f.node && Date.now() - f.at < 5000 && !state.nodes[f.node].up) {
+    if (t.node === f.node && state.nodes[f.node].killed) {
       f.orphans = f.orphans.filter(([j, i]) => !(j === job.id && i === t.i));
       f.finishedBefore = (f.finishedBefore ?? 0) + 1;
       const k = state.kills.find((k) => k.at === f.at && k.node === f.node);
@@ -299,7 +299,7 @@ function track(id, listing) {
   });
   const why = {
     "node-silent": (n) => `node ${n} stopped beating, presumed dead`,
-    silent: (n) => `node ${n} is alive but its render went quiet for 8 s; it may still finish, and the later result is dropped`,
+    silent: (n) => `no progress from node ${n} for 8 s; ${state.nodes[n]?.up ? `${n} is up, so its render may still finish, and the later result is dropped` : `${n} is down`}`,
     unclaimed: () => "its message was never claimed",
   };
   w.addEventListener("requeue", (e) => event(`${id}: tile ${e.detail.i} back on the queue: ${(why[e.detail.why] ?? why.silent)(e.detail.from)}`, "move"));
