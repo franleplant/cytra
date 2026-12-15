@@ -324,13 +324,14 @@ function ledgerAudit() {
   for (const h of state.held) {
     if (h.retriedAt) continue;
     const r = payments.records.get(h.key);
+    if (r && !h.charge) h.charge = r.body.id;
     const retry = r?.requests.find((q) => q.replay && q.pid && q.pid !== h.pid);
     if (retry) {
       h.retriedAt = retry.at;
       h.retriedBy = nodeOfPid(retry.pid);
       h.s = (retry.at - h.at) / 1000;
       if (state.failover?.key === h.key) state.failover.done = retry.at;
-      state.failoverLog.push({ node: h.node, by: h.retriedBy, s: h.s, tenant: h.tenant });
+      state.failoverLog.push({ node: h.node, by: h.retriedBy, s: h.s, tenant: h.tenant, late: h.late });
       event(`${h.tenant}: the charge held at the kill of ${h.node} was retried from node ${h.retriedBy} ${h.s.toFixed(1)} s later; the provider answered ${r.body.id} from its record`, "good");
     }
   }
@@ -432,6 +433,7 @@ async function addCard(b) {
 // started keep the card pinned to them.
 async function changeCard(b) {
   b.cardBusy = true;
+  b.changeSent = Date.now();
   for (;;) {
     try {
       const r = await postJson(`/api/tenants/${b.id}/card`, { pm: `pm_card_${b.id}_v2` }, 15_000);
@@ -508,12 +510,13 @@ if (args.outage) {
 
 // ----- kills ----------------------------------------------------------------
 
-async function kill(node, midcharge) {
+async function kill(node, midcharge, late = 0) {
   let held = null;
   if (midcharge) {
     // The provider executes the next charge this node sends and holds its
-    // answer; the node dies waiting for it.
-    held = await Promise.race([payments.armKill(node.proc.pid), sleep(60_000).then(() => null)]);
+    // answer; the node dies waiting for it. Late: the provider holds the
+    // request `late` ms before executing it, past the node's death.
+    held = await Promise.race([payments.armKill(node.proc.pid, { executeAfterMs: late }), sleep(60_000).then(() => null)]);
     if (!held) {
       payments.disarm();
       event(`NO CHARGE HELD: node ${node.id} sent no charge in 60 s; this is a plain kill`, "bad");
@@ -525,10 +528,15 @@ async function kill(node, midcharge) {
   state.nodes[node.id].started = false;
   state.nodes[node.id].up = false;
   state.kills++;
-  state.failover = { node: node.id, at, done: null, key: held?.key ?? null, tenant: held?.record.customer ?? null };
+  // The key names the invoice: inv-<tenant>-<cycle>-a<n>.
+  const m = held?.key.match(/^inv-(.+)-(\d+)-a\d+$/);
+  const tenant = m?.[1] ?? null, invoice = m ? `${m[1]}/${m[2]}` : null;
+  state.failover = { node: node.id, at, done: null, key: held?.key ?? null, tenant, late: !!(held && late) };
   if (held) {
-    state.held.push({ key: held.key, tenant: held.record.customer, invoice: held.record.invoice, charge: held.record.id, node: node.id, pid: node.proc.pid, at });
-    event(`kill -9 node ${node.id} while it waited for charge ${held.record.id} (${held.record.invoice}), which the provider executed`, "bad");
+    state.held.push({ key: held.key, tenant, invoice, charge: held.record?.id ?? null, late: !!late, node: node.id, pid: node.proc.pid, at });
+    event(held.record
+      ? `kill -9 node ${node.id} while it waited for charge ${held.record.id} (${invoice}), which the provider executed`
+      : `kill -9 node ${node.id} while the provider held its charge request for ${invoice}, to execute it ${late / 1000} s later`, "bad");
   } else {
     event(`kill -9 node ${node.id}${midcharge ? " (it sent no charge within 30 s)" : ""}`, "bad");
   }
@@ -606,6 +614,12 @@ async function verify() {
     await sleep(1000);
   }
 
+  // A late-held charge request executes on the provider's schedule, not the
+  // workflow's: wait for it, so a charge it makes after its workflow moved
+  // on is in the ledger verify reads.
+  const heldEnd = Date.now() + 90_000;
+  while (state.held.some((h) => !payments.records.has(h.key)) && Date.now() < heldEnd) await sleep(500);
+  await sleep(1000);
   step("reading every tenant, the directory and both ledgers");
   const tenants = new Map();
   await pool(ids, 24, async (id) => tenants.set(id, await retrying(() => getJson(`/api/tenants/${id}`))));
@@ -736,15 +750,27 @@ async function verify() {
   for (const m of mails) if (!byId.get(m.tenant)?.signupAck) { r.mailDuplicate++; problem(`email to unknown tenant ${m.tenant}`); }
   // The kills: each held charge was retried from another node under its key,
   // answered from the provider's record, and its invoice has one charge.
-  // Every charge was made on the card pinned to its attempt, which was the
-  // tenant's card when the attempt started.
+  // The card of every charge, against what the bots did: it is a card the
+  // bot sent and the tenant accepted, and it was the card on file when the
+  // attempt was pinned (the replacement if it was acknowledged before the
+  // pin, the first card if it was sent after the pin; in between, either).
+  // The pin's time is the tenant's (same machine clock); the pinned card
+  // itself must equal the charged one too.
   r.cardChanges = bots.filter((b) => b.changed?.ok).length;
   r.wrongCard = 0;
+  r.cardRace = 0;
   for (const c of charges) {
-    const t = tenants.get(c.customer);
+    const b = byId.get(c.customer), t = tenants.get(c.customer);
     const n = Number(String(c.key).split("-a").pop());
-    const a = t?.attempts?.find((x) => x.cycle === c.cycle && x.attempt === n);
-    if (!a || a.card !== c.payment_method) { r.wrongCard++; problem(`${c.id}: charged ${c.payment_method}, attempt ${c.key} pinned ${a?.card}`); }
+    const pin = t?.attempts?.find((x) => x.cycle === c.cycle && x.attempt === n);
+    const v1 = `pm_card_${b.id}`, v2 = `pm_card_${b.id}_v2`;
+    const sent = [b.card === "accepted" && v1, b.changed?.ok && v2].filter(Boolean);
+    let expected;
+    if (!b.changed?.ok || !pin || pin.at < b.changeSent) expected = [v1];
+    else if (pin.at > b.changed.at) expected = [v2];
+    else { expected = [v1, v2]; r.cardRace++; }
+    const ok = sent.includes(c.payment_method) && expected.includes(c.payment_method) && pin?.card === c.payment_method;
+    if (!ok) { r.wrongCard++; problem(`${c.id}: charged ${c.payment_method}; bot sent ${sent}, expected ${expected} at the pin, pinned ${pin?.card}`); }
   }
   // The lookup case: one charge for its invoice, recorded by the tenant.
   r.lookupCase = null;
@@ -762,10 +788,12 @@ async function verify() {
     const rec = payments.records.get(h.key);
     const retry = rec?.requests.find((q) => q.replay && q.pid && q.pid !== h.pid);
     const n = (successesOf.get(h.invoice) ?? []).length;
-    const ok = !!retry && n === 1 && rec.body.id === h.charge;
+    const ok = !!retry && n === 1 && !!rec && rec.body.id === (h.charge ?? rec.body.id);
+    h.charge ??= rec?.body.id;
     if (ok) r.heldOk++;
     else problem(`${h.invoice}: held charge ${h.charge}: ${retry ? "retried" : "never retried"} from another node, ${n} charges`);
-    r.heldDetail.push({ invoice: h.invoice, charge: h.charge, killed: h.node, retriedBy: retry ? nodeOfPid(retry.pid) : null, s: h.s ?? null, charges: n });
+    r.heldDetail.push({ invoice: h.invoice, charge: h.charge, killed: h.node, retriedBy: retry ? nodeOfPid(retry.pid) : null, s: h.s ?? null, charges: n, late: h.late,
+      missed: payments.missedLookups.get(h.key) ?? 0 });
   }
   await sleep(1500);
   recompute();
@@ -791,11 +819,12 @@ async function verify() {
       `every invoice bills its period's events at the plan's price · ${r.usageUnbilled.toLocaleString()} events in trials that ended suspended`],
     [!r.directoryMismatch && r.mrr === r.mrrExpected, `directory agrees with ${r.tenants - r.directoryMismatch}/${r.tenants} tenants`,
       `MRR ${usd(r.mrr)} = active tenants' plan prices ${usd(r.mrrExpected)}`],
-    [!r.wrongCard, `every charge used the card pinned to its attempt · ${r.cardChanges} cards replaced mid-billing`, `${r.wrongCard} charges on another card`],
+    [!r.wrongCard, `every charge used the card on file when its attempt started · ${r.cardChanges} cards replaced mid-billing`,
+      `checked against the cards the bots sent and when · ${r.wrongCard} charges on another card · ${r.cardRace} pinned while a replacement was in flight`],
     [!r.lookupCase || r.lookupCase.ok, r.lookupCase ? `a charge whose answer was lost before a ${r.lookupCase?.outageS?.toFixed(0)} s outage was found by lookup: ${r.lookupCase.charge}, charged once` : "no lookup case in this run",
       r.lookupCase ? `${r.lookupCase.invoice}: ${r.lookupCase.charges} charge, invoice ${r.lookupCase.invoice_status}${r.lookupCase.recoveredAt ? `, found ${((r.lookupCase.recoveredAt - r.lookupCase.at) / 1000).toFixed(1)} s after the answer was lost` : ""}` : ""],
     [r.held > 0 && r.heldOk === r.held, `${r.heldOk}/${r.held} charges held at a kill were retried from a live node and answered from the record`,
-      r.heldDetail.map((h) => `${h.charge} (${h.invoice}): ${h.killed} killed, retried by ${h.retriedBy ?? "nobody"}${h.s ? ` after ${h.s.toFixed(1)} s` : ""}, ${h.charges} charge`).join(" · ")],
+      r.heldDetail.map((h) => `${h.charge} (${h.invoice}): ${h.killed} killed${h.late ? `, executed 25 s later after ${h.missed} lookups found no record` : ""}, retried by ${h.retriedBy ?? "nobody"}${h.s ? ` after ${h.s.toFixed(1)} s` : ""}, ${h.charges} charge`).join(" · ")],
   ];
   r.checks = checks.map(([ok, text, sub]) => ({ ok: !!ok, text, sub }));
   r.ok = r.checks.every((c) => c.ok);
@@ -834,7 +863,10 @@ async function scenario() {
   event(`${lc.record.customer}: the provider made ${lc.record.id}, the answer was lost, and the provider is down until the workflow tries a lookup`, "bad");
   while (signed() < TENANTS * 0.9) await sleep(200);
   await sleep(4000);
-  await kill(node("c"), true);
+  // The second kill holds the request 25 s before executing it: longer than
+  // the takeover plus the charge step's retries, so the new owner's retries
+  // get 409 and its lookups 404 while the old request is still pending.
+  await kill(node("c"), true, 25_000);
   await sleep(12_000);
   start(node("c"));
   while (signed() < TENANTS) await sleep(200);

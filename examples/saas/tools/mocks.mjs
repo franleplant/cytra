@@ -15,8 +15,10 @@
 //   refused (409, not recorded); the client tries again later.
 // - A request that never reaches it (here: the connection is dropped before
 //   anything is executed) leaves no record, so repeating the key executes it.
-// - `GET <route>?key=K` returns the record for K; 404 means K was never
-//   executed, and the app relies on that to give up on a key.
+// - `GET <route>?key=K` returns the record for K; 404 means K has not been
+//   executed so far. A request with K may still be on its way, or held, and
+//   execute later (the harness's late kill below does exactly that), so the
+//   app never gives up on an unrecorded key.
 //
 // The provider guarantees one execution per key, not one charge per invoice:
 // a client that sends a new key for an invoice can be charged again. The
@@ -34,6 +36,10 @@
 // process (found from the connection's source port) succeed and hold its
 // answer; the promise resolves with the key, the harness kills the process,
 // and later requests for that key are logged with the process that sent them.
+// `armKill(pid, { executeAfterMs })` holds the request that long *before*
+// executing it, past the sender's death and its workflow's takeover: same-key
+// requests meanwhile get 409 (in progress) and lookups 404, and then the
+// held request executes.
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -67,6 +73,7 @@ function service({ name, port, rates, latency, route, execute, validate, decline
   let armed = null; // { pid, resolve }
   let armedOutage = null; // { resolve }: lose the next success's answer, then go down
   const refusedLookups = new Map(); // key -> times a lookup for it was refused by an outage
+  const missedLookups = new Map(); // key -> times a lookup for it found no record
   const inflight = new Set();
   const watched = new Map(); // key -> { pid, at }: charges held while their sender was killed
   const server = createServer(async (req, res) => {
@@ -87,6 +94,10 @@ function service({ name, port, rates, latency, route, execute, validate, decline
       stats.lookups++;
       const r = records.get(url.searchParams.get("key"));
       if (r) (r.lookups ??= []).push(Date.now());
+      if (!r) {
+        const k = url.searchParams.get("key");
+        missedLookups.set(k, (missedLookups.get(k) ?? 0) + 1);
+      }
       return r ? json(res, 200, r.body) : json(res, 404, { error: "no such key" });
     }
     if (req.method !== "POST" || url.pathname !== route) return json(res, 404, { error: "not found" });
@@ -139,13 +150,22 @@ function service({ name, port, rates, latency, route, execute, validate, decline
     // record it, and hold the answer; the process dies holding the request.
     const arm = armed;
     if (arm && senderPid === arm.pid) {
+      armed = null;
+      if (arm.executeAfterMs) {
+        // Late: the sender is killed now; the request executes later.
+        arm.resolve({ key, record: null, executesAt: Date.now() + arm.executeAfterMs });
+        await sleep(arm.executeAfterMs);
+        const result = execute(parsed, key);
+        records.set(key, { hash, http: 200, body: result, requests: [{ at: Date.now(), replay: false, pid: arm.pid, held: true, late: true }] });
+        stats.executed++;
+        watched.set(key, { pid: arm.pid, at: Date.now() });
+        return res.socket.destroy();
+      }
       const result = execute(parsed, key);
       records.set(key, { hash, http: 200, body: result, requests: [{ at: Date.now(), replay: false, pid: arm.pid, held: true }] });
       stats.executed++;
       watched.set(key, { pid: arm.pid, at: Date.now() });
-      const { resolve } = arm;
-      armed = null;
-      resolve({ key, record: result });
+      arm.resolve({ key, record: result });
       await new Promise((r) => res.socket.once("close", r));
       return;
     }
@@ -197,11 +217,11 @@ function service({ name, port, rates, latency, route, execute, validate, decline
     records: [...records.entries()].map(([key, r]) => ({ key, http: r.http, ...r.body, requests: r.requests })),
     watched: Object.fromEntries(watched),
   });
-  const armKill = (pid) => new Promise((resolve) => (armed = { pid, resolve }));
+  const armKill = (pid, { executeAfterMs = 0 } = {}) => new Promise((resolve) => (armed = { pid, resolve, executeAfterMs }));
   const armLostThenOutage = () => new Promise((resolve) => (armedOutage = { resolve }));
   const disarm = () => (armed = null);
   server.listen(port, "127.0.0.1");
-  return { server, stats, rates, records, watched, refusedLookups, ledger, armKill, armLostThenOutage, disarm, url: `http://127.0.0.1:${port}` };
+  return { server, stats, rates, records, watched, refusedLookups, missedLookups, ledger, armKill, armLostThenOutage, disarm, url: `http://127.0.0.1:${port}` };
 }
 
 /// The payment provider: `POST /v1/charges` {customer, amount, currency,

@@ -304,7 +304,7 @@ function frame(now) {
     ctx.fillText(`kill -9 node ${f.node}`, W / 2, H / 2);
     if (f.key) {
       ctx.font = `800 ${fs * 0.4}px ui-sans-serif, system-ui`; ctx.fillStyle = `rgba(255,214,64,${al})`;
-      ctx.fillText(`while it waited for a charge the provider had made (${f.tenant})`, W / 2, H / 2 + fs * 0.7);
+      ctx.fillText(f.late ? `while the provider held its charge request (${f.tenant})` : `while it waited for a charge the provider had made (${f.tenant})`, W / 2, H / 2 + fs * 0.7);
     }
     ctx.textAlign = "left";
   }
@@ -387,7 +387,7 @@ function render() {
       $(box).className = `card clock done${big}${box === "clock2" ? " stageonly" : ""}`;
       $(v).textContent = log.map((x) => `${x.s.toFixed(1)} s`).join(" · ");
       $(v).style.fontSize = log.length > 1 ? (box === "clock2" ? "38px" : "26px") : "";
-      $(k).textContent = "from kill -9 to the held charge retried by a live node (" + log.map((x) => `${x.node} → ${x.by}`).join(", ") + ")";
+      $(k).textContent = "from kill -9 to the held key answered from the record on a live node (" + log.map((x) => `${x.node} → ${x.by}${x.late ? ", request held 25 s" : ""}`).join(", ") + ")";
     }
   }
 

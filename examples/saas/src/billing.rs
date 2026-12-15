@@ -17,8 +17,9 @@
 //!   idempotency key, and its result (a success, a decline, a processing
 //!   error) is recorded under the key and returned to any later request with
 //!   the same key and body.
-//! - A lookup by key returns that record; 404 means the key was never
-//!   executed.
+//! - A lookup by key returns that record. A 404 only means the key has not
+//!   been executed *yet*: a request with that key may still be in transit or
+//!   held by a stalled client, and execute later.
 //!
 //! On that:
 //!
@@ -29,13 +30,19 @@
 //! - A recorded refusal (402 declined, or a 500 the service reports as
 //!   processed) is final for its key. The next attempt waits (dunning) and
 //!   uses a new key, `inv-<tenant>-<cycle>-a<n>` (`welcome-<tenant>-a<n>`
-//!   for the email). A new key is used only after such a refusal or a
-//!   lookup that found nothing, so at most one attempt per invoice succeeds.
+//!   for the email). A new key is used only after such a refusal, so at
+//!   most one attempt per invoice succeeds.
 //! - Anything else (no answer, a 409, an unexpected status) is retried with
-//!   the same key. When the retries run out, the workflow looks the key up,
-//!   and keeps looking, with durable pauses between rounds, until the
-//!   service answers: it never moves on, or errors, while an attempt's
+//!   the same key. When the retries run out, the workflow looks the key up;
+//!   a record settles it, and a 404 sends it back to posting the same key
+//!   (which either executes it now or returns what an earlier request did),
+//!   with durable pauses between rounds. An unrecorded key is never
+//!   abandoned: the workflow never moves on, or errors, while an attempt's
 //!   outcome is unknown.
+//! - Every step that touches the tenant (recording a charge among them) is
+//!   retried without limit, with durable pauses, for the same reason: a
+//!   charge made must end up recorded, however long the tenant is
+//!   unreachable.
 use crate::directory::project;
 use crate::tenant::{Charging, Priced, Summary};
 use cytra_sdk::prelude::*;
@@ -146,40 +153,64 @@ fn outcome(r: Response) -> Result<Outcome> {
     }
 }
 
-/// The service's record of `key`: what it did, or a refusal when it never
-/// executed the key (404). Anything else is not an answer.
-fn reconcile(base: &str, path: &str, key: &str) -> Result<Outcome> {
+/// The service's record of `key`, or `None` when it has not executed the key
+/// so far (404). Anything else is not an answer.
+fn reconcile(base: &str, path: &str, key: &str) -> Result<Option<Outcome>> {
     let r = fetch(Request::get(format!("{base}{path}?key={key}")))?;
     match r.status {
         200 => {
             let rec: Record = r.json_body()?;
-            Ok(match rec.status.as_str() {
+            Ok(Some(match rec.status.as_str() {
                 "succeeded" | "delivered" => Outcome::Done { id: rec.id, amount: rec.amount },
                 _ => Outcome::Refused { status: 500, reason: rec.error },
-            })
+            }))
         }
-        404 => Ok(Outcome::Refused { status: 0, reason: "never executed".into() }),
+        404 => Ok(None),
         s => Err(err!("{path} lookup answered {s}")),
     }
 }
 
-/// Run a keyed step: retried with the same key until a definite answer,
-/// then looked up by key, round after round, until the service answers.
-/// The pause between rounds grows from 5 s to 60 s and is a durable sleep,
-/// so a long outage holds no instance and survives failovers.
-fn keyed(step: &mut WorkflowStep, name: &str, base: &str, path: &str, key: &str, f: impl FnOnce() -> Result<Outcome>) -> Result<Outcome> {
-    match step.do_with(name, outside(), f) {
-        Ok(o) => return Ok(o),
-        Err(e) if e.is_step_failure() => {}
-        Err(e) => return Err(e),
-    }
-    let name = format!("{name}-lookup");
+/// Run a keyed step until the service gives a definite answer for `key`:
+/// posted with retries, then looked up; a lookup that finds no record goes
+/// back to posting the same key. The pauses between rounds grow from 5 s to
+/// 60 s and are durable sleeps, so a long outage holds no instance and
+/// survives failovers. The key is never given up while unrecorded.
+fn keyed(step: &mut WorkflowStep, name: &str, base: &str, path: &str, key: &str, f: impl Fn() -> Result<Outcome>) -> Result<Outcome> {
+    let lookup_name = format!("{name}-lookup");
     let mut pause = Duration::from_secs(5);
     loop {
-        match step.do_with(&name, lookup(), || reconcile(base, path, key)) {
+        match step.do_with(name, outside(), &f) {
             Ok(o) => return Ok(o),
+            Err(e) if e.is_step_failure() => {}
+            Err(e) => return Err(e),
+        }
+        match step.do_with(&lookup_name, lookup(), || reconcile(base, path, key)) {
+            Ok(Some(o)) => return Ok(o),
+            Ok(None) => {}
+            Err(e) if e.is_step_failure() => {}
+            Err(e) => return Err(e),
+        }
+        step.sleep("key-pause", pause)?;
+        pause = (pause * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// Run a step that touches the tenant (and the directory) until it
+/// succeeds: retried quickly, then again after durable pauses of 5 s
+/// growing to 60 s. A tenant that stays unreachable (a partition, failovers
+/// back to back) delays the workflow; it never errors it, so a charge made
+/// is always recorded.
+fn durable<T>(step: &mut WorkflowStep, name: &str, f: impl Fn() -> Result<T>) -> Result<T>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let mut pause = Duration::from_secs(5);
+    loop {
+        match step.do_with(name, quick(), &f) {
+            Ok(v) => return Ok(v),
             Err(e) if e.is_step_failure() => {
-                step.sleep("lookup-pause", pause)?;
+                log::warn(format!("step {name} keeps failing ({}); trying again in {pause:?}", e.0));
+                step.sleep(&format!("{name}-pause"), pause)?;
                 pause = (pause * 2).min(Duration::from_secs(60));
             }
             Err(e) => return Err(e),
@@ -201,6 +232,9 @@ fn send_welcome(p: &Params, key: &str) -> Result<Outcome> {
 /// so a retry after a failover reaches the provider without waiting on
 /// those cells.
 fn charge(p: &Params, inv: &Priced, attempt: i64, key: &str) -> Result<Outcome> {
+    // The pin is durable before the request leaves: the call is an actor
+    // event, which the tenant answers only after its writes (the attempts
+    // row among them) are durable, and the call is an output point here.
     let c: Charging = tenant(&p.id).call_json("charging", &json!({ "cycle": inv.cycle, "attempt": attempt }))?;
     let r = post(
         format!("{}/v1/charges", service("PAYMENTS_URL")?),
@@ -235,7 +269,7 @@ impl WorkflowEntrypoint for BillingFlow {
         let email_base = service("EMAIL_URL")?;
         let pay_base = service("PAYMENTS_URL")?;
 
-        step.do_with("provision", quick(), || {
+        durable(step, "provision", || {
             update(id, "provision", json!({ "id": p.id, "name": p.name, "plan": p.plan, "email": p.email }))?;
             Ok(())
         })?;
@@ -258,7 +292,7 @@ impl WorkflowEntrypoint for BillingFlow {
         step.sleep("trial", Duration::from_millis(p.trial_ms))?;
         // The deadline is fixed once (the tenant keeps the first) and both
         // the tenant and the wait below use it.
-        let deadline: i64 = step.do_with("card-deadline", quick(), || {
+        let deadline: i64 = durable(step, "card-deadline", || {
             #[derive(Deserialize)]
             struct D {
                 deadline: i64,
@@ -276,7 +310,7 @@ impl WorkflowEntrypoint for BillingFlow {
             Err(e) if e.is_timeout() => {}
             Err(e) => return Err(e),
         }
-        let billing: bool = step.do_with("settle-trial", quick(), || {
+        let billing: bool = durable(step, "settle-trial", || {
             #[derive(Deserialize)]
             struct S {
                 billing: bool,
@@ -288,7 +322,7 @@ impl WorkflowEntrypoint for BillingFlow {
             Ok(s.billing)
         })?;
         if !billing {
-            step.do_with("finish", quick(), || update(id, "finish", json!({})).map(drop))?;
+            durable(step, "finish", || update(id, "finish", json!({})).map(drop))?;
             return Ok(json!({ "outcome": "suspended", "welcome_email": email, "card_deadline": deadline }));
         }
 
@@ -302,7 +336,7 @@ impl WorkflowEntrypoint for BillingFlow {
             }
             let last = cycle == p.cycles - 1;
             let inv: Priced =
-                step.do_with("meter", quick(), || tenant(id).call_json("close_period", &json!({ "cycle": cycle, "last": last })))?;
+                durable(step, "meter", || tenant(id).call_json("close_period", &json!({ "cycle": cycle, "last": last })))?;
             let mut paid = None;
             for attempt in 1..=CHARGE_ATTEMPTS {
                 if attempt > 1 {
@@ -311,14 +345,14 @@ impl WorkflowEntrypoint for BillingFlow {
                 let key = format!("inv-{id}-{cycle}-a{attempt}");
                 match keyed(step, "charge", &pay_base, "/v1/charges", &key, || charge(&p, &inv, attempt, &key))? {
                     Outcome::Done { id: charge_id, amount } => {
-                        step.do_with("paid", quick(), || {
+                        durable(step, "paid", || {
                             update(id, "paid", json!({ "cycle": cycle, "charge_id": charge_id, "amount": amount })).map(drop)
                         })?;
                         paid = Some(charge_id);
                         break;
                     }
                     Outcome::Refused { status, reason } => {
-                        step.do_with("attempt-failed", quick(), || {
+                        durable(step, "attempt-failed", || {
                             update(id, "attempt_failed", json!({ "cycle": cycle, "attempt": attempt, "reason": format!("{status} {reason}") }))
                                 .map(drop)
                         })?;
@@ -328,13 +362,13 @@ impl WorkflowEntrypoint for BillingFlow {
             match paid {
                 Some(c) => charges.push(c),
                 None => {
-                    step.do_with("past-due", quick(), || update(id, "payment_failed", json!({ "cycle": cycle })).map(drop))?;
-                    step.do_with("finish", quick(), || update(id, "finish", json!({})).map(drop))?;
+                    durable(step, "past-due", || update(id, "payment_failed", json!({ "cycle": cycle })).map(drop))?;
+                    durable(step, "finish", || update(id, "finish", json!({})).map(drop))?;
                     return Ok(json!({ "outcome": "past_due", "cycle": cycle, "charges": charges, "welcome_email": email, "card_deadline": deadline }));
                 }
             }
         }
-        step.do_with("finish", quick(), || update(id, "finish", json!({})).map(drop))?;
+        durable(step, "finish", || update(id, "finish", json!({})).map(drop))?;
         Ok(json!({ "outcome": "complete", "charges": charges, "welcome_email": email, "card_deadline": deadline }))
     }
 }

@@ -66,8 +66,10 @@ simplification of real payment APIs, chosen to be what the app relies on:
   not recorded).
 - A request that never reaches it (the connection fails first) leaves no
   record; repeating the key executes it.
-- `GET /v1/charges?key=K` returns K's record; 404 means K was never
-  executed. The app relies on that 404 to give up on a key.
+- `GET /v1/charges?key=K` returns K's record; 404 means K has not been
+  executed so far. A request with K may still be in transit, or held by a
+  stalled client, and execute later; the harness's second kill makes the
+  provider hold one for 25 s before executing it.
 - One execution per key is all the provider guarantees. A new key for an
   invoice can charge it again.
 
@@ -81,12 +83,18 @@ The app keeps every invoice to at most one charge on top of that:
   is final for its key. The next attempt waits (dunning: 3 s, 4.5 s, 6 s)
   and uses a new key, `inv-<tenant>-<cycle>-a<n>`.
 - Anything else (no answer, a 409, an unexpected status) is retried with
-  the same key for about 11 s. Then the workflow looks the key up, round
-  after round, with durable pauses of 5 s growing to 60 s between rounds,
-  until the provider answers. It never issues a new key, and never errors,
-  while an attempt's outcome is unknown: a charge whose answers were all
-  lost is found and recorded as paid, and a key the provider never executed
-  (404) is given up.
+  the same key for about 11 s. Then the workflow looks the key up: a record
+  settles it (a charge whose answers were all lost is found and recorded as
+  paid), and a 404 sends the workflow back to posting the same key, which
+  either executes it now or returns what an earlier request did. Rounds are
+  separated by durable pauses of 5 s growing to 60 s. An unrecorded key is
+  never given up, so the workflow never issues a new key, or errors, while
+  an attempt's outcome is unknown.
+- Every step that touches the tenant (recording a paid charge among them)
+  is also retried without limit, with durable pauses: a charge made always
+  ends up recorded, however long the tenant stays unreachable.
+- The card pin is durable before the request leaves: `charging` is a call
+  to the tenant actor, answered only once its writes are durable.
 - The welcome email follows the same rules with `welcome-<tenant>-a<n>`, so
   each tenant gets at most one email, and exactly one unless every attempt
   is refused.
@@ -164,9 +172,14 @@ says it held nothing.
 kills b mid-charge, and restarts it 12 s later. Then it arms the lookup
 case: the provider's next charge is made, its answer lost, and the provider
 goes down until the workflow, out of retries, has tried to look the key up
-(plus 3 s), so only a lookup by key settles that invoice. When 90% have signed up, plus 4 s, it kills c
-mid-charge and restarts it 12 s later; 10 s after the last signup it
-verifies.
+(plus 3 s), so only a lookup by key settles that invoice. When 90% have
+signed up, plus 4 s, it kills c mid-charge with the late variant: the
+provider holds c's charge request 25 s before executing it, longer than
+the takeover plus the charge step's retries, so the new owner's retries
+get 409 and its lookups 404 while the request is still pending, and the
+workflow must keep posting the same key until the held request executes
+and is replayed. It restarts c 12 s after the kill and verifies 10 s after
+the last signup.
 
 ## What verify checks
 
@@ -193,8 +206,9 @@ reads every tenant and both ledgers, and checks:
   its period's events at the plan's price;
 - every directory row equals its tenant's latest summary, and MRR equals the
   plan prices of the active tenants;
-- every charge was made on the card pinned to its attempt (the tenant's
-  card when the attempt started), however many cards were replaced;
+- every charge was made on a card the bot sent, the one on file when its
+  attempt was pinned (judged from when the bot sent and saw acknowledged
+  its replacement), and on the card the tenant pinned to that attempt;
 - the lookup case's invoice was found by a lookup after the outage, is paid
   with that charge, and has one charge;
 - every charge held at a kill was requested again under its key by another
