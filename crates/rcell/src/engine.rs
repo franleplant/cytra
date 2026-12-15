@@ -413,6 +413,9 @@ pub struct WorkerOut {
     pub ws_claim: Option<Scope>,
 }
 
+/// The variable that names the node running an event (`var()`).
+pub const NODE_ID_VAR: &str = "RCELL_NODE_ID";
+
 /// How often a running guest yields to the executor.
 const YIELD_EVERY: Duration = Duration::from_millis(50);
 
@@ -1052,7 +1055,12 @@ impl rcell::app::env::Host for HostState {
     async fn var(&mut self, name: String) -> Option<String> {
         let node = self.node().ok()?;
         let app = node.app()?;
-        app.config.vars.get(&name).cloned()
+        match app.config.vars.get(&name) {
+            Some(v) => Some(v.clone()),
+            // The node running this event, unless the app sets the name.
+            None if name == NODE_ID_VAR => Some(node.cfg.node_id.clone()),
+            None => None,
+        }
     }
 
     async fn actor_fetch(&mut self, id: ActorId, req: HttpRequest) -> Result<HttpResponse, String> {
