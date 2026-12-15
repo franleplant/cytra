@@ -28,22 +28,23 @@ async fn epochs(fleet: &Fleet, scope: &Scope) -> Vec<u64> {
     v
 }
 
-/// A node whose lease writes are slow (1.1 s of a 3 s lease) keeps its
-/// lease: renewals start every second, counted from the previous start, so
-/// each lands 2.2 s into the lease it extends. Counted from the end of the
-/// previous write, a renewal starts 2.1 s into that lease and lands at
-/// 3.2 s, after it expired, and the node fences itself on the next request
-/// while healthy.
+/// A node whose lease writes are slow (4 s of a 9 s lease) keeps its lease:
+/// renewals start every 3 s, counted from the previous start, so each lands
+/// 7 s into the lease it extends, 2 s early. Counted from the end of the
+/// previous write, a renewal starts 7 s into that lease and lands at 11 s,
+/// 2 s late, and the node fences itself on the next request while healthy
+/// (about 12 s in). Either way the margin is wide, so a loaded machine does
+/// not decide the outcome.
 #[tokio::test(flavor = "multi_thread")]
 async fn slow_lease_writes_do_not_fence_a_healthy_node() {
     let fleet = Fleet::new(&[]).await;
     let a = fleet
         .node("a", |c| {
-            c.ttl = Duration::from_millis(3000);
-            c.lease_write_delay = Some(Duration::from_millis(1100));
+            c.ttl = Duration::from_millis(9000);
+            c.lease_write_delay = Some(Duration::from_millis(4000));
         })
         .await;
-    let until = std::time::Instant::now() + Duration::from_secs(8);
+    let until = std::time::Instant::now() + Duration::from_secs(16);
     let mut n = 0;
     while std::time::Instant::now() < until {
         let (status, body) = post(&a, "/counter/lease/inc").await;
@@ -52,7 +53,7 @@ async fn slow_lease_writes_do_not_fence_a_healthy_node() {
         n += 1;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(n > 20, "only {n} requests in 8 s");
+    assert!(n > 20, "only {n} requests in 16 s");
     a.node.shutdown().await;
 }
 
