@@ -11,8 +11,10 @@
 //! Each job keeps at most WINDOW tiles sent and not stored, so the jobs
 //! running at once share the farm instead of queueing behind each other.
 //! A tile is lost when its consumer has been silent for DEAD and so has its
-//! node (consumers report progress to the job and beat to `Beats:main`
-//! every second while they render, so this is a dead node); when its
+//! node: no beat at `Beats:main`, or nothing from that node in this job
+//! while other nodes are heard (consumers report progress to the job and
+//! beat to `Beats:main` every second while they render, so this is a dead
+//! node); when its
 //! consumer has been silent for SILENT though its node beats (on a loaded
 //! machine, a job's cell can miss a live consumer for a few seconds, so
 //! this waits longer); or when nobody has claimed it for UNCLAIMED (its

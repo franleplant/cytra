@@ -165,6 +165,24 @@ impl Job {
         let mut ages: Option<(HashMap<String, i64>, i64)> = None;
         let mut lost = Vec::new();
         let mut outstanding = 0u32;
+        // When this job last heard from each node (a claim, a progress
+        // report, a result). If it hears from other nodes but not from X,
+        // X is the problem, not this cell (which, on a loaded machine or
+        // while it fails over, can miss every consumer for a few seconds).
+        let heard: HashMap<String, i64> = storage::sql(
+            "SELECT node, max(at) FROM (SELECT node, at FROM progress UNION ALL
+                SELECT node, at FROM events WHERE kind IN ('claim', 'stored', 'discarded', 'aborted', 'skipped'))
+             GROUP BY node",
+            &[],
+        )?
+        .rows
+        .iter()
+        .filter_map(|r| Some((r[0].as_str()?.to_string(), r[1].as_i64()?)))
+        .collect();
+        let quiet_here = |node: &str| -> bool {
+            let others = heard.iter().any(|(n, at)| n != node && !n.is_empty() && now - at < r.dead_ms / 2);
+            others && heard.get(node).is_none_or(|at| now - at > r.dead_ms)
+        };
         for (&i, (kind, node, _, _, at)) in &latest {
             let age = now - at;
             let node_silent = |ages: &mut Option<(HashMap<String, i64>, i64)>| -> bool {
@@ -182,7 +200,7 @@ impl Job {
             };
             if kind == "claim" && age > r.silent_ms {
                 lost.push((i, node.clone(), "silent".to_string()));
-            } else if kind == "claim" && age > r.dead_ms && node_silent(&mut ages) {
+            } else if kind == "claim" && age > r.dead_ms && (quiet_here(node) || node_silent(&mut ages)) {
                 lost.push((i, node.clone(), "node-silent".to_string()));
             } else if kind != "claim" && age > r.unclaimed_ms {
                 lost.push((i, String::new(), "unclaimed".to_string()));
@@ -297,7 +315,7 @@ impl Actor for Job {
         .expect("events schema");
         storage::sql(
             "CREATE TABLE IF NOT EXISTS progress(i INTEGER NOT NULL, msg TEXT NOT NULL, attempt INTEGER NOT NULL,
-                rows INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (i, msg, attempt))",
+                node TEXT NOT NULL, rows INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (i, msg, attempt))",
             &[],
         )
         .expect("progress schema");
@@ -339,9 +357,9 @@ impl Actor for Job {
                     return Ok(serde_json::to_vec(&json!({ "done": true }))?);
                 }
                 storage::sql(
-                    "INSERT INTO progress(i, msg, attempt, rows, at) VALUES (?, ?, ?, ?, ?)
+                    "INSERT INTO progress(i, msg, attempt, node, rows, at) VALUES (?, ?, ?, ?, ?, ?)
                      ON CONFLICT(i, msg, attempt) DO UPDATE SET rows = excluded.rows, at = excluded.at",
-                    params![p.i as i64, p.msg.as_str(), p.attempt as i64, p.rows as i64, now_ms()],
+                    params![p.i as i64, p.msg.as_str(), p.attempt as i64, p.node.as_str(), p.rows as i64, now_ms()],
                 )?;
                 broadcast(json!({ "t": "progress", "i": p.i, "node": p.node, "rows": p.rows }))?;
                 json!({ "done": false })
