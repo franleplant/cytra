@@ -633,6 +633,7 @@ pub fn fetch(req: Request) -> Result<Response> {
 
 /// Options for [`fetch_with`].
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct FetchOptions {
     /// Give up when the whole response (head and body) has not arrived in
     /// time, as `AbortSignal.timeout(ms)` does on Cloudflare. The error
@@ -642,7 +643,9 @@ pub struct FetchOptions {
     /// The timeout never runs past the event's deadline (less a margin to
     /// act on the error), which counts from the event's last progress;
     /// `None` means exactly that remainder. Sub-millisecond timeouts round
-    /// up to a millisecond.
+    /// up to a millisecond. A request with less than the margin left is
+    /// refused unsent (a timeout error), and after a timeout cut to the
+    /// deadline no further outbound call fits in the event.
     pub timeout: Option<std::time::Duration>,
 }
 

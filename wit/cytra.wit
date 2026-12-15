@@ -107,7 +107,10 @@ interface env {
     // Give up when the response (head and body) has not arrived within
     // this many milliseconds (`AbortSignal.timeout(ms)` on Cloudflare).
     // Never longer than what is left of the event's deadline (less a
-    // margin to act on the error); none means exactly that remainder.
+    // margin to act on the error); none means exactly that remainder. A
+    // request with less than the margin left is refused unsent (timeout),
+    // and after a timeout cut to the deadline no further outbound call
+    // fits in the event.
     timeout-ms: option<u32>,
   }
 

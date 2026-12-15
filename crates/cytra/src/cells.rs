@@ -10,12 +10,19 @@ use anyhow::Result;
 /// queue or workflow cells, and a class that is a prefix of another (`Sec`,
 /// `Section`) matches only itself.
 pub async fn list(bucket: &Bucket, class: Option<&str>) -> Result<Vec<(Scope, Option<OwnRecord>)>> {
-    let prefix = match class {
-        Some(c) => format!("cells/actor/{}/", enc(c)),
-        None => "cells/".to_string(),
+    // With a class, one level of cell directories and their ownership
+    // records: none of their replication files are listed.
+    let keys: Vec<String> = match class {
+        Some(c) => bucket
+            .list_dirs(&format!("cells/actor/{}/", enc(c)))
+            .await?
+            .into_iter()
+            .map(|d| format!("{}/own.json", d.trim_end_matches('/')))
+            .collect(),
+        None => bucket.list("cells/").await?.into_iter().map(|(k, _)| k).collect(),
     };
     let mut out = Vec::new();
-    for (key, _) in bucket.list(&prefix).await? {
+    for key in keys {
         let Some(scope_key) = key.strip_prefix("cells/").and_then(|k| k.strip_suffix("/own.json")) else { continue };
         let Some(scope) = Scope::from_key(scope_key) else { continue };
         if let (Some(want), Scope::Actor { class, .. }) = (class, &scope) {

@@ -486,6 +486,39 @@ async fn outbound_fetch_timeout_never_outlives_the_event_deadline() {
     a.node.shutdown().await;
 }
 
+/// After a fetch cut to the event's deadline, the next one in the same event
+/// has less than the margin left: it is refused before anything is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn outbound_fetch_with_no_time_left_is_refused_unsent() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let origin = axum::Router::new().route(
+        "/slow",
+        axum::routing::get(move || {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                "late"
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
+
+    let fleet = chat().await;
+    let a = fleet.node("a", |c| c.limits.event_timeout = Duration::from_secs(2)).await;
+    let (s, body) = get(&a, &format!("/fetch-twice?url=http://{addr}/slow&ms=5000")).await;
+    assert_eq!(s, 200, "{body}");
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2, "{body}");
+    assert!(lines[0].starts_with("timeout=true error=timeout:") && lines[0].contains("deadline"), "{body}");
+    assert!(lines[1].starts_with("timeout=true error=timeout:") && lines[1].contains("nothing was sent"), "{body}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "the second request reached the server");
+    a.node.shutdown().await;
+}
+
 /// Private-egress denial applies to `fetch_with`, as a failure, not a timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn outbound_fetch_with_respects_egress_denial() {

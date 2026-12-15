@@ -1167,10 +1167,15 @@ impl cytra::app::env::Host for HostState {
         // progress: the host would cut the call off there and trap the
         // event instead of returning an error the guest can act on. The
         // margin leaves it time to do so.
-        let left = self
-            .event_timeout
-            .saturating_sub(self.progress.elapsed())
-            .saturating_sub(FETCH_DEADLINE_MARGIN);
+        // The same clock as the deadline's enforcement (`with_deadline`):
+        // milliseconds since the last progress.
+        let since = now_ms() - self.progress_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let left_ms = self.event_timeout.as_millis() as i64 - since - FETCH_DEADLINE_MARGIN.as_millis() as i64;
+        if left_ms <= 0 {
+            // Not even the margin is left: refuse before sending anything.
+            return Err(FetchError::Timeout("the event's deadline leaves no time for this request; nothing was sent".into()));
+        }
+        let left = Duration::from_millis(left_ms as u64);
         let wanted = options.timeout_ms.map(|ms| Duration::from_millis(ms.into()));
         let timeout = wanted.map_or(left, |t| t.min(left));
         match tokio::time::timeout(timeout, fetch_exchange(rb)).await {
