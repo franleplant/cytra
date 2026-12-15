@@ -29,8 +29,9 @@ window.canvas = { tiles, user }; // for automation and checks
 
 function status() {
   const open = Object.values(tiles).filter((c) => c.open).length;
-  $("status").textContent = open === GRID * GRID ? "live" : `${open}/${GRID * GRID} tiles connected`;
-  $("status").className = `status ${open === GRID * GRID ? "live" : ""}`;
+  const missing = GRID * GRID - open;
+  $("status").textContent = missing ? `${missing} tile${missing > 1 ? "s" : ""} reconnecting…` : "live";
+  $("status").className = `status ${missing ? "wait" : "live"}`;
 }
 
 let color = COLORS[2], size = 3;

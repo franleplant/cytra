@@ -37,13 +37,16 @@ One WebSocket per tile, `GET /api/tiles/<x-y>/ws?user=U`, JSON frames:
 | client | server |
 |---|---|
 | `sync {v}` | `ok {v}` if `v` is current, else `snap {v, px}` |
-| `paint {cid, px: [[i, 0xRRGGBB], ...]}` (1-256 pixels) | `px {v, cid, by, px}` to every viewer, or `ack {v, cid, seq}` for a resent cid, or `error {cid, message}` for a refused paint |
+| `paint {cid, prev, px: [[i, 0xRRGGBB], ...]}` (1-256 pixels) | `px {v, cid, by, px}` to every viewer, or `ack {v, cid, seq}` for a resent cid, `retry {cid}` until `prev` is stored, or `error {cid, message}` for a refused paint |
 
 `public/canvas-client.js` is the client for the page, the bots and the
-checks. It resends unacknowledged paints after a reconnect, applies live
+checks. Each paint names the sender's previous unacknowledged one
+(`prev`); the tile answers `retry {cid}` until that one is stored, so a
+paint lost with a dying owner can never land after a later one. It resends
+unacknowledged paints in order after a reconnect, applies live
 `px` frames in seq order, and syncs when it sees a gap. Live frames are at
 most once: a tile owner that dies after a commit loses the frames it had
-not sent yet. It also syncs after 10 s of silence or when an ack is 4 s
+not sent yet. It also syncs after 10 s of silence or when an ack is 8 s
 late. It checks that versions never go down, no seq applies twice and a
 cid is acknowledged at one seq.
 
@@ -71,14 +74,24 @@ curl -X POST 'http://127.0.0.1:9300/start?node=b'   # start it again
 curl -X POST  http://127.0.0.1:9300/verify          # finish and check
 ```
 
-`verify` stops the vandals and lets the painters finish. It has every
-client catch up, then checks:
+While it runs, a live audit reads every tile's log every 2 s and checks
+that each paint a bot has seen acknowledged is there, at the acknowledged
+seq, with the pixels and painter it was sent with. Logs only grow, so this
+holds at any moment, kills included.
 
-- the picture equals the target, pixel for pixel;
-- each tile's log replays to its stored pixels, and has as many ops as its
-  version;
-- every paint a client saw acknowledged is in the log once, at the
-  acknowledged seq;
-- no paint in a log came from a bot that did not send it, or was refused;
-- every bot's view of every tile equals the stored pixels;
-- the leaderboard's totals equal the logs'.
+`verify` stops the vandals and lets the painters finish. It then waits for
+every client to catch up on its own (no forced resync), and checks:
+
+- every acknowledged paint is in its log once, at its seq, unaltered;
+- every bot paint in a log was sent by that bot, acknowledged once, and not
+  refused;
+- each tile's log replays to its stored pixels;
+- every bot connection (16 of them through the front door) holds exactly
+  the stored pixels at the stored version;
+- the leaderboard equals the logs, per painter;
+- the picture equals the target, pixel for pixel. That last one holds by
+  construction, since the painters work until it does; the others are the
+  real checks.
+
+It reports the kills, tile moves, reconnects, resends and snapshots it ran
+through, and fails if any wait timed out.

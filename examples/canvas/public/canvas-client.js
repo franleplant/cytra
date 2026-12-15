@@ -7,17 +7,23 @@
 // most once (an owner that dies after a commit loses the frames it had not
 // sent), so a gap is filled with a sync, which answers with a snapshot.
 //
+// Paints from one client apply in the order it sent them: each names the
+// previous one still unacknowledged (`prev`), the tile refuses it with
+// `retry` until that one is stored, and the client then resends its pending
+// paints in order.
+//
 // Invariants checked on what arrives:
 //   - monotonic: a tile's version never goes down, across reconnects;
 //   - no-dup:    no seq is applied twice;
-//   - one-seq:   a cid is acknowledged at one seq only.
+//   - one-seq:   a cid is acknowledged at one seq only;
+//   - same-view: a snapshot at the version the client holds has its pixels.
 
 export const TILE = 64;
 export const GRID = 4;
 export const SIZE = TILE * GRID;
 const BACKOFF_MS = [250, 500, 1000, 2000, 5000];
 const IDLE_SYNC_MS = 10_000;
-const ACK_WAIT_MS = 4_000;
+const ACK_WAIT_MS = 8_000;
 
 export class TileClient extends EventTarget {
   /**
@@ -41,6 +47,12 @@ export class TileClient extends EventTarget {
     this.violations = [];
     this.gaps = 0;
     this.reconnects = 0;
+    this.resends = 0;           // paints sent again (reconnect, retry, late ack)
+    this.acks = 0;              // resends the tile recognised as stored
+    this.retries = 0;           // paints refused until an earlier one landed
+    this.snaps = 0;             // full snapshots received
+    this.syncSentAt = 0;
+    this.sentPx = new Map();    // cid -> JSON of the pixels, for the audit
     this.attempt = 0;
     this.lastFrame = 0;
     this.ws = null;
@@ -71,7 +83,7 @@ export class TileClient extends EventTarget {
       this.attempt = 0;
       this.lastFrame = Date.now();
       this.#sync();
-      for (const [cid, p] of this.pending) this.#send({ t: "paint", cid, px: p.px });
+      this.#resendAll();
       this.emit("status");
     };
     ws.onmessage = (ev) => {
@@ -107,8 +119,10 @@ export class TileClient extends EventTarget {
 
   /** Set pixels: [[index, 0xRRGGBB], ...] in tile coordinates. Returns the cid. */
   paint(px, cid = crypto.randomUUID()) {
+    const prev = [...this.pending.keys()].at(-1);
     this.pending.set(cid, { px, sentAt: performance.now() });
-    if (this.open) this.#send({ t: "paint", cid, px });
+    this.sentPx.set(cid, JSON.stringify(px));
+    if (this.open) this.#send({ t: "paint", cid, prev, px });
     return cid;
   }
 
@@ -116,7 +130,26 @@ export class TileClient extends EventTarget {
   resync() {
     if (!this.open) return;
     this.#sync();
-    for (const [cid, p] of this.pending) this.#send({ t: "paint", cid, px: p.px });
+    this.#resendAll();
+  }
+
+  /** One resync shortly, however many frames ask for it. */
+  #soon() {
+    if (this.soonTimer) return;
+    this.soonTimer = setTimeout(() => {
+      this.soonTimer = null;
+      this.resync();
+    }, 100);
+  }
+
+  /** Every pending paint, in order, each naming the one before it. */
+  #resendAll() {
+    let prev;
+    for (const [cid, p] of this.pending) {
+      this.resends++;
+      this.#send({ t: "paint", cid, prev, px: p.px });
+      prev = cid;
+    }
   }
 
   #send(frame) {
@@ -125,11 +158,17 @@ export class TileClient extends EventTarget {
 
   #sync() {
     this.synced = false;
+    this.syncSentAt = Date.now();
     this.#send({ t: "sync", v: this.v });
   }
 
   #idleCheck() {
-    if (!this.synced || !this.open) return;
+    if (!this.open) return;
+    // A sync or its answer can be lost too (frames are at most once).
+    if (!this.synced) {
+      if (Date.now() - this.syncSentAt > ACK_WAIT_MS) this.resync();
+      return;
+    }
     const now = performance.now();
     const late = [...this.pending.values()].some((p) => now - (p.resentAt ?? p.sentAt) > ACK_WAIT_MS);
     if (late || Date.now() - this.lastFrame > IDLE_SYNC_MS) {
@@ -162,7 +201,11 @@ export class TileClient extends EventTarget {
         this.synced = true;
         break;
       case "snap":
+        this.snaps++;
         if (f.v < this.v) this.#violation("monotonic", { got: f.v, had: this.v });
+        if (f.v === this.v && this.v > 0 && this.px.some((p, i) => p !== f.px[i])) {
+          this.#violation("same-view", { v: f.v });
+        }
         this.px.set(f.px);
         this.v = f.v;
         this.synced = true;
@@ -185,7 +228,15 @@ export class TileClient extends EventTarget {
         }
         break;
       case "ack":
+        this.acks++;
         this.#confirm(f.cid, f.seq);
+        // The paint is stored, but its frame may have died with an owner.
+        if (f.v > this.v) this.#soon();
+        break;
+      case "retry":
+        // An earlier paint of ours is not stored yet: resend in order.
+        this.retries++;
+        this.#soon();
         break;
       case "error":
         // A refused paint never applies: stop resending it.

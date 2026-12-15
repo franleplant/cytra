@@ -35,7 +35,7 @@ const PORT = Number(args.port ?? 9300);
 const DOOR_PORT = Number(args.door ?? 8100);
 const S3_PORT = Number(args.s3 ?? 9100);
 const PAINT_MS = Number(args["paint-ms"] ?? 60);   // pause between a painter's paints, per tile
-const INFLIGHT = Number(args.inflight ?? 6);       // a painter's unconfirmed paints per tile
+const INFLIGHT = Number(args.inflight ?? 3);       // a painter's unconfirmed paints per tile
 const VANDALS = Number(args.vandals ?? 4);
 const SPLASH_MS = Number(args["splash-ms"] ?? 350);
 const STATE = join(ROOT, `.rcell/canvas-demo-${Date.now().toString(36)}`);
@@ -123,6 +123,7 @@ const state = {
   vandals: false,
   board: null,
   verify: null,
+  failover: null, // { node, at, tiles, done }: the last kill and when its tiles had new owners
 };
 const event = (text, kind = "info") => {
   state.events.push({ at: Date.now(), text, kind });
@@ -134,7 +135,6 @@ async function pollCells() {
   for (;;) {
     try {
       const out = await rcell(["cells", "Tile"]);
-      const moved = [];
       for (const line of out.trim().split("\n")) {
         const [scope, owner] = line.split("\t");
         const tile = scope?.split(/[:/]/).pop();
@@ -142,12 +142,23 @@ async function pollCells() {
         if (!t) continue;
         const m = owner?.match(/^(\S+) \(epoch (\d+)\)/);
         const node = m && m[1] !== "released" ? m[1] : null;
-        if (t.owner && node && node !== t.owner) moved.push(`${tile}`);
-        if (node && node !== t.owner) t.movedAt = Date.now();
+        const epoch = m ? Number(m[2]) : 0;
+        if (t.owner && node && node !== t.owner) {
+          // A dead owner's tile is taken over; a live owner's is handed over
+          // (a restarted node getting its share back, or a lease that lapsed).
+          const why = state.nodes[t.owner]?.up ? "handed over" : "taken over";
+          t.move = { from: t.owner, to: node, epoch, at: Date.now() };
+          t.moves = (t.moves ?? 0) + 1;
+          event(`tile ${tile}: ${t.owner} → ${node}, epoch ${epoch} (${why})`, "move");
+        }
         t.owner = node ?? t.owner;
-        t.epoch = m ? Number(m[2]) : 0;
+        t.epoch = epoch;
       }
-      if (moved.length) event(`${moved.length} tile${moved.length > 1 ? "s" : ""} moved to a live node (new epoch)`, "move");
+      const f = state.failover;
+      if (f && !f.done && f.tiles.every((x) => state.tiles[x].owner !== f.node)) {
+        f.done = Date.now();
+        event(`${f.tiles.length} tiles of node ${f.node} have new owners, ${((f.done - f.at) / 1000).toFixed(1)} s after the kill`, "good");
+      }
     } catch {}
     await sleep(500);
   }
@@ -226,8 +237,8 @@ const latencies = [];
 let confirmedThisSecond = 0;
 const nodeUrls = NODES.map((n) => n.url);
 
-function client(tile, user, spread) {
-  const c = new TileClient({ bases: nodeUrls, tile, user });
+function client(tile, user, spread, bases = nodeUrls) {
+  const c = new TileClient({ bases, tile, user });
   c.baseIndex = spread; // spread connections over the nodes
   c.sent = new Set();
   c.confirmed = new Set();
@@ -329,7 +340,8 @@ async function splashLoop(tiles) {
 vandals.forEach(splashLoop);
 
 // A witness watches every tile and never paints: its view is checked too.
-const witness = TILES.map((tile, i) => client(tile, "witness", i + 2));
+// It goes through the front door, the path a browser takes.
+const witness = TILES.map((tile) => client(tile, "witness", 0, [state.door]));
 
 setInterval(() => {
   state.rate.push(confirmedThisSecond);
@@ -344,14 +356,56 @@ setInterval(() => {
   s.pending = clients.reduce((n, c) => n + c.pending.size, 0);
   s.reconnects = clients.reduce((n, c) => n + c.reconnects, 0);
   s.gaps = clients.reduce((n, c) => n + c.gaps, 0);
+  s.resends = clients.reduce((n, c) => n + c.resends, 0);
+  s.acks = clients.reduce((n, c) => n + c.acks, 0);
+  s.retries = clients.reduce((n, c) => n + c.retries, 0);
   s.violations = clients.reduce((n, c) => n + c.violations.length, 0);
   s.p50 = pct(0.5);
   s.p99 = pct(0.99);
   s.off = witness.reduce((n, c) => n + wrong({ px: c.px, goal: painters[TILES.indexOf(c.tile)].goal }).length, 0);
 }, 1000);
 
+// ----- live audit -------------------------------------------------------------
+
+// While the chaos runs: every paint a client has seen acknowledged must be
+// in its tile's log, at the acknowledged seq, with the pixels and the
+// painter it was sent with. Logs only grow, so this holds at any moment.
+const audit = { checked: 0, missing: 0, wrong: 0, at: 0 };
+state.audit = audit;
+const seen = Object.fromEntries(TILES.map((t) => [t, { after: 0, ops: new Map() }])); // cid -> op
+async function auditLoop() {
+  for (;;) {
+    await sleep(2000);
+    try {
+      for (const tile of TILES) {
+        const s = seen[tile];
+        for (;;) {
+          const page = await viaDoor(`/api/tiles/${tile}/ops?after=${s.after}&limit=5000`);
+          for (const o of page.ops) s.ops.set(o.cid, o);
+          if (page.ops.length) s.after = page.ops.at(-1).seq;
+          if (!page.more) break;
+        }
+      }
+      let checked = 0, missing = 0, wrong = 0;
+      for (const c of clients) {
+        const s = seen[c.tile];
+        for (const [cid, seq] of c.acked) {
+          if (seq > s.after) continue; // acknowledged after this read
+          checked++;
+          const o = s.ops.get(cid);
+          if (!o || o.seq !== seq) missing++;
+          else if (o.by !== c.user || JSON.stringify(o.px) !== c.sentPx.get(cid)) wrong++;
+        }
+      }
+      if (missing > audit.missing || wrong > audit.wrong) event(`audit: ${missing} acknowledged paints missing, ${wrong} wrong`, "bad");
+      Object.assign(audit, { checked, missing, wrong, at: Date.now() });
+    } catch {}
+  }
+}
+
 pollCells();
 pollHealth();
+auditLoop();
 pollBoard();
 
 // ----- verification ---------------------------------------------------------
@@ -380,68 +434,103 @@ async function until(cond, ms) {
 }
 
 async function verify() {
+  const timeouts = [];
+  const wait = async (what, cond, ms) => { if (!(await until(cond, ms))) timeouts.push(what); };
   state.verify = { running: true, step: "vandals stopped; painters finishing the picture" };
   state.vandals = false;
   state.painting = true;
   event("verify: vandals stopped, painters finishing", "info");
-  const all = () => painters.every((c) => c.synced && !c.pending.size && !wrong(c).length);
-  await until(all, 90_000);
+  await wait("painters finishing", () => painters.every((c) => c.synced && !c.pending.size && !wrong(c).length), 120_000);
   state.painting = false;
-  await until(() => clients.every((c) => !c.pending.size), 30_000);
-  state.verify.step = "every client catches up";
-  for (const c of clients) c.resync();
-  await until(() => clients.every((c) => c.synced), 30_000);
+  await wait("pending paints", () => clients.every((c) => !c.pending.size), 30_000);
 
-  state.verify.step = `checking ${TILES.length} logs, snapshots and views`;
-  const r = { tiles: TILES.length, paints: 0, pixels: 0, confirmed: 0, lost: 0, duplicated: 0, unknown: 0,
-    replay: 0, off: 0, divergent: 0, pending: 0, board: "", violations: 0, gaps: 0 };
+  // Read every tile once nothing paints, with its log and snapshot agreeing.
+  state.verify.step = `reading ${TILES.length} logs and snapshots`;
+  const truth = new Map();
+  for (const tile of TILES) {
+    for (let i = 0; i < 10; i++) {
+      const ops = await log(tile), snap = await viaDoor(`/api/tiles/${tile}/snapshot`);
+      if (ops.length === snap.v || i === 9) { truth.set(tile, { ops, snap }); break; }
+      await sleep(300);
+    }
+  }
+  // No forced resync: the clients' own repair (gap fill, idle sync) must
+  // bring every view to the stored version.
+  state.verify.step = "waiting for every client to catch up on its own";
+  const current = (c) => c.synced && c.v === truth.get(c.tile).snap.v;
+  await wait("clients catching up", () => clients.every(current), 20_000);
+
+  state.verify.step = "checking logs, acknowledgements and views";
+  const r = { tiles: TILES.length, paints: 0, pixels: 0, botPaints: 0, confirmed: 0, lost: 0, wrong: 0, duplicated: 0,
+    unknown: 0, rejected: 0, replay: 0, off: 0, divergent: 0, stuck: 0, pending: 0, others: 0, board: "" };
   const ours = new Set(clients.flatMap((c) => [...c.sent]));
   const rejected = new Set(clients.flatMap((c) => [...c.rejected]));
   r.rejected = rejected.size;
+  const acked = new Map(); // cid -> seq, every acknowledgement any bot saw
+  for (const c of clients) for (const [cid, seq] of c.acked) acked.set(cid, seq);
   for (const tile of TILES) {
-    const [ops, snap] = [await log(tile), await viaDoor(`/api/tiles/${tile}/snapshot`)];
+    const { ops, snap } = truth.get(tile);
     r.paints += ops.length;
     r.pixels += ops.reduce((n, o) => n + o.px.length, 0);
     // The log replays to the stored pixels.
     const px = new Uint32Array(TILE * TILE);
     for (const o of ops) for (const [i, c] of o.px) px[i] = c;
     if (ops.length !== snap.v || px.some((c, i) => c !== snap.px[i])) r.replay++;
-    // Pixel-perfect against the target.
     const goal = painters[TILES.indexOf(tile)].goal;
     r.off += snap.px.filter((c, i) => c !== goal[i]).length;
-    // Each confirmed paint is in the log exactly once, at its acked seq.
-    const seqOf = new Map();
+    const byCid = new Map(ops.map((o) => [o.cid, o]));
     for (const o of ops) {
-      if (seqOf.has(o.cid)) r.duplicated++;
-      seqOf.set(o.cid, o.seq);
-      if (/^(painter|vandal)\d+$/.test(o.by) && !ours.has(o.cid)) r.unknown++;
-      if (rejected.has(o.cid)) r.unknown++;
+      if (!/^(painter|vandal)\d+$/.test(o.by)) { r.others++; continue; }
+      r.botPaints++;
+      if (!ours.has(o.cid) || rejected.has(o.cid)) r.unknown++;
+      // Each bot paint in the log was acknowledged once, at this seq.
+      if (acked.get(o.cid) !== o.seq) r.duplicated++;
     }
     for (const c of clients.filter((c) => c.tile === tile)) {
-      r.confirmed += c.confirmed.size;
+      r.confirmed += c.acked.size;
       r.pending += c.pending.size;
-      for (const [cid, seq] of c.acked) if (seqOf.get(cid) !== seq) r.lost++;
-      if (c.v !== snap.v || c.px.some((p, i) => p !== snap.px[i])) r.divergent++;
+      for (const [cid, seq] of c.acked) {
+        const o = byCid.get(cid);
+        if (!o || o.seq !== seq) r.lost++;
+        else if (o.by !== c.user || JSON.stringify(o.px) !== c.sentPx.get(cid)) r.wrong++;
+      }
+      if (!c.synced) r.stuck++;
+      else if (c.v !== snap.v || c.px.some((p, i) => p !== snap.px[i])) r.divergent++;
     }
   }
-  // The leaderboard, fed through a queue, adds up to the logs.
+  // The leaderboard, fed through a queue, equals the logs per painter.
   state.verify.step = "waiting for the leaderboard queue to drain";
+  const perUser = new Map();
+  for (const { ops } of truth.values())
+    for (const o of ops) {
+      const u = perUser.get(o.by) ?? { pixels: 0, paints: 0 };
+      u.pixels += o.px.length; u.paints++;
+      perUser.set(o.by, u);
+    }
+  const boardMatches = (b) => b && b.top.length === perUser.size &&
+    b.top.every((t) => perUser.get(t.by)?.pixels === t.pixels && perUser.get(t.by)?.paints === t.paints);
   let board = null;
-  for (let i = 0; i < 60 && !(board && board.pixels === r.pixels && board.paints === r.paints); i++) {
+  for (let i = 0; i < 60; i++) {
     try { board = await viaDoor("/api/board"); } catch {}
-    if (board && board.pixels === r.pixels && board.paints === r.paints) break;
+    if (boardMatches(board)) break;
     await sleep(500);
   }
-  r.board = board ? `${board.paints} paints, ${board.pixels} pixels` : "unreachable";
-  const boardOk = board && board.pixels === r.pixels && board.paints === r.paints;
-  r.violations = clients.reduce((n, c) => n + c.violations.length, 0);
-  r.gaps = clients.reduce((n, c) => n + c.gaps, 0);
-  r.ok = !r.lost && !r.duplicated && !r.unknown && !r.replay && !r.off && !r.divergent && !r.pending && !r.violations && boardOk;
-  r.boardOk = boardOk;
-  r.views = clients.length;
+  r.boardOk = boardMatches(board);
+  r.board = board ? `${board.paints} paints, ${board.pixels} pixels, ${board.top.length} painters` : "unreachable";
+  const s = state.stats;
+  Object.assign(r, {
+    views: clients.length, violations: s.violations, gaps: s.gaps, reconnects: s.reconnects,
+    resends: clients.reduce((n, c) => n + c.resends, 0), acks: clients.reduce((n, c) => n + c.acks, 0),
+    retries: clients.reduce((n, c) => n + c.retries, 0), snaps: clients.reduce((n, c) => n + c.snaps, 0),
+    kills: state.events.filter((e) => e.text.startsWith("kill -9")).length,
+    moves: Object.values(state.tiles).reduce((n, t) => n + (t.moves ?? 0), 0),
+    audit: { ...audit }, timeouts,
+  });
+  r.ok = !r.lost && !r.wrong && !r.duplicated && !r.unknown && !r.rejected && !r.replay && !r.off && !r.divergent &&
+    !r.stuck && !r.pending && !r.violations && r.boardOk && !audit.missing && !audit.wrong && !timeouts.length;
   state.verify = r;
   event(r.ok
-    ? `verified: ${r.paints} paints, picture pixel-perfect, every log replays, ${clients.length} views identical, leaderboard exact`
+    ? `verified: ${r.botPaints} bot paints, all acknowledged ones in the logs, ${r.views} connections agree, leaderboard = logs`
     : `verification FAILED: ${JSON.stringify(r)}`, r.ok ? "good" : "bad");
   return r;
 }
@@ -476,11 +565,17 @@ createServer(async (req, res) => {
     case "/kill":
       if (!node) break;
       node.proc.kill("SIGKILL");
-      event(`kill -9 node ${node.id}`, "bad");
+      state.nodes[node.id].killed = true;
+      state.failover = {
+        node: node.id, at: Date.now(), done: null,
+        tiles: TILES.filter((t) => state.tiles[t].owner === node.id),
+      };
+      event(`kill -9 node ${node.id}: ${state.failover.tiles.length} tiles lose their owner`, "bad");
       return json({ ok: true });
     case "/start":
       if (!node) break;
       startNode(node);
+      state.nodes[node.id].killed = false;
       event(`node ${node.id} started`, "good");
       return json({ ok: true });
     case "/verify": return json(await verify());

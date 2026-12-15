@@ -17,7 +17,14 @@ pub enum ClientFrame {
     /// current, else with a full snapshot.
     Sync { v: i64 },
     /// Set pixels: `[index, 0xRRGGBB]` pairs. `cid` makes resends safe.
-    Paint { cid: String, px: Vec<(u32, u32)> },
+    /// `prev` is the sender's previous paint still unacknowledged: this one
+    /// applies only after it, so a resend can never land out of order.
+    Paint {
+        cid: String,
+        #[serde(default)]
+        prev: Option<String>,
+        px: Vec<(u32, u32)>,
+    },
 }
 
 #[derive(Serialize)]
@@ -29,6 +36,8 @@ pub enum ServerFrame<'a> {
     Px { v: i64, cid: &'a str, by: &'a str, px: &'a [(u32, u32)] },
     /// A resent cid that is already stored at `seq`.
     Ack { v: i64, cid: &'a str, seq: i64 },
+    /// Not applied: `prev` is not stored yet. Resend the pending paints in order.
+    Retry { cid: &'a str },
     /// A refused frame; `cid` names the refused paint, which will never apply.
     Error {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,7 +98,7 @@ mod tests {
     #[test]
     fn frames() {
         let f: ClientFrame = serde_json::from_str(r#"{"t":"paint","cid":"c","px":[[1,255]]}"#).unwrap();
-        assert!(matches!(f, ClientFrame::Paint { ref px, .. } if px == &[(1, 255)]));
+        assert!(matches!(f, ClientFrame::Paint { ref px, prev: None, .. } if px == &[(1, 255)]));
         let s = ServerFrame::Px { v: 3, cid: "c", by: "u", px: &[(1, 2)] }.encode();
         assert_eq!(s, r#"{"t":"px","v":3,"cid":"c","by":"u","px":[[1,2]]}"#);
     }

@@ -14,9 +14,14 @@
 //! commits, and the alarm sends every op after the `credited` mark to the
 //! queue, then moves the mark. Sending from the paint itself would be a
 //! dual write: a crash after the paint commits (at the send's output point)
-//! and before the send would lose the credit. A crash after the send and
-//! before the mark moves sends it again, and the board counts each
-//! (tile, seq) once.
+//! and before the send would lose the credit. The alarm re-arms itself
+//! first, so that commits with the send's output point: a crash after the
+//! send and before the mark moves fires it again and sends again, and the
+//! board counts each (tile, seq) once.
+//!
+//! Order: a paint names the sender's previous unacknowledged paint, `prev`,
+//! and is not applied until `prev` is stored. Without it, a paint lost with
+//! a dying owner and resent later would land after the sender's next one.
 use crate::protocol::*;
 use rcell_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -26,6 +31,8 @@ const VIEWER: &str = "viewer";
 const CREDIT_BATCH: i64 = 100;
 /// How soon after a paint its credit is sent.
 const CREDIT_DELAY_MS: i64 = 250;
+/// If an alarm run dies after sending, the next run comes this much later.
+const CREDIT_WATCHDOG_MS: i64 = 2_000;
 
 #[derive(Serialize, Deserialize)]
 struct Who {
@@ -56,7 +63,11 @@ impl Tile {
         ws.send(frame.encode())
     }
 
-    fn paint(&mut self, ws: &WebSocket, cid: String, px: Vec<(u32, u32)>) -> Result<()> {
+    fn stored(cid: &str) -> Result<Option<i64>> {
+        Ok(storage::sql("SELECT seq FROM ops WHERE cid = ?", params![cid.to_string()])?.scalar_i64())
+    }
+
+    fn paint(&mut self, ws: &WebSocket, cid: String, prev: Option<String>, px: Vec<(u32, u32)>) -> Result<()> {
         if cid.is_empty() || cid.len() > MAX_CID {
             return Self::reply(ws, &ServerFrame::Error { cid: None, message: format!("cid must be 1-{MAX_CID} bytes") });
         }
@@ -68,9 +79,14 @@ impl Tile {
             return refuse("pixel index or colour out of range".into());
         }
         // A resend of a stored paint: answer the sender, change nothing.
-        let seen = storage::sql("SELECT seq FROM ops WHERE cid = ?", params![cid.clone()])?;
-        if let Some(seq) = seen.scalar_i64() {
+        if let Some(seq) = Self::stored(&cid)? {
             return Self::reply(ws, &ServerFrame::Ack { v: Self::version()?, cid: &cid, seq });
+        }
+        // The sender's earlier paint first.
+        if let Some(prev) = prev.filter(|p| !p.is_empty()) {
+            if Self::stored(&prev)?.is_none() {
+                return Self::reply(ws, &ServerFrame::Retry { cid: &cid });
+            }
         }
         let by = ws.attachment_json::<Who>()?.map(|w| w.user).unwrap_or_default();
         let seq = storage::sql(
@@ -149,13 +165,16 @@ impl Actor for Tile {
 
     /// Send the credits of ops after the `credited` mark, then move it.
     fn alarm(&mut self) -> Result<()> {
+        // The host clears the alarm before this runs. Re-arm first: the send
+        // below is an output point, so this commits before the send leaves.
+        storage::set_alarm(now_ms() + CREDIT_WATCHDOG_MS)?;
         let credited = storage::get_json::<i64>("credited")?.unwrap_or(0);
         let rows = storage::sql(
             "SELECT seq, by, n FROM ops WHERE seq > ? ORDER BY seq LIMIT ?",
             params![credited, CREDIT_BATCH],
         )?;
         let Some(last) = rows.rows.last().and_then(|r| r[0].as_i64()) else {
-            return Ok(());
+            return storage::delete_alarm();
         };
         let batch = rows
             .rows
@@ -173,9 +192,11 @@ impl Actor for Tile {
         Queue::new("CREDITS").send_batch(batch)?;
         storage::put_json("credited", &last)?;
         if rows.rows.len() as i64 == CREDIT_BATCH {
-            storage::set_alarm(now_ms())?;
+            storage::set_alarm(now_ms())
+        } else {
+            // A paint after this point sets its own alarm.
+            storage::delete_alarm()
         }
-        Ok(())
     }
 
     fn websocket_message(&mut self, ws: WebSocket, msg: Message) -> Result<()> {
@@ -191,7 +212,7 @@ impl Actor for Tile {
                     Self::reply(&ws, &ServerFrame::Snap { v: current, px: &Self::pixels()? })
                 }
             }
-            Ok(ClientFrame::Paint { cid, px }) => self.paint(&ws, cid, px),
+            Ok(ClientFrame::Paint { cid, prev, px }) => self.paint(&ws, cid, prev, px),
             Err(e) => Self::reply(&ws, &ServerFrame::Error { cid: None, message: format!("bad frame: {e}") }),
         }
     }
