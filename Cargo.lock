@@ -705,6 +705,77 @@ dependencies = [
 ]
 
 [[package]]
+name = "cytra"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "celld-ltx",
+ "chrono",
+ "clap",
+ "croner",
+ "cytra-logic",
+ "futures-util",
+ "hex",
+ "hmac",
+ "libc",
+ "local-s3",
+ "object_store",
+ "percent-encoding",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wasmtime",
+ "wasmtime-wasi",
+ "webpki-roots",
+]
+
+[[package]]
+name = "cytra-logic"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cytra-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wit-bindgen 0.64.0",
+]
+
+[[package]]
+name = "cytra-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "cytra-logic",
+ "futures-util",
+ "serde_json",
+]
+
+[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2114,77 +2185,6 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
-]
-
-[[package]]
-name = "rcell"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "bytes",
- "celld-ltx",
- "chrono",
- "clap",
- "croner",
- "futures-util",
- "hex",
- "hmac",
- "libc",
- "local-s3",
- "object_store",
- "percent-encoding",
- "rand 0.8.8",
- "rcell-logic",
- "regex",
- "reqwest",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "wasmtime",
- "wasmtime-wasi",
- "webpki-roots",
-]
-
-[[package]]
-name = "rcell-logic"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "proptest",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rcell-sdk"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "wit-bindgen 0.64.0",
-]
-
-[[package]]
-name = "rcell-sim"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "futures-util",
- "rcell-logic",
- "serde_json",
 ]
 
 [[package]]

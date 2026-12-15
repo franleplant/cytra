@@ -1,4 +1,4 @@
-//! A chat app built on rcell: rooms, unread counts, link previews and an
+//! A chat app built on cytra: rooms, unread counts, link previews and an
 //! hourly digest, with a web UI served from `public/`.
 //!
 //! Actors (cells, one writer each):
@@ -22,7 +22,7 @@ mod room;
 mod user;
 
 use protocol::*;
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 
 /// Forward `req` to `stub`, rewriting its path to `/<rest>` and keeping the
 /// query string.
@@ -145,7 +145,7 @@ impl Worker for App {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [room::Room, user::User, directory::Directory]);
+cytra_sdk::app!(worker = App, actors = [room::Room, user::User, directory::Directory]);
 
 #[cfg(test)]
 mod tests {

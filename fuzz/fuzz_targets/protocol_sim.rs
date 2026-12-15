@@ -1,11 +1,11 @@
 //! Coverage-guided schedules: the fuzzer picks the seed, the fleet shape
 //! and the fault rates of a deterministic simulation run, and every run
-//! must keep every promise (rcell-sim's invariants). A crash here is a
-//! seed that `rcell-sim --seed-start` reproduces exactly.
+//! must keep every promise (cytra-sim's invariants). A crash here is a
+//! seed that `cytra-sim --seed-start` reproduces exactly.
 #![no_main]
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use rcell_sim::{run, Config};
+use cytra_sim::{run, Config};
 
 #[derive(Arbitrary, Debug)]
 struct Input {

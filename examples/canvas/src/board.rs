@@ -4,7 +4,7 @@
 //!
 //! Calls: `credit` ([Credit] list) -> number newly counted. Route: GET /top.
 use crate::protocol::Credit;
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 
 pub struct Board;
 

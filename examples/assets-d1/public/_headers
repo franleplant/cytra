@@ -16,5 +16,5 @@
   X-Doc-Page: :page
 
 # Per-tenant hosts.
-https://:tenant.rcell.test/*
+https://:tenant.cytra.test/*
   X-Tenant: :tenant

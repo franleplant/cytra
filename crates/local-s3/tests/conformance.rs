@@ -1,5 +1,5 @@
 //! Drives local-s3 through the real `object_store` S3 client, the same client
-//! rcell and celld-ltx use, including the four conditional writes that celld's
+//! cytra and celld-ltx use, including the four conditional writes that celld's
 //! storage probe requires (create, reject-create, update, reject-stale).
 use futures_util::TryStreamExt;
 use object_store::aws::AmazonS3Builder;

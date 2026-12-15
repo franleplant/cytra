@@ -7,7 +7,7 @@
 //!
 //! Calls: `bump` (from the unread queue).
 use crate::protocol::*;
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 
 pub struct User;
 

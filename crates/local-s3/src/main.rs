@@ -1,7 +1,7 @@
 use clap::Parser;
 use std::net::SocketAddr;
 
-/// A local S3-compatible server for developing and testing rcell offline.
+/// A local S3-compatible server for developing and testing cytra offline.
 #[derive(Parser)]
 struct Args {
     /// Directory that holds the buckets.

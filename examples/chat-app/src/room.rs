@@ -8,7 +8,7 @@
 //!
 //! Calls: `preview` (from the preview queue), `digest` (from cron).
 use crate::protocol::*;
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
