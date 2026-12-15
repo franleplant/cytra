@@ -18,7 +18,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use futures_util::TryStreamExt;
-use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::path::Path;
 use object_store::{
     GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion,
@@ -64,6 +64,23 @@ pub struct BucketOptions {
     pub region: Option<String>,
 }
 
+/// The lease client's settings. The lease loop bounds each renewal by the
+/// time left on the current lease and tries again on its next tick, so the
+/// client must not retry on its own (object_store's default retries for up
+/// to 3 minutes), and one request gives up after 5 s (half the default
+/// 10 s TTL; with a shorter TTL the loop's own bound comes first).
+pub fn lease_client(b: AmazonS3Builder) -> AmazonS3Builder {
+    b.with_retry(object_store::RetryConfig {
+        max_retries: 0,
+        retry_timeout: std::time::Duration::from_secs(5),
+        ..Default::default()
+    })
+    // Through config keys: `with_client_options` would replace the options
+    // already set (such as allow_http).
+    .with_config(AmazonS3ConfigKey::Client(object_store::ClientConfigKey::Timeout), "5s")
+    .with_config(AmazonS3ConfigKey::Client(object_store::ClientConfigKey::ConnectTimeout), "1s")
+}
+
 impl Bucket {
     pub fn open(opts: &BucketOptions) -> Result<Bucket> {
         let rest = opts
@@ -86,7 +103,7 @@ impl Bucket {
             b = b.with_region("us-east-1");
         }
         let fault_store = b.clone().build().context("building S3 client")?;
-        let lease_store = b.clone().build().context("building S3 client")?;
+        let lease_store = lease_client(b.clone()).build().context("building S3 client")?;
         let store = b.build().context("building S3 client")?;
         Ok(Bucket {
             store: Arc::new(store),

@@ -175,7 +175,7 @@ impl Fleet {
         let bucket = Bucket {
             store: Arc::new(builder.clone().build().unwrap()),
             fault_store: Arc::new(builder.clone().build().unwrap()),
-            lease_store: Arc::new(builder.build().unwrap()),
+            lease_store: Arc::new(cytra::bucket::lease_client(builder).build().unwrap()),
             prefix: String::new(),
             name: "fleet".into(),
         };
