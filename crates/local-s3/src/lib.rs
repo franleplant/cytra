@@ -8,7 +8,9 @@
 //!   object exists;
 //! - conditional overwrite: `PUT` with `If-Match: <etag>` fails with 412 when
 //!   the object changed, and with 404 when it is absent (as AWS does);
-//! - read-after-write and list-after-write consistency (one process, one lock);
+//! - read-after-write and list-after-write consistency (one process: a
+//!   request on a key holds that key's lock, and the index is updated before
+//!   a write answers);
 //! - ranged reads (`Range: bytes=a-b`, `a-`, `-n`).
 //!
 //! Also: HEAD, DELETE, ListObjectsV2 (prefix, delimiter, pagination),
@@ -29,7 +31,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 /// Characters kept verbatim in on-disk file names. Everything else, `/`
 /// included, is percent-encoded, so every key maps to one flat file name and
@@ -39,12 +41,18 @@ const FILE_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(
 #[derive(Clone)]
 pub struct LocalS3 {
     root: Arc<PathBuf>,
-    // One lock serializes every mutation and makes conditional writes atomic.
-    // It guards an in-memory index of each bucket's committed objects (loaded
-    // from disk on first use), so listing and metadata never scan the disk.
-    // Reads take it too, which gives read-after-write trivially.
+    // An in-memory index of each bucket's committed objects (loaded from
+    // disk on first use), so listing and metadata never scan the disk. Held
+    // only for in-memory work, never across file IO.
     index: Arc<Mutex<HashMap<String, BTreeMap<String, Meta>>>>,
+    // Key locks (striped by key hash): every request on a key holds its
+    // stripe across the precondition check, the file IO and the index
+    // update, which makes conditional writes atomic and reads see whole
+    // objects. Requests on different keys run concurrently.
+    stripes: Arc<Vec<tokio::sync::Mutex<()>>>,
 }
+
+const STRIPES: usize = 256;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Meta {
@@ -63,7 +71,32 @@ impl LocalS3 {
         Ok(LocalS3 {
             root: Arc::new(root),
             index: Arc::new(Mutex::new(HashMap::new())),
+            stripes: Arc::new((0..STRIPES).map(|_| tokio::sync::Mutex::new(())).collect()),
         })
+    }
+
+    /// The lock of `bucket`/`key`, held across a whole request on that key.
+    async fn key_lock(&self, bucket: &str, key: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (bucket, key).hash(&mut h);
+        self.stripes[h.finish() as usize % STRIPES].lock().await
+    }
+
+    /// The committed metadata of `bucket`/`key`.
+    fn meta(&self, bucket: &str, key: &str) -> Option<Meta> {
+        let mut g = self.index.lock().unwrap();
+        bucket_index(self, &mut g, bucket).get(key).cloned()
+    }
+
+    fn index_insert(&self, bucket: &str, key: &str, meta: Meta) {
+        let mut g = self.index.lock().unwrap();
+        bucket_index(self, &mut g, bucket).insert(key.to_string(), meta);
+    }
+
+    fn index_remove(&self, bucket: &str, key: &str) {
+        let mut g = self.index.lock().unwrap();
+        bucket_index(self, &mut g, bucket).remove(key);
     }
 
     /// Create a bucket directory up front (also possible with `PUT /bucket`).
@@ -273,8 +306,8 @@ async fn handle(State(s3): State<LocalS3>, req: Request<Body>) -> Response {
             empty(StatusCode::NO_CONTENT)
         }
         Method::DELETE => {
-            let mut g = s3.index.lock().await;
-            bucket_index(&s3, &mut g, &bucket).remove(&key);
+            let _k = s3.key_lock(&bucket, &key).await;
+            s3.index_remove(&bucket, &key);
             let p = s3.object_path(&bucket, &key);
             let _ = std::fs::remove_file(meta_path(&p));
             let _ = std::fs::remove_file(&p);
@@ -298,7 +331,7 @@ fn user_meta(h: &HeaderMap) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Evaluate `If-None-Match` / `If-Match` for a write. Caller holds the lock.
+/// Evaluate `If-None-Match` / `If-Match` for a write. Caller holds the key's lock.
 fn write_precondition(h: &HeaderMap, existing: Option<&Meta>) -> Option<Response> {
     if let Some(inm) = header(h, "if-none-match") {
         if let Some(meta) = existing {
@@ -330,10 +363,9 @@ fn write_precondition(h: &HeaderMap, existing: Option<&Meta>) -> Option<Response
 }
 
 async fn put_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, body: Bytes) -> Response {
-    let mut g = s3.index.lock().await;
-    let idx = bucket_index(s3, &mut g, bucket);
+    let _k = s3.key_lock(bucket, key).await;
     let path = s3.object_path(bucket, key);
-    if let Some(resp) = write_precondition(h, idx.get(key)) {
+    if let Some(resp) = write_precondition(h, s3.meta(bucket, key).as_ref()) {
         return resp;
     }
     let meta = Meta {
@@ -346,7 +378,7 @@ async fn put_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, body: 
     if let Err(e) = write_object(&path, &body, &meta) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
-    idx.insert(key.to_string(), meta.clone());
+    s3.index_insert(bucket, key, meta.clone());
     let mut r = empty(StatusCode::OK);
     r.headers_mut().insert("etag", HeaderValue::from_str(&meta.etag).unwrap());
     r
@@ -357,20 +389,24 @@ async fn copy_object(s3: &LocalS3, bucket: &str, key: &str, src: &str, h: &Heade
     let Some((src_bucket, src_key)) = src.split_once('/') else {
         return error(StatusCode::BAD_REQUEST, "InvalidArgument", "copy source");
     };
-    let mut g = s3.index.lock().await;
-    let src_path = s3.object_path(src_bucket, src_key);
-    let Some(src_meta) = bucket_index(s3, &mut g, src_bucket).get(src_key).cloned() else {
-        return error(StatusCode::NOT_FOUND, "NoSuchKey", src_key);
+    // The source as one committed version (under its lock), then the
+    // destination under its own: never two key locks at once.
+    let (src_meta, data) = {
+        let _k = s3.key_lock(src_bucket, src_key).await;
+        let src_path = s3.object_path(src_bucket, src_key);
+        let Some(src_meta) = s3.meta(src_bucket, src_key) else {
+            return error(StatusCode::NOT_FOUND, "NoSuchKey", src_key);
+        };
+        match std::fs::read(&src_path) {
+            Ok(d) => (src_meta, d),
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
+        }
     };
-    let idx = bucket_index(s3, &mut g, bucket);
+    let _k = s3.key_lock(bucket, key).await;
     let dst = s3.object_path(bucket, key);
-    if let Some(resp) = write_precondition(h, idx.get(key)) {
+    if let Some(resp) = write_precondition(h, s3.meta(bucket, key).as_ref()) {
         return resp;
     }
-    let data = match std::fs::read(&src_path) {
-        Ok(d) => d,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string()),
-    };
     let meta = Meta {
         last_modified: now_millis(),
         ..src_meta
@@ -378,7 +414,7 @@ async fn copy_object(s3: &LocalS3, bucket: &str, key: &str, src: &str, h: &Heade
     if let Err(e) = write_object(&dst, &data, &meta) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
-    idx.insert(key.to_string(), meta.clone());
+    s3.index_insert(bucket, key, meta.clone());
     xml(
         StatusCode::OK,
         format!(
@@ -404,9 +440,9 @@ fn parse_range(spec: &str, size: u64) -> Option<(u64, u64)> {
 }
 
 async fn get_object(s3: &LocalS3, bucket: &str, key: &str, h: &HeaderMap, head: bool) -> Response {
-    let mut g = s3.index.lock().await;
+    let _k = s3.key_lock(bucket, key).await;
     let path = s3.object_path(bucket, key);
-    let Some(meta) = bucket_index(s3, &mut g, bucket).get(key).cloned() else {
+    let Some(meta) = s3.meta(bucket, key) else {
         return if head { empty(StatusCode::NOT_FOUND) } else { error(StatusCode::NOT_FOUND, "NoSuchKey", key) };
     };
     if let Some(im) = header(h, "if-match") {
@@ -474,7 +510,7 @@ fn all_keys_from_disk(s3: &LocalS3, bucket: &str) -> Vec<(String, Meta)> {
 }
 
 async fn list_objects(s3: &LocalS3, bucket: &str, q: &BTreeMap<String, String>) -> Response {
-    let mut g = s3.index.lock().await;
+    let mut g = s3.index.lock().unwrap();
     let idx = bucket_index(s3, &mut g, bucket);
     let prefix = q.get("prefix").cloned().unwrap_or_default();
     let delimiter = q.get("delimiter").cloned().filter(|d| !d.is_empty());
@@ -589,11 +625,10 @@ fn xml_texts(body: &[u8], tag: &str) -> Vec<String> {
 }
 
 async fn delete_objects(s3: &LocalS3, bucket: &str, body: &[u8]) -> Response {
-    let mut g = s3.index.lock().await;
-    let idx = bucket_index(s3, &mut g, bucket);
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<DeleteResult>");
     for key in xml_texts(body, "Key") {
-        idx.remove(&key);
+        let _k = s3.key_lock(bucket, &key).await;
+        s3.index_remove(bucket, &key);
         let p = s3.object_path(bucket, &key);
         let _ = std::fs::remove_file(meta_path(&p));
         let _ = std::fs::remove_file(&p);
@@ -672,10 +707,9 @@ async fn complete_multipart(
             Err(_) => return error(StatusCode::BAD_REQUEST, "InvalidPart", &n.to_string()),
         }
     }
-    let mut g = s3.index.lock().await;
-    let idx = bucket_index(s3, &mut g, bucket);
+    let _k = s3.key_lock(bucket, key).await;
     let path = s3.object_path(bucket, key);
-    if let Some(resp) = write_precondition(h, idx.get(key)) {
+    if let Some(resp) = write_precondition(h, s3.meta(bucket, key).as_ref()) {
         return resp;
     }
     let meta = Meta {
@@ -688,7 +722,7 @@ async fn complete_multipart(
     if let Err(e) = write_object(&path, &data, &meta) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string());
     }
-    idx.insert(key.to_string(), meta.clone());
+    s3.index_insert(bucket, key, meta.clone());
     let _ = std::fs::remove_dir_all(&dir);
     debug_assert_eq!(info.key, key);
     xml(
