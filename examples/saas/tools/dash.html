@@ -106,7 +106,7 @@
     <div class="caption" id="caption"></div>
     <div class="legend" id="legend"></div>
     <div class="grid" id="gridbox"><canvas id="grid"></canvas></div>
-    <div class="disclose">3 cytra processes + local S3 on one machine · 3 s leases · real SIGKILL · mock payment provider fails 30% of charges and drops 5% of responses after charging</div>
+    <div class="disclose">3 cytra processes + local S3 on one machine · 3 s leases · real SIGKILL · the mock provider drops 15% of charge requests in transit, fails 8%, declines 7% and loses 5% of answers after charging</div>
   </section>
   <aside>
     <div class="nodes" id="nodes"></div>
@@ -124,7 +124,7 @@
     </div>
     <div class="card metrics">
       <div class="metric" id="dbl-box"><div class="v" id="dbl">0</div><div class="k">invoices charged twice (provider ledger, live)</div></div>
-      <div class="metric"><div class="v" id="reqs">0</div><div class="k">charge requests · 500s · lost responses</div></div>
+      <div class="metric"><div class="v" id="reqs">0</div><div class="k">charge requests · refused or dropped · answers lost</div></div>
       <div class="metric" id="mail-box"><div class="v" id="mail">0</div><div class="k">welcome emails delivered · repeats deduplicated</div></div>
       <div class="metric"><div class="v" id="usage">0</div><div class="k">invoices paid</div></div>
     </div>
@@ -135,14 +135,14 @@
 const NODE = { a: "#5b8cff", b: "#f5b83d", c: "#c38bff" };
 const STAGES = [
   ["queued", "not signed up", "#130c24"],
-  ["signup", "signing up", "#4a4f6a"],
-  ["trial", "trial", "#2f6fd6"],
-  ["awaiting_card", "waiting for a card", "#d9a62a"],
-  ["charging", "charging", "#9a5cff"],
-  ["retrying", "retrying a charge", "#ff7a1a"],
-  ["active", "active", "#1fbf7f"],
-  ["suspended", "suspended (no card)", "#5c1a2c"],
-  ["past_due", "past due", "#ff3355"],
+  ["signup", "signing up", "#6b7290"],
+  ["trial", "trial", "#2b7bff"],
+  ["awaiting_card", "waiting for a card", "#ffd23f"],
+  ["charging", "charging", "#c04dff"],
+  ["retrying", "new attempt after a refusal", "#ff6a00"],
+  ["active", "active", "#17c27a"],
+  ["suspended", "suspended (no card)", "#3d1222"],
+  ["past_due", "past due", "#ff2e63"],
 ];
 const COLOR = Object.fromEntries(STAGES.map(([k, , c]) => [k, c]));
 const $ = (id) => document.getElementById(id);
@@ -197,6 +197,7 @@ function frame(now) {
   ctx.clearRect(0, 0, W, H);
   const s = size - gap, r = Math.max(3, s * 0.14);
   const cycles = state.config.cycles;
+  const held = Object.fromEntries((state.held ?? []).map((h) => [h.tenant, h]));
   ids.forEach((id, i) => {
     const t = state.tenants[id];
     const x = ox + (i % cols) * size + gap / 2, y = oy + Math.floor(i / cols) * size + gap / 2;
@@ -237,6 +238,19 @@ function frame(now) {
       for (let q = -s; q < s * 2; q += s * 0.35) { ctx.beginPath(); ctx.moveTo(x + q + off, y); ctx.lineTo(x + q + off - s, y + s); ctx.stroke(); }
       ctx.restore();
     }
+    // A charge the provider made while its node was killed: gold until a
+    // live node retried its key, then green.
+    const h = held[id];
+    if (h) {
+      const p = h.retriedAt ? 1 : 0.55 + 0.45 * Math.sin(now / 120);
+      ctx.lineWidth = Math.max(3, s * 0.11);
+      ctx.strokeStyle = h.retriedAt ? "#7dffb2" : `rgba(255,214,64,${p})`;
+      roundRect(x - 1, y - 1, s + 2, s + 2, r + 1); ctx.stroke();
+      ctx.fillStyle = "#07040f"; ctx.font = `900 ${Math.round(s * 0.36)}px ui-sans-serif, system-ui`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(h.retriedAt ? "↻" : "$", x + s / 2, y + s / 2 + 1);
+      ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    }
     // Paid cycles: one pip each.
     const pip = Math.max(2.5, s * 0.075), pg = pip * 2.9;
     for (let c = 0; c < cycles; c++) {
@@ -264,17 +278,18 @@ function frame(now) {
   });
   // A kill: flash the grid and stamp the command over it.
   const f = state.failover, since = f ? Date.now() - f.at : Infinity;
-  if (since < 2500) {
-    const al = 1 - since / 2500;
-    ctx.fillStyle = `rgba(255,30,70,${0.35 * al})`; ctx.fillRect(0, 0, W, H);
-    const fs = Math.min(W / 8, 90);
+  if (since < 3000) {
+    // A red frame and a dark band for the command; the tiles keep their colours.
+    const al = 1 - since / 3000;
+    ctx.lineWidth = 14; ctx.strokeStyle = `rgba(255,40,80,${al})`; ctx.strokeRect(7, 7, W - 14, H - 14);
+    const fs = Math.min(W / 9, 84);
+    ctx.fillStyle = `rgba(7,4,15,${0.82 * al})`; ctx.fillRect(0, H / 2 - fs * 1.05, W, f.key ? fs * 2.1 : fs * 1.5);
     ctx.font = `900 ${fs}px ui-sans-serif, system-ui`; ctx.textAlign = "center";
-    ctx.lineWidth = fs / 8; ctx.strokeStyle = `rgba(7,4,15,${al})`; ctx.fillStyle = `rgba(255,255,255,${al})`;
-    ctx.strokeText(`kill -9 node ${f.node}`, W / 2, H / 2); ctx.fillText(`kill -9 node ${f.node}`, W / 2, H / 2);
-    if (f.charging?.length) {
-      ctx.font = `800 ${fs * 0.42}px ui-sans-serif, system-ui`;
-      const sub = `${f.charging.length} charge${f.charging.length > 1 ? "s" : ""} in flight`;
-      ctx.lineWidth = fs / 14; ctx.strokeText(sub, W / 2, H / 2 + fs * 0.75); ctx.fillText(sub, W / 2, H / 2 + fs * 0.75);
+    ctx.fillStyle = `rgba(255,77,109,${al})`;
+    ctx.fillText(`kill -9 node ${f.node}`, W / 2, H / 2);
+    if (f.key) {
+      ctx.font = `800 ${fs * 0.4}px ui-sans-serif, system-ui`; ctx.fillStyle = `rgba(255,214,64,${al})`;
+      ctx.fillText(`while it waited for a charge the provider had made (${f.tenant})`, W / 2, H / 2 + fs * 0.7);
     }
     ctx.textAlign = "left";
   }
@@ -287,10 +302,11 @@ function caption() {
   const signed = state.order.length - (st.queued ?? 0);
   if (v?.running) return "Bots stopped. Every workflow finishes; then the tenants are checked against the provider's and the email service's ledgers.";
   if (v) return v.ok ? "Verified against the provider's and the email service's ledgers." : "Verification failed.";
-  if (f && !f.done) return `kill -9 node ${f.node}${f.charging?.length ? `, mid-charge for ${f.charging.length}` : ""}: ${f.tenants.length} workflows lost their node. They resume on the others.`;
-  if (f?.done && Date.now() - f.done < 7000) return `${((f.done - f.at) / 1000).toFixed(1)} s later they run on live nodes. Charges retry under the same idempotency key, so none is repeated.`;
+  if (f && !f.done && f.key) return `kill -9 node ${f.node} as it waited for ${f.tenant}'s charge. The provider made it; the workflow resumes on another node and retries the same key.`;
+  if (f && !f.done) return `kill -9 node ${f.node}: its workflows resume on the other nodes.`;
+  if (f?.done && Date.now() - f.done < 8000) { const x = state.failoverLog.at(-1); return `${x.s.toFixed(1)} s later node ${x.by} retried ${x.tenant}'s charge: the provider answered from its record. One charge, not two.`; }
   if (state.signups && signed < state.order.length) return `Signup storm: ${signed} of ${state.order.length} tenants. Each signup starts a billing workflow: provision, welcome email, trial, wait for a card.`;
-  if ((st.charging ?? 0) + (st.retrying ?? 0) > 0) return "The provider fails 30% of charges and drops some responses after charging. Steps retry; the ledger keeps one charge per invoice.";
+  if ((st.charging ?? 0) + (st.retrying ?? 0) > 0) return "The provider drops, declines and fails charges and loses some answers. A lost answer is retried with the same key; a refusal is final, and the next attempt uses a new key.";
   if (signed === 0) return "A subscription SaaS on 3 nodes. Each tile is a tenant; its billing runs as a durable workflow.";
   return "Renewals every 10 s: meter usage, charge, repeat.";
 }
@@ -298,7 +314,8 @@ function caption() {
 function render() {
   const t = state.totals, l = state.ledger ?? {}, au = state.audit ?? {};
   const owned = {};
-  for (const x of Object.values(state.tenants)) if (x.owner && x.resident) owned[x.owner] = (owned[x.owner] ?? 0) + 1;
+  // Workflows by the node that last ran them (they stay owned while asleep).
+  for (const x of Object.values(state.tenants)) if (x.owner) owned[x.owner] = (owned[x.owner] ?? 0) + 1;
   const killedNow = new Set(Object.entries(state.nodes).filter(([, n]) => n.killed).map(([id]) => id));
   const fresh = [...killedNow].filter((id) => !lastKilled.has(id));
   if (fresh.length) { document.body.classList.add("hit"); setTimeout(() => document.body.classList.remove("hit"), 600); }
@@ -307,7 +324,7 @@ function render() {
     <div class="node ${n.up ? "" : "down"} ${fresh.includes(id) ? "fresh" : ""}">
       <div class="sw" style="background:${NODE[id]}">${id}</div>
       <div><div>node ${id}</div><div class="meta">${n.up ? "up" : n.killed ? "KILLED" : n.started ? "starting…" : "unreachable"}</div></div>
-      <div class="owned">${n.up ? owned[id] ?? 0 : 0}<small>workflows</small></div>
+      <div class="owned">${owned[id] ?? 0}<small>workflows</small></div>
     </div>`).join("");
   const st = t.stages ?? {};
   $("legend").innerHTML = STAGES.filter(([k]) => k !== "queued" || st.queued).map(([k, label, c]) =>
@@ -316,16 +333,19 @@ function render() {
   const eq = l.total === t.collected;
   for (const [v, k] of [["mrr", null], ["mrr2", null]]) $(v).textContent = money(t.mrr);
   $("coll").textContent = money(t.collected); $("coll2").textContent = money(t.collected);
-  const ck = `collected, per the app · provider ledger ${money(l.total)}${eq ? " ✓" : ""}`;
+  const ck = `collected · ledger ${money(l.total)}${eq ? " ✓" : ""}`;
   $("collk").textContent = ck; $("coll2k").textContent = ck;
   $("coll").className = $("coll2").className = "v " + (eq ? "good" : "");
-  $("retr").textContent = (t.retries ?? 0).toLocaleString(); $("retr2").textContent = (t.retries ?? 0).toLocaleString();
-  const rk = `charge retries · ${au.doubleCharges ?? 0} double charges`;
-  $("retrk").textContent = rk; $("retr2k").textContent = rk;
-  $("retr").className = $("retr2").className = "v " + (au.doubleCharges ? "bad" : t.retries ? "warn" : "");
+  $("retr").textContent = `${l.replayed ?? 0}`;
+  $("retrk").textContent = `charge retries answered from the provider's record · ${au.doubleCharges ?? 0} double charges`;
+  $("retr").className = "v " + (au.doubleCharges ? "bad" : "warn");
+  const heldN = (state.held ?? []).length;
+  $("retr2").textContent = `${state.replayedAfterKill ?? 0}/${heldN}`;
+  $("retr2k").textContent = "charges held at a kill, retried by a live node";
+  $("retr2").className = "v " + (heldN && state.replayedAfterKill === heldN ? "good" : heldN ? "warn" : "");
   $("dbl").textContent = au.doubleCharges ?? 0;
   $("dbl-box").className = `metric ${au.doubleCharges ? "bad" : "good"}`;
-  $("reqs").textContent = `${l.requests ?? 0} · ${l.failed ?? 0} · ${l.lost ?? 0}`;
+  $("reqs").textContent = `${l.requests ?? 0} · ${(l.dropped ?? 0) + (l.failed ?? 0) + (l.declined ?? 0)} · ${l.lost ?? 0}`;
   $("mail").textContent = `${l.emails ?? 0} · ${l.emailReplayed ?? 0}`;
   $("mail-box").className = `metric ${au.duplicateEmails ? "bad" : "good"}`;
   $("usage").textContent = (t.paidInvoices ?? 0).toLocaleString();
@@ -334,17 +354,17 @@ function render() {
   for (const [box, v, k] of [["clock", "clockv", "clockk"], ["clock2", "clock2v", "clock2k"]]) {
     const big = box === "clock2" ? " big" : "";
     if (!f) { $(box).className = `card clock${big}${box === "clock2" ? " stageonly" : ""}`; continue; }
-    if (!f.done) {
+    const log = state.failoverLog ?? [];
+    if (!f.done && f.key) {
       $(box).className = `card clock run${big}${box === "clock2" ? " stageonly" : ""}`;
       $(v).textContent = `${((Date.now() - f.at) / 1000).toFixed(1)} s`;
       $(v).style.fontSize = "";
-      $(k).textContent = `${f.left ?? f.tenants.length} of node ${f.node}'s ${f.tenants.length} workflows waiting for a live node`;
-    } else {
+      $(k).textContent = `since kill -9 ${f.node}; ${f.tenant}'s charge not yet retried by a live node`;
+    } else if (log.length) {
       $(box).className = `card clock done${big}${box === "clock2" ? " stageonly" : ""}`;
-      const log = state.failoverLog ?? [];
       $(v).textContent = log.map((x) => `${x.s.toFixed(1)} s`).join(" · ");
       $(v).style.fontSize = log.length > 1 ? (box === "clock2" ? "38px" : "26px") : "";
-      $(k).textContent = log.map((x) => `${x.tenants} workflows of ${x.node}`).join(" · ") + " back on live nodes";
+      $(k).textContent = "from kill -9 to the held charge retried by a live node (" + log.map((x) => `${x.node} → ${x.by}`).join(", ") + ")";
     }
   }
 

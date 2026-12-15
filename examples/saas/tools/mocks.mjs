@@ -2,19 +2,37 @@
 // service, run by the harness, outside the fleet. Each keeps its own ledger,
 // which is the ground truth `verify` checks the application against.
 //
-// Both honour an `Idempotency-Key` header the way payment APIs do: the first
-// request that gets past the failure injection is executed and its result
-// stored under the key; a later request with the same key and the same body
-// gets the stored result back (`idempotent-replayed: true`) without being
-// executed again, and one with a different body is refused (409).
+// Both follow the idempotency contract of real payment APIs:
 //
-// Failure injection, per request, before anything is executed:
-//   fail   answer 500 and execute nothing
-// and after the request is executed and recorded:
-//   lost   wait, then drop the connection: the caller never learns it worked
-//   slow   wait 2.5 s, then answer
+// - A request that reaches the service is executed once per
+//   `Idempotency-Key`, and its result is recorded under the key, whatever it
+//   was: a success, a decline (402), or a processing error (500). Repeating
+//   the key with the same body returns the recorded result
+//   (`idempotent-replayed: true`) without executing again; repeating it with
+//   a different body is refused (409, not recorded).
+// - A request that never reaches it (here: the connection is dropped before
+//   anything is executed) leaves no record, so repeating the key executes it.
+// - `GET <route>?key=K` returns the record for K (404: never executed).
+//
+// The provider guarantees one execution per key, not one charge per invoice:
+// a client that sends a new key for an invoice can be charged again. The
+// application must only move to a new key after a definite refusal.
+//
+// Injected faults, per request:
+//   drop     transport fault: the connection is closed, nothing is executed or recorded
+//   fail     processed error: 500, recorded under the key
+//   decline  (payments) a declined card: 402, recorded under the key
+//   lost     executed and recorded, then the connection is closed before the answer
+//   slow     executed, answered after 2.5 s
+//   down     (set through /config or by the harness) an outage: every connection is closed
+//
+// For the demo's kill: `armKill(pid)` makes the next charge sent by that
+// process (found from the connection's source port) succeed and hold its
+// answer; the promise resolves with the key, the harness kills the process,
+// and later requests for that key are logged with the process that sent them.
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -29,12 +47,21 @@ function json(res, status, value, headers = {}) {
   res.end(JSON.stringify(value));
 }
 
-// One idempotent service. `execute(parsed, key)` performs the request and
-// returns the stored result; it runs once per key.
-function service({ name, port, rates, latency, route, execute, validate }) {
-  const results = new Map(); // key -> { hash, result }
-  const stats = { requests: 0, failed: 0, lost: 0, slow: 0, replayed: 0, conflicts: 0, executed: 0, invalid: 0 };
-  const byKey = new Map(); // key -> requests seen
+/// The process that holds the client end of a connection to us.
+function pidOf(remotePort) {
+  return new Promise((ok) =>
+    execFile("lsof", ["-nP", `-iTCP:${remotePort}`, "-sTCP:ESTABLISHED", "-Fp"], (e, out) => {
+      const pids = String(out ?? "").split("\n").filter((l) => l.startsWith("p")).map((l) => Number(l.slice(1)));
+      ok(pids.find((p) => p !== process.pid) ?? null);
+    }),
+  );
+}
+
+function service({ name, port, rates, latency, route, execute, validate, declines }) {
+  const records = new Map(); // key -> { hash, http, body, requests: [...] }
+  const stats = { outage: 0, lookups: 0, requests: 0, dropped: 0, failed: 0, declined: 0, lost: 0, slow: 0, replayed: 0, conflicts: 0, executed: 0, invalid: 0 };
+  let armed = null; // { pid, resolve }
+  const watched = new Map(); // key -> { pid, at }: charges held while their sender was killed
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
     if (req.method === "POST" && url.pathname === "/config") {
@@ -42,9 +69,20 @@ function service({ name, port, rates, latency, route, execute, validate }) {
       return json(res, 200, rates);
     }
     if (req.method === "GET" && url.pathname === "/ledger") return json(res, 200, ledger());
+    // An outage: every connection is closed before anything is executed.
+    if (rates.down && url.pathname === route) {
+      stats.outage++;
+      return req.socket.destroy();
+    }
+    if (req.method === "GET" && url.pathname === route) {
+      stats.lookups++;
+      const r = records.get(url.searchParams.get("key"));
+      return r ? json(res, 200, r.body) : json(res, 404, { error: "no such key" });
+    }
     if (req.method !== "POST" || url.pathname !== route) return json(res, 404, { error: "not found" });
     const raw = await body(req);
     const key = req.headers["idempotency-key"];
+    const remotePort = req.socket.remotePort;
     stats.requests++;
     if (!key) {
       stats.invalid++;
@@ -53,61 +91,101 @@ function service({ name, port, rates, latency, route, execute, validate }) {
     let parsed;
     try {
       parsed = JSON.parse(raw);
-      validate?.(parsed);
+      validate(parsed);
     } catch (e) {
       stats.invalid++;
       return json(res, 400, { error: String(e.message ?? e) });
     }
-    byKey.set(key, (byKey.get(key) ?? 0) + 1);
     await sleep(latency[0] + Math.random() * (latency[1] - latency[0]));
-    // From here to the record, nothing awaits: check-and-execute is atomic.
     const hash = createHash("sha256").update(JSON.stringify(parsed)).digest("hex");
-    const had = results.get(key);
+    // While a kill is armed, find who sent this. Every await is above this
+    // point: from the record lookup to the record, nothing yields.
+    const senderPid = armed && !records.has(key) ? await pidOf(remotePort) : null;
+    const had = records.get(key);
     if (had) {
       if (had.hash !== hash) {
         stats.conflicts++;
         return json(res, 409, { error: `${name}: idempotency key ${key} was used with a different request` });
       }
       stats.replayed++;
-      return json(res, 200, had.result, { "idempotent-replayed": "true" });
+      const entry = { at: Date.now(), replay: true, pid: null };
+      had.requests.push(entry);
+      if (watched.has(key)) entry.pid = await pidOf(remotePort);
+      return json(res, had.http, had.body, { "idempotent-replayed": "true" });
     }
-    if (Math.random() < rates.fail) {
+    // A charge from the process the harness is about to kill: execute it,
+    // record it, and hold the answer; the process dies holding the request.
+    const arm = armed;
+    if (arm && senderPid === arm.pid) {
+      const result = execute(parsed, key);
+      records.set(key, { hash, http: 200, body: result, requests: [{ at: Date.now(), replay: false, pid: arm.pid, held: true }] });
+      stats.executed++;
+      watched.set(key, { pid: arm.pid, at: Date.now() });
+      const { resolve } = arm;
+      armed = null;
+      resolve({ key, record: result });
+      await new Promise((r) => res.socket.once("close", r));
+      return;
+    }
+    const roll = Math.random();
+    let t = rates.drop;
+    if (roll < t) {
+      stats.dropped++;
+      return res.socket.destroy();
+    }
+    const first = { at: Date.now(), replay: false, pid: null };
+    if (roll < (t += rates.fail)) {
       stats.failed++;
-      return json(res, 500, { error: `${name}: injected failure, nothing executed` });
+      const rec = { status: "failed", error: `${name}: processing error`, key };
+      records.set(key, { hash, http: 500, body: rec, requests: [first] });
+      return json(res, 500, rec);
+    }
+    if (declines && roll < (t += rates.decline)) {
+      stats.declined++;
+      const rec = { status: "declined", error: "card_declined", key };
+      records.set(key, { hash, http: 402, body: rec, requests: [first] });
+      return json(res, 402, rec);
     }
     const result = execute(parsed, key);
-    results.set(key, { hash, result });
+    records.set(key, { hash, http: 200, body: result, requests: [first] });
     stats.executed++;
-    const roll = Math.random();
-    if (roll < rates.lost) {
+    if (roll < (t += rates.lost)) {
       stats.lost++;
       await sleep(1500);
       return res.socket.destroy();
     }
-    if (roll < rates.lost + rates.slow) {
+    if (roll < (t += rates.slow)) {
       stats.slow++;
       await sleep(2500);
     }
     return json(res, 200, result);
   });
-  const ledger = () => ({ stats: { ...stats }, rates: { ...rates }, keys: Object.fromEntries(byKey), records: [...results.values()].map((r) => r.result) });
+  const ledger = () => ({
+    stats: { ...stats },
+    rates: { ...rates },
+    records: [...records.entries()].map(([key, r]) => ({ key, http: r.http, ...r.body, requests: r.requests })),
+    watched: Object.fromEntries(watched),
+  });
+  const armKill = (pid) => new Promise((resolve) => (armed = { pid, resolve }));
+  const disarm = () => (armed = null);
   server.listen(port, "127.0.0.1");
-  return { server, stats, rates, results, byKey, ledger, url: `http://127.0.0.1:${port}` };
+  return { server, stats, rates, records, watched, ledger, armKill, disarm, url: `http://127.0.0.1:${port}` };
 }
 
 /// The payment provider: `POST /v1/charges` {customer, amount, currency,
-/// payment_method, cycle, description} charges the card once per key.
-export function paymentProvider({ port, fail = 0.3, lost = 0.05, slow = 0.05 }) {
+/// payment_method, invoice, cycle, description}.
+export function paymentProvider({ port, drop = 0.15, fail = 0.08, decline = 0.07, lost = 0.05, slow = 0.03 }) {
   let seq = 0;
   return service({
     name: "payments",
     port,
-    rates: { fail, lost, slow },
+    rates: { drop, fail, decline, lost, slow },
+    declines: true,
     latency: [80, 400],
     route: "/v1/charges",
     validate: (b) => {
-      if (!b.customer || !Number.isInteger(b.amount) || b.amount <= 0 || !b.payment_method || !Number.isInteger(b.cycle))
-        throw new Error("customer, amount (cents), payment_method and cycle are required");
+      if (!b.customer || !Number.isInteger(b.amount) || b.amount <= 0 || !b.payment_method || !b.invoice)
+        throw new Error("customer, amount (cents), payment_method and invoice are required");
     },
     execute: (b, key) => ({
       id: `ch_${String(++seq).padStart(6, "0")}`,
@@ -115,6 +193,7 @@ export function paymentProvider({ port, fail = 0.3, lost = 0.05, slow = 0.05 }) 
       status: "succeeded",
       key,
       customer: b.customer,
+      invoice: b.invoice,
       cycle: b.cycle,
       amount: b.amount,
       currency: b.currency,
@@ -124,19 +203,20 @@ export function paymentProvider({ port, fail = 0.3, lost = 0.05, slow = 0.05 }) 
   });
 }
 
-/// The email service: `POST /v1/send` {to, template, tenant} delivers one
-/// message per key.
-export function emailService({ port, fail = 0.1, lost = 0.05, slow = 0.02 }) {
+/// The email service: `POST /v1/send` {to, template, tenant}; `GET
+/// /v1/send?key=` returns a key's record.
+export function emailService({ port, drop = 0.08, fail = 0.05, lost = 0.05, slow = 0.02 }) {
   let seq = 0;
   return service({
     name: "email",
     port,
-    rates: { fail, lost, slow },
+    rates: { drop, fail, decline: 0, lost, slow },
+    declines: false,
     latency: [30, 200],
     route: "/v1/send",
     validate: (b) => {
       if (!b.to || !b.template || !b.tenant) throw new Error("to, template and tenant are required");
     },
-    execute: (b, key) => ({ id: `msg_${String(++seq).padStart(6, "0")}`, key, to: b.to, template: b.template, tenant: b.tenant, at: Date.now() }),
+    execute: (b, key) => ({ id: `msg_${String(++seq).padStart(6, "0")}`, status: "delivered", key, to: b.to, template: b.template, tenant: b.tenant, at: Date.now() }),
   });
 }

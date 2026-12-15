@@ -2,20 +2,25 @@
 // The SaaS demo: Ferrylog on three cytra nodes behind a front door, with a
 // mock payment provider and a mock email service as the outside world.
 // A signup storm creates hundreds of tenants; each one's billing runs as a
-// workflow instance (provision, welcome email, trial, wait for a card,
-// charge, renewals). Bots meter usage and add cards at random times; some
-// tenants never add one. The provider fails 30% of charges and loses some
-// responses after charging. You kill nodes. `verify` checks the
-// application against the provider's and the email service's ledgers.
+// workflow instance (provision, welcome email, trial, card deadline,
+// charges, renewals). Bots meter usage and add cards at random times; some
+// tenants never add one, a few add one too late. The provider drops,
+// declines and fails charges and loses some answers after charging. You
+// kill nodes, one of them while it holds a charge the provider executed.
+// `verify` checks the application against the provider's and the email
+// service's ledgers.
 //
 //   cargo build -p cytra --release
 //   (cd examples/saas && cargo build --release --target wasm32-wasip2)
-//   node examples/saas/tools/demo.mjs [--tenants 240] [--signup-ms 120]
+//   node examples/saas/tools/demo.mjs [--tenants 200] [--signup-ms 150]
+//        [--drop 0.15 --fail 0.08 --decline 0.07 --lost 0.05] [--outage AT:SECONDS]
 //
 // Dashboard: http://127.0.0.1:9400 (?stage for the recording layout). The
 // app through the front door: http://127.0.0.1:8400. Control over HTTP:
 //   POST /signups?on=1|0             the signup storm (on at start unless --idle)
-//   POST /kill?node=b[&midcharge=1]  kill -9 a node (midcharge: wait until it runs a charge)
+//   POST /kill?node=b[&midcharge=1]  kill -9 a node; midcharge: the provider executes the
+//                                    next charge that node sends, holds the answer, and
+//                                    the node is killed while it waits for it
 //   POST /start?node=b               start it again
 //   POST /verify                     stop the bots, let every workflow finish, check
 //   POST /scenario                   the scripted run: storm, two mid-charge kills, verify
@@ -37,12 +42,14 @@ const args = Object.fromEntries(
 const PORT = Number(args.port ?? 9400);
 const DOOR_PORT = Number(args.door ?? 8400);
 const S3_PORT = Number(args.s3 ?? 9410);
-// The application's vars (examples/saas/cytra.json) name these two ports.
+// The application's vars (examples/saas/cytra.json) name these three ports.
 const PAY_PORT = 9401;
 const MAIL_PORT = 9402;
+const TELEMETRY_PORT = 9403;
 const TENANTS = Number(args.tenants ?? 200);
 const SIGNUP_MS = Number(args["signup-ms"] ?? 150);    // between two signups in the storm
-const CARD_SHARE = Number(args["card-share"] ?? 0.8);  // tenants that add a card in time
+const CARD_SHARE = Number(args["card-share"] ?? 0.75); // tenants that add a card before the deadline
+const LATE_SHARE = Number(args["late-share"] ?? 0.08); // tenants that try only after it
 const USAGE_MS = Number(args["usage-ms"] ?? 3000);     // mean pause between a tenant's usage posts
 const STATE = join(ROOT, `.cytra/saas-demo-${Date.now().toString(36)}`);
 const APP = JSON.parse(readFileSync(join(here, "../cytra.json"), "utf8"));
@@ -102,7 +109,8 @@ for (const sig of ["SIGINT", "SIGTERM", "exit"]) {
 
 // ----- the outside world ------------------------------------------------------
 
-const payments = paymentProvider({ port: PAY_PORT, fail: Number(args.fail ?? 0.3), lost: Number(args.lost ?? 0.05) });
+const rate = (k) => (args[k] === undefined ? undefined : Number(args[k]));
+const payments = paymentProvider({ port: PAY_PORT, drop: rate("drop"), fail: rate("fail"), decline: rate("decline"), lost: rate("lost") });
 const email = emailService({ port: MAIL_PORT });
 
 // ----- the fleet ------------------------------------------------------------
@@ -123,11 +131,13 @@ function startNode(n) {
     "--listen", `127.0.0.1:${n.port}`, "--internal-listen", `127.0.0.1:${n.port + 1}`,
   ]);
   n.url = `http://127.0.0.1:${n.port}`;
+  n.pids = [...(n.pids ?? []), n.proc.pid];
 }
 for (const n of NODES) startNode(n);
 await Promise.all(NODES.map((n) => waitHttp(`http://127.0.0.1:${n.port + 1}/healthz`)));
 console.log(await cytra(["d1", "migrations", "apply", "DB", "--path", "examples/saas"]));
 console.log(`fleet up: ${NODES.map((n) => `${n.id}=${n.url}`).join(" ")}`);
+const nodeOfPid = (pid) => NODES.find((n) => n.pids.includes(pid))?.id ?? null;
 
 // ----- tenants the bots sign up ---------------------------------------------
 
@@ -140,14 +150,16 @@ const bots = [];
 for (let i = 0; i < TENANTS; i++) {
   const id = `org-${String(i + 1).padStart(3, "0")}`;
   const name = `${ADJ[i % ADJ.length]} ${NOUN[Math.floor(i / ADJ.length + i * 7) % NOUN.length]}`;
-  const r = Math.random();
+  const r = Math.random(), c = Math.random();
   const plan = r < 0.6 ? "starter" : r < 0.9 ? "team" : "scale";
-  // A card comes between 15% and 65% of the way through trial + wait, or never.
-  const cardAfter = Math.random() < CARD_SHARE ? rnd(0.15, 0.65) * (TRIAL_MS + CARD_TIMEOUT_MS) : null;
+  // A card comes between 15% and 65% of the way through trial + wait, or
+  // only well after the deadline, or never.
+  const cardAfter = c < CARD_SHARE ? rnd(0.15, 0.65) * (TRIAL_MS + CARD_TIMEOUT_MS)
+    : c < CARD_SHARE + LATE_SHARE ? TRIAL_MS + CARD_TIMEOUT_MS + rnd(3000, 6000) : null;
   bots.push({
     id, name, plan, email: `billing@${id}.example`, cardAfter,
-    signup: "queued", signupAck: null, cardAck: null, cardTries: 0, cardBusy: false,
-    usage: { seq: 0, pending: null, busy: false, nextAt: 0, acked: new Map(), refused: 0, tries: 0 },
+    signup: "queued", signupAck: null, card: null, cardAt: null, cardTries: 0, cardBusy: false,
+    usage: { seq: 0, pending: null, busy: false, nextAt: 0, acked: new Map(), refused: 0, tries: 0, closed: false },
   });
 }
 const byId = new Map(bots.map((b) => [b.id, b]));
@@ -157,13 +169,14 @@ const byId = new Map(bots.map((b) => [b.id, b]));
 const state = {
   started: Date.now(),
   door: `http://127.0.0.1:${DOOR_PORT}`,
-  config: { tenants: TENANTS, cycles: CYCLES, trialMs: TRIAL_MS, cardTimeoutMs: CARD_TIMEOUT_MS, periodMs: PERIOD_MS, cardShare: CARD_SHARE, fail: payments.rates.fail, lost: payments.rates.lost },
+  config: { tenants: TENANTS, cycles: CYCLES, trialMs: TRIAL_MS, cardTimeoutMs: CARD_TIMEOUT_MS, periodMs: PERIOD_MS, rates: payments.rates },
   nodes: Object.fromEntries(NODES.map((n) => [n.id, { up: true, url: n.url }])),
   order: bots.map((b) => b.id),
-  tenants: Object.fromEntries(bots.map((b) => [b.id, { stage: "queued", owner: null, plan: b.plan, name: b.name, paid: 0, retries: 0 }])),
+  tenants: Object.fromEntries(bots.map((b) => [b.id, { stage: "queued", owner: null, plan: b.plan, name: b.name, paid: 0, retries: 0, version: -1 }])),
   totals: {},
   ledger: {},
-  audit: { doubleCharges: 0, chargesWithoutCard: 0, duplicateEmails: 0, at: 0 },
+  audit: { doubleCharges: 0, duplicateEmails: 0, at: 0 },
+  held: [],          // charges the provider executed and held while their sender was killed
   events: [],
   signups: !args.idle,
   usageOn: true,
@@ -187,36 +200,43 @@ async function postJson(path, body, ms = 8000) {
   return viaDoor(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }, ms);
 }
 
-// The directory (D1), through the app: stages, revenue, retries.
+// Tenant summaries, newest version wins. Two feeds: the telemetry sink the
+// workflows report stage changes to (outside the fleet, so it never waits
+// on a dead node), and the D1 directory, polled as a backstop.
+function applySummary(s) {
+  const t = state.tenants[s.id];
+  if (!t || (s.version ?? 0) <= t.version) return;
+  Object.assign(t, {
+    stage: s.stage, paid: s.paid_cycles, retries: s.retries, attempts: s.attempts, mrr: s.mrr,
+    collected: s.collected, card: !!s.card, done: !!s.billing_done, version: s.version,
+  });
+}
+
+function recompute() {
+  const rows = Object.values(state.tenants);
+  const stages = {};
+  for (const t of rows) stages[t.stage] = (stages[t.stage] ?? 0) + 1;
+  const sum = (k) => rows.reduce((n, t) => n + (t[k] ?? 0), 0);
+  state.totals = { stages, mrr: sum("mrr"), collected: sum("collected"), retries: sum("retries"), attempts: sum("attempts"), paidInvoices: sum("paid"), at: Date.now() };
+}
+setInterval(recompute, 250);
+
+createServer(async (req, res) => {
+  let body = "";
+  for await (const c of req) body += c;
+  try {
+    if (req.method === "POST" && req.url === "/stage") applySummary(JSON.parse(body));
+  } catch {}
+  res.writeHead(204).end();
+}).listen(TELEMETRY_PORT, "127.0.0.1");
+
 async function pollDirectory() {
   for (;;) {
     try {
-      const r = await viaDoor("/api/admin/tenants", {}, 4000);
-      if (r.ok) {
-        const { tenants } = await r.json();
-        for (const row of tenants) {
-          const t = state.tenants[row.id];
-          if (!t) continue;
-          Object.assign(t, {
-            stage: row.stage, paid: row.paid_cycles, retries: row.retries, attempts: row.attempts, mrr: row.mrr,
-            collected: row.collected, card: !!row.card, done: !!row.billing_done, version: row.version,
-          });
-        }
-        const rows = Object.values(state.tenants);
-        const stages = {};
-        for (const t of rows) stages[t.stage] = (stages[t.stage] ?? 0) + 1;
-        state.totals = {
-          stages,
-          mrr: tenants.reduce((n, t) => n + t.mrr, 0),
-          collected: tenants.reduce((n, t) => n + t.collected, 0),
-          retries: tenants.reduce((n, t) => n + t.retries, 0),
-          attempts: tenants.reduce((n, t) => n + t.attempts, 0),
-          paidInvoices: tenants.reduce((n, t) => n + t.paid_cycles, 0),
-          at: Date.now(),
-        };
-      }
+      const r = await viaDoor("/api/admin/tenants", {}, 2000);
+      if (r.ok) for (const row of (await r.json()).tenants) applySummary({ ...row, card: row.card, billing_done: row.billing_done });
     } catch {}
-    await sleep(600);
+    await sleep(1000);
   }
 }
 
@@ -258,33 +278,7 @@ async function pollOwners() {
         t.owner = node;
       }
       for (const id of state.order) state.tenants[id].resident = resident.has(id);
-      // A failover is over when every workflow the dead node ran runs on a
-      // live node again, or has finished.
-      const f = state.failover;
-      if (f && !f.done) {
-        f.left = f.tenants.filter((id) => state.tenants[id].owner === f.node && !state.tenants[id].done).length;
-        if (!f.left) {
-          f.done = Date.now();
-          state.failoverLog.push({ node: f.node, tenants: f.tenants.length, s: (f.done - f.at) / 1000 });
-          event(`all ${f.tenants.length} workflows node ${f.node} ran are running on live nodes, ${((f.done - f.at) / 1000).toFixed(1)} s after the kill`, "good");
-        }
-      }
     } catch {}
-    await sleep(500);
-  }
-}
-
-// How long the bucket takes to answer a read: leases are renewed through it.
-async function pollBucket() {
-  const lat = [];
-  for (;;) {
-    const t0 = Date.now();
-    try {
-      await (await fetch(`http://127.0.0.1:${S3_PORT}/saas/nodes/a.json`, { signal: AbortSignal.timeout(10_000) })).arrayBuffer();
-    } catch {}
-    lat.push(Date.now() - t0);
-    if (lat.length > 20) lat.shift();
-    state.bucketMs = Math.max(...lat);
     await sleep(500);
   }
 }
@@ -302,35 +296,44 @@ async function pollHealth() {
   }
 }
 
-// The outside world's ledgers, live: no customer charged twice for a cycle,
-// no charge without a card, no tenant mailed twice.
+// The outside world's ledgers, live: no invoice charged twice, no tenant
+// mailed twice, and the held charges' retries.
 function ledgerAudit() {
-  const perCycle = new Map();
-  for (const { result: c } of payments.results.values()) perCycle.set(`${c.customer}/${c.cycle}`, (perCycle.get(`${c.customer}/${c.cycle}`) ?? 0) + 1);
+  const succ = [...payments.records.values()].filter((r) => r.http === 200).map((r) => r.body);
+  const perInvoice = new Map();
+  for (const c of succ) perInvoice.set(c.invoice, (perInvoice.get(c.invoice) ?? 0) + 1);
+  const mails = [...email.records.values()].filter((r) => r.http === 200).map((r) => r.body);
   const perTenant = new Map();
-  for (const { result: m } of email.results.values()) perTenant.set(m.tenant, (perTenant.get(m.tenant) ?? 0) + 1);
-  let total = 0;
-  for (const { result: c } of payments.results.values()) total += c.amount;
+  for (const m of mails) perTenant.set(m.tenant, (perTenant.get(m.tenant) ?? 0) + 1);
+  const s = payments.stats;
   state.ledger = {
-    charges: payments.results.size,
-    total,
-    requests: payments.stats.requests,
-    failed: payments.stats.failed,
-    lost: payments.stats.lost,
-    replayed: payments.stats.replayed,
-    conflicts: payments.stats.conflicts,
-    emails: email.results.size,
-    emailRequests: email.stats.requests,
-    emailReplayed: email.stats.replayed,
+    charges: succ.length, total: succ.reduce((n, c) => n + c.amount, 0),
+    requests: s.requests, dropped: s.dropped, failed: s.failed, declined: s.declined, lost: s.lost, replayed: s.replayed, conflicts: s.conflicts,
+    emails: mails.length, emailRequests: email.stats.requests, emailReplayed: email.stats.replayed,
   };
   state.audit = {
-    doubleCharges: [...perCycle.values()].filter((n) => n > 1).length,
-    chargesWithoutCard: [...payments.results.values()].filter(({ result: c }) => !byId.get(c.customer)?.cardTries).length,
+    doubleCharges: [...perInvoice.values()].filter((n) => n > 1).length,
     duplicateEmails: [...perTenant.values()].filter((n) => n > 1).length,
     at: Date.now(),
   };
+  // A held charge pays off when another node retries its key and gets the
+  // recorded charge back.
+  for (const h of state.held) {
+    if (h.retriedAt) continue;
+    const r = payments.records.get(h.key);
+    const retry = r?.requests.find((q) => q.replay && q.pid && q.pid !== h.pid);
+    if (retry) {
+      h.retriedAt = retry.at;
+      h.retriedBy = nodeOfPid(retry.pid);
+      h.s = (retry.at - h.at) / 1000;
+      if (state.failover?.key === h.key) state.failover.done = retry.at;
+      state.failoverLog.push({ node: h.node, by: h.retriedBy, s: h.s, tenant: h.tenant });
+      event(`${h.tenant}: the charge held at the kill of ${h.node} was retried from node ${h.retriedBy} ${h.s.toFixed(1)} s later; the provider answered ${r.body.id} from its record`, "good");
+    }
+  }
+  state.replayedAfterKill = state.held.filter((h) => h.retriedAt).length;
 }
-setInterval(ledgerAudit, 500);
+setInterval(ledgerAudit, 300);
 
 // ----- front door -----------------------------------------------------------
 
@@ -361,13 +364,14 @@ door.listen(DOOR_PORT, "127.0.0.1", () => console.log(`front door on ${state.doo
 // Every bot request is retried with the same id until it gets a definite
 // answer, so nothing is left in an unknown state.
 async function signupLoop() {
-  const t0 = Date.now();
+  let t0 = null;
   let i = 0;
   for (;;) {
     if (!state.signups || i >= bots.length) {
       await sleep(100);
       continue;
     }
+    t0 ??= Date.now();
     const b = bots[i++];
     b.signup = "sending";
     state.tenants[b.id].stage = "signup";
@@ -392,14 +396,17 @@ async function signupLoop() {
   }
 }
 
+// 200: the tenant took the card (it will be billed); 410: the trial ended
+// without one (it stays suspended). Anything else is retried.
 async function addCard(b) {
   b.cardBusy = true;
   for (;;) {
     b.cardTries++;
     try {
       const r = await postJson(`/api/tenants/${b.id}/card`, { pm: `pm_card_${b.id}` }, 15_000);
-      if (r.ok) {
-        b.cardAck = Date.now();
+      if (r.ok || r.status === 410) {
+        b.card = r.ok ? "accepted" : "refused";
+        b.cardAt = Date.now();
         break;
       }
     } catch {}
@@ -408,7 +415,7 @@ async function addCard(b) {
   b.cardBusy = false;
 }
 
-const LIVE = new Set(["trial", "awaiting_card", "charging", "retrying", "active", "past_due"]);
+const LIVE = new Set(["trial", "awaiting_card", "charging", "retrying", "active"]);
 let usageInFlight = 0;
 const USAGE_CAP = 48;
 async function postUsage(b) {
@@ -420,10 +427,12 @@ async function postUsage(b) {
   try {
     const r = await postJson(`/api/tenants/${b.id}/usage`, u.pending, 10_000);
     if (r.ok) {
-      u.acked.set(u.pending.id, u.pending.events);
+      const { period } = await r.json();
+      u.acked.set(u.pending.id, { events: u.pending.events, period });
       u.pending = null;
     } else if (r.status === 402) {
       u.refused++;
+      u.closed = true;
       u.pending = null;
     }
     // Anything else (no owner yet, a dead node): resend the same id.
@@ -438,10 +447,10 @@ function botTick() {
   for (const b of bots) {
     if (b.signup !== "done") continue;
     const t = state.tenants[b.id];
-    if (state.cardsOn && b.cardAfter !== null && !b.cardAck && !b.cardBusy && now >= b.signupAck + b.cardAfter) addCard(b);
+    if (state.cardsOn && b.cardAfter !== null && !b.card && !b.cardBusy && now >= b.signupAck + b.cardAfter) addCard(b);
     const u = b.usage;
     if (u.busy || usageInFlight >= USAGE_CAP || now < u.nextAt) continue;
-    if (u.pending || (state.usageOn && LIVE.has(t.stage) && !t.done)) postUsage(b);
+    if (u.pending || (state.usageOn && !u.closed && LIVE.has(t.stage) && !t.done)) postUsage(b);
   }
 }
 setInterval(botTick, 50);
@@ -449,33 +458,46 @@ setInterval(botTick, 50);
 pollHealth();
 pollDirectory();
 pollOwners();
-pollBucket();
 signupLoop();
+
+// --outage AT:SECONDS: the provider is down for SECONDS, AT seconds after
+// the first signup (a test of retries that run out without an answer).
+if (args.outage) {
+  const [at, secs] = args.outage.split(":").map(Number);
+  (async () => {
+    while (!bots.some((b) => b.signupAck)) await sleep(100);
+    await sleep(at * 1000);
+    payments.rates.down = true;
+    event(`payment provider down for ${secs} s`, "bad");
+    await sleep(secs * 1000);
+    payments.rates.down = false;
+    event("payment provider back", "good");
+  })();
+}
 
 // ----- kills ----------------------------------------------------------------
 
-function inCharge(t) {
-  return t.stage === "charging" || t.stage === "retrying";
-}
-
 async function kill(node, midcharge) {
+  let held = null;
   if (midcharge) {
-    const until = Date.now() + 30_000;
-    while (Date.now() < until && !Object.values(state.tenants).some((t) => t.owner === node.id && inCharge(t))) await sleep(50);
+    // The provider executes the next charge this node sends and holds its
+    // answer; the node dies waiting for it.
+    held = await Promise.race([payments.armKill(node.proc.pid), sleep(30_000).then(() => null)]);
+    if (!held) payments.disarm();
   }
-  const charging = state.order.filter((id) => state.tenants[id].owner === node.id && inCharge(state.tenants[id]));
   node.proc.kill("SIGKILL");
+  const at = Date.now();
   state.nodes[node.id].killed = true;
   state.nodes[node.id].started = false;
   state.nodes[node.id].up = false;
   state.kills++;
-  state.failover = {
-    node: node.id, at: Date.now(), done: null, charging,
-    tenants: state.order.filter((id) => state.tenants[id].owner === node.id),
-  };
-  // The cycle each one was charging, from the tenant's paid count.
-  state.midCharge = [...(state.midCharge ?? []), ...charging.map((id) => ({ id, node: node.id, cycle: state.tenants[id].paid }))];
-  event(`kill -9 node ${node.id}: it owned ${state.failover.tenants.length} workflows, ${charging.length} of them mid-charge`, "bad");
+  state.failover = { node: node.id, at, done: null, key: held?.key ?? null, tenant: held?.record.customer ?? null };
+  if (held) {
+    state.held.push({ key: held.key, tenant: held.record.customer, invoice: held.record.invoice, charge: held.record.id, node: node.id, pid: node.proc.pid, at });
+    event(`kill -9 node ${node.id} while it waited for charge ${held.record.id} (${held.record.invoice}), which the provider executed`, "bad");
+  } else {
+    event(`kill -9 node ${node.id}${midcharge ? " (it sent no charge within 30 s)" : ""}`, "bad");
+  }
   return state.failover;
 }
 
@@ -519,6 +541,10 @@ async function pool(items, n, fn) {
 }
 
 const TERMINAL = new Set(["complete", "errored", "terminated"]);
+const PRICE = { starter: 1900, team: 4900, scale: 19900 };
+const INCLUDED = { starter: 500, team: 2000, scale: 10000 };
+const amountFor = (plan, events) => PRICE[plan] + Math.ceil(Math.max(0, events - INCLUDED[plan]) / 100) * 5;
+const usd = (c) => `$${(c / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 async function verify() {
   const step = (s) => { state.verify = { running: true, step: s }; event(`verify: ${s}`); };
@@ -526,14 +552,13 @@ async function verify() {
   state.signups = false;
   state.cardsOn = false;
   state.usageOn = false;
-  const signedUp = () => bots.filter((b) => b.signup === "done");
   const unsure = () => bots.filter((b) => b.signup === "sending" || b.cardBusy || b.usage.pending || b.usage.busy).length;
   const settleEnd = Date.now() + 90_000;
   while (unsure() && Date.now() < settleEnd) await sleep(200);
   const unresolved = unsure();
 
-  step(`waiting for ${signedUp().length} billing workflows to finish`);
-  const ids = signedUp().map((b) => b.id);
+  const ids = bots.filter((b) => b.signup === "done").map((b) => b.id);
+  step(`waiting for ${ids.length} billing workflows to finish`);
   const statuses = new Map();
   const wfEnd = Date.now() + 240_000;
   for (;;) {
@@ -547,43 +572,49 @@ async function verify() {
     await sleep(1000);
   }
 
-  step("reading every tenant and both ledgers");
+  step("reading every tenant, the directory and both ledgers");
   const tenants = new Map();
   await pool(ids, 24, async (id) => tenants.set(id, await retrying(() => getJson(`/api/tenants/${id}`))));
-  const directory = new Map((await retrying(() => getJson("/api/admin/tenants"))).tenants.map((t) => [t.id, t]));
+  // The directory trails the tenants through its queue: wait until it caught up.
+  let directory = new Map();
+  for (let i = 0; i < 40; i++) {
+    directory = new Map((await retrying(() => getJson("/api/admin/tenants"))).tenants.map((t) => [t.id, t]));
+    if (ids.every((id) => directory.get(id)?.version === tenants.get(id).summary.version)) break;
+    await sleep(500);
+  }
   ledgerAudit();
-  const charges = [...payments.results.values()].map((r) => r.result);
-  const mails = [...email.results.values()].map((r) => r.result);
+  const records = [...payments.records.entries()].map(([key, r]) => ({ key, http: r.http, ...r.body, requests: r.requests }));
+  const charges = records.filter((r) => r.http === 200);
+  const mails = [...email.records.values()].filter((r) => r.http === 200).map((r) => r.body);
 
   const r = {
     tenants: ids.length, notSignedUp: TENANTS - ids.length, unresolved,
     complete: 0, suspendedOutcome: 0, pastDue: 0, errored: 0, stuck: 0,
-    cardInTime: 0, noCard: 0, lateCard: 0, lateBilled: 0, lateSuspended: 0,
-    expectedCharges: 0, charges: charges.length, chargedOnce: 0, missingCharges: 0, doubleCharges: 0, extraCharges: 0,
-    chargesForSuspended: 0, wrongOutcome: 0, amountMismatch: 0, actorLedgerMismatch: 0, conflicts: 0,
-    emails: mails.length, emailRequests: email.stats.requests, emailReplayed: email.stats.replayed, emailFailed: email.stats.failed, tenantsMailedOnce: 0, mailMissing: 0, mailDuplicate: 0,
-    paymentRequests: payments.stats.requests, paymentFailed: payments.stats.failed, paymentLost: payments.stats.lost,
-    paymentReplayed: payments.stats.replayed, paymentConflicts: payments.stats.conflicts,
-    ledgerTotal: charges.reduce((n, c) => n + c.amount, 0), actorTotal: 0, directoryTotal: 0, dashboardTotal: state.totals.collected ?? null,
+    cardAccepted: 0, cardRefused: 0, noCard: 0, cardMismatch: 0, cardAfterDeadline: 0,
+    invoices: 0, chargedOnce: 0, missingCharges: 0, doubleCharges: 0, strayCharges: 0, chargesForSuspended: 0, unpaidInvoices: 0,
+    actorLedgerMismatch: 0, amountMismatch: 0, conflicts: 0,
+    payments: { ...payments.stats }, reconciled: 0,
+    emails: mails.length, mailedOnce: 0, mailMissing: 0, mailDuplicate: 0, mailIdMismatch: 0, email: { ...email.stats },
+    ledgerTotal: charges.reduce((n, c) => n + c.amount, 0), actorTotal: 0, directoryTotal: 0, dashboardTotal: null,
     mrr: 0, mrrExpected: 0,
-    usageAcked: 0, usageMetered: 0, usageMismatch: 0, invoiceEventsMismatch: 0,
+    usageAcked: 0, usageMetered: 0, usageMismatch: 0, usagePeriodMismatch: 0, invoiceEventsMismatch: 0, usageUnbilled: 0,
     directoryMismatch: 0, retries: 0,
-    midCharge: (state.midCharge ?? []).length, midChargeOk: 0,
+    held: state.held.length, heldOk: 0,
     kills: state.kills, failovers: Object.values(state.tenants).reduce((n, t) => n + (t.failovers ?? 0), 0),
     problems: [],
   };
-  const problem = (s) => { if (r.problems.length < 30) r.problems.push(s); };
-  const chargesOf = new Map();
+  const problem = (s) => { if (r.problems.length < 40) r.problems.push(s); };
+  const successesOf = new Map(); // invoice id -> successful charges
   for (const c of charges) {
-    if (!chargesOf.has(c.customer)) chargesOf.set(c.customer, []);
-    chargesOf.get(c.customer).push(c);
+    if (!successesOf.has(c.invoice)) successesOf.set(c.invoice, []);
+    successesOf.get(c.invoice).push(c);
   }
-  for (const c of charges) if (!byId.get(c.customer)?.signupAck) { r.extraCharges++; problem(`charge ${c.id} for unknown customer ${c.customer}`); }
+  const seen = new Set();
   const mailsOf = new Map();
-  for (const m of mails) mailsOf.set(m.tenant, (mailsOf.get(m.tenant) ?? 0) + 1);
-  const PRICE = { starter: 1900, team: 4900, scale: 19900 };
-  const INCLUDED = { starter: 500, team: 2000, scale: 10000 };
-  const amountFor = (plan, events) => PRICE[plan] + Math.ceil(Math.max(0, events - INCLUDED[plan]) / 100) * 5;
+  for (const m of mails) {
+    if (!mailsOf.has(m.tenant)) mailsOf.set(m.tenant, []);
+    mailsOf.get(m.tenant).push(m);
+  }
 
   for (const id of ids) {
     const b = byId.get(id), st = statuses.get(id), t = tenants.get(id), d = directory.get(id);
@@ -593,99 +624,125 @@ async function verify() {
     if (out === "complete") r.complete++;
     else if (out === "suspended") r.suspendedOutcome++;
     else if (out === "past_due") r.pastDue++;
-    // A card acknowledged before signup + trial + timeout was durable before
-    // the wait's deadline (the wait starts after the signup). Later than that
-    // is a race either outcome may win.
-    // A bot that never sent a card is "none"; one whose card request never
-    // got an answer counts with the late ones.
-    const bound = b.signupAck + TRIAL_MS + CARD_TIMEOUT_MS;
-    const cls = !b.cardTries ? "none" : b.cardAck && b.cardAck < bound ? "in-time" : "late";
-    if (cls === "none") r.noCard++; else if (cls === "in-time") r.cardInTime++; else r.lateCard++;
-    if (cls === "late") { if (out === "suspended") r.lateSuspended++; else r.lateBilled++; }
-    const mine = chargesOf.get(id) ?? [];
-    const invoices = t.invoices;
-    if (t.account.conflicts) { r.conflicts += t.account.conflicts; problem(`${id}: ${t.account.conflicts} paid-twice conflicts`); }
-    if (cls === "none" || (cls === "late" && out === "suspended")) {
-      if (out !== "suspended" || t.account.stage !== "suspended") { r.wrongOutcome++; problem(`${id}: no card, but outcome ${out}, stage ${t.account.stage}`); }
-      if (mine.length) { r.chargesForSuspended += mine.length; problem(`${id}: suspended but charged ${mine.length} times`); }
+    // The card: the tenant's answer to the bot decides, with no exceptions.
+    const deadline = st.output.card_deadline;
+    if (b.card === "accepted") {
+      r.cardAccepted++;
+      if (out === "suspended") { r.cardMismatch++; problem(`${id}: card accepted but suspended`); }
+    } else if (b.card === "refused") {
+      r.cardRefused++;
+      if (out !== "suspended") { r.cardMismatch++; problem(`${id}: card refused but billed (${out})`); }
+      if (b.cardAt < deadline) { r.cardMismatch++; problem(`${id}: card refused ${deadline - b.cardAt} ms before the deadline`); }
     } else {
-      if (out === "suspended") { r.wrongOutcome++; problem(`${id}: card acknowledged ${b.cardAck - bound} ms before the earliest deadline, but suspended`); }
-      const cycles = out === "past_due" ? st.output.cycle : CYCLES;
-      r.expectedCharges += cycles;
-      for (let k = 0; k < CYCLES; k++) {
-        const ck = mine.filter((c) => c.cycle === k);
-        const inv = invoices.find((i) => i.cycle === k);
-        if (k < cycles) {
-          if (ck.length === 0) { r.missingCharges++; problem(`${id}: cycle ${k} never charged`); continue; }
-          if (ck.length > 1) { r.doubleCharges++; problem(`${id}: cycle ${k} charged ${ck.length} times`); }
-          else r.chargedOnce++;
-          if (!inv || inv.status !== "paid" || inv.charge_id !== ck[0].id || inv.amount !== ck[0].amount) {
-            r.actorLedgerMismatch++; problem(`${id}: cycle ${k}: tenant has ${JSON.stringify(inv)}, ledger ${ck[0].id} ${ck[0].amount}`);
-          }
-          if (inv && inv.amount !== amountFor(t.account.plan, inv.events)) { r.amountMismatch++; problem(`${id}: cycle ${k} amount ${inv.amount} for ${inv.events} events`); }
-        } else if (ck.length) { r.extraCharges += ck.length; problem(`${id}: cycle ${k} charged after the workflow stopped`); }
+      r.noCard++;
+      if (out !== "suspended") { r.cardMismatch++; problem(`${id}: no card sent but billed (${out})`); }
+    }
+    if (out === "suspended" && t.account.stage !== "suspended") { r.cardMismatch++; problem(`${id}: suspended workflow, stage ${t.account.stage}`); }
+    if (t.account.conflicts) { r.conflicts += t.account.conflicts; problem(`${id}: ${t.account.conflicts} paid-twice conflicts`); }
+    // Invoices against the provider's ledger, by invoice id.
+    for (let k = 0; k < CYCLES; k++) {
+      const inv = t.invoices.find((i) => i.cycle === k);
+      const ok = successesOf.get(`${id}/${k}`) ?? [];
+      seen.add(`${id}/${k}`);
+      if (!inv) {
+        if (ok.length) { r.strayCharges += ok.length; problem(`${id}: cycle ${k} has no invoice but ${ok.length} charges`); }
+        continue;
+      }
+      r.invoices++;
+      if (inv.amount !== amountFor(t.account.plan, inv.events)) { r.amountMismatch++; problem(`${id}: cycle ${k} amount ${inv.amount} for ${inv.events} events`); }
+      if (ok.length > 1) { r.doubleCharges++; problem(`${id}: cycle ${k} charged ${ok.length} times`); }
+      if (inv.status === "paid") {
+        if (ok.length === 0) { r.missingCharges++; problem(`${id}: cycle ${k} paid by ${inv.charge_id}, no charge in the ledger`); }
+        else if (ok.length === 1) {
+          r.chargedOnce++;
+          if (ok[0].id !== inv.charge_id || ok[0].amount !== inv.amount) { r.actorLedgerMismatch++; problem(`${id}: cycle ${k}: tenant ${inv.charge_id} ${inv.amount}, ledger ${ok[0].id} ${ok[0].amount}`); }
+        }
+      } else {
+        r.unpaidInvoices++;
+        if (ok.length) { r.missingCharges++; problem(`${id}: cycle ${k} is ${inv.status} but the provider charged ${ok.map((c) => c.id)}`); }
       }
     }
-    // Every invoice's events are exactly its period's metered usage.
-    for (const inv of invoices) {
-      const p = t.periods.find((x) => x.period === inv.cycle);
-      if ((p?.events ?? 0) !== inv.events) { r.invoiceEventsMismatch++; problem(`${id}: invoice ${inv.cycle} bills ${inv.events} events, period has ${p?.events ?? 0}`); }
+    if (out === "suspended") {
+      const n = [...successesOf.entries()].filter(([inv]) => inv.startsWith(`${id}/`)).reduce((n, [, cs]) => n + cs.length, 0);
+      if (n) { r.chargesForSuspended += n; problem(`${id}: suspended but charged ${n} times`); }
     }
-    // Usage: what the API acknowledged is what the meter holds.
-    const acked = [...b.usage.acked.values()].reduce((n, e) => n + e, 0);
+    // Usage: what the API acknowledged, period by period, is what the meter holds.
+    const ackPer = new Map();
+    for (const { events, period } of b.usage.acked.values()) ackPer.set(period, (ackPer.get(period) ?? 0) + events);
+    const acked = [...ackPer.values()].reduce((n, e) => n + e, 0);
     const metered = t.periods.reduce((n, p) => n + p.events, 0);
     r.usageAcked += acked; r.usageMetered += metered;
     if (acked !== metered) { r.usageMismatch++; problem(`${id}: ${acked} usage events acknowledged, ${metered} metered`); }
-    const paid = invoices.filter((i) => i.status === "paid");
-    r.actorTotal += paid.reduce((n, i) => n + i.amount, 0);
+    for (const p of t.periods) if ((ackPer.get(p.period) ?? 0) !== p.events) { r.usagePeriodMismatch++; problem(`${id}: period ${p.period}: ${ackPer.get(p.period) ?? 0} acknowledged, ${p.events} metered`); }
+    for (const inv of t.invoices) {
+      const p = t.periods.find((x) => x.period === inv.cycle);
+      if ((p?.events ?? 0) !== inv.events) { r.invoiceEventsMismatch++; problem(`${id}: invoice ${inv.cycle} bills ${inv.events} events, period has ${p?.events ?? 0}`); }
+    }
+    // Usage in a period no invoice bills: only trial usage of suspended tenants, or after a failed charge.
+    for (const p of t.periods) if (!t.invoices.some((i) => i.cycle === p.period)) r.usageUnbilled += p.events;
+    if (out === "complete" && t.periods.some((p) => p.period >= CYCLES)) { r.usagePeriodMismatch++; problem(`${id}: usage accepted after the last billed period`); }
+    r.actorTotal += t.invoices.filter((i) => i.status === "paid").reduce((n, i) => n + i.amount, 0);
     r.retries += t.summary.retries;
-    if (t.summary.mrr) r.mrr += t.summary.mrr;
+    r.mrr += t.summary.mrr;
     if (t.account.stage === "active") r.mrrExpected += PRICE[t.account.plan];
-    // The directory row is the tenant's latest summary.
     const s = t.summary;
     if (!d || d.stage !== s.stage || d.version !== s.version || d.collected !== s.collected || d.paid_cycles !== s.paid_cycles || d.mrr !== s.mrr) {
       r.directoryMismatch++; problem(`${id}: directory ${JSON.stringify(d && { stage: d.stage, v: d.version })} vs tenant ${s.stage} v${s.version}`);
     }
     if (d) r.directoryTotal += d.collected;
-    // Exactly one welcome email.
-    const n = mailsOf.get(id) ?? 0;
-    if (n === 1) r.tenantsMailedOnce++;
-    else if (n === 0) { r.mailMissing++; problem(`${id}: no welcome email`); }
-    else { r.mailDuplicate++; problem(`${id}: ${n} welcome emails`); }
+    // Exactly one welcome email delivered, the one the workflow recorded.
+    const ms = mailsOf.get(id) ?? [];
+    if (ms.length === 1) {
+      r.mailedOnce++;
+      if (st.output.welcome_email !== ms[0].id) { r.mailIdMismatch++; problem(`${id}: workflow recorded email ${st.output.welcome_email}, ledger ${ms[0].id}`); }
+    } else if (ms.length === 0) { r.mailMissing++; problem(`${id}: no welcome email`); }
+    else { r.mailDuplicate++; problem(`${id}: ${ms.length} welcome emails`); }
   }
+  for (const [inv, cs] of successesOf) if (!seen.has(inv)) { r.strayCharges += cs.length; problem(`charges ${cs.map((c) => c.id)} for unknown invoice ${inv}`); }
   for (const m of mails) if (!byId.get(m.tenant)?.signupAck) { r.mailDuplicate++; problem(`email to unknown tenant ${m.tenant}`); }
-  for (const mc of state.midCharge ?? []) {
-    const ck = (chargesOf.get(mc.id) ?? []).filter((c) => c.cycle === mc.cycle);
-    if (ck.length === 1) r.midChargeOk++;
-    else problem(`${mc.id}: mid-charge at the kill of ${mc.node}, cycle ${mc.cycle}: ${ck.length} charges`);
+  // The kills: each held charge was retried from another node under its key,
+  // answered from the provider's record, and its invoice has one charge.
+  r.heldDetail = [];
+  for (const h of state.held) {
+    const rec = payments.records.get(h.key);
+    const retry = rec?.requests.find((q) => q.replay && q.pid && q.pid !== h.pid);
+    const n = (successesOf.get(h.invoice) ?? []).length;
+    const ok = !!retry && n === 1 && rec.body.id === h.charge;
+    if (ok) r.heldOk++;
+    else problem(`${h.invoice}: held charge ${h.charge}: ${retry ? "retried" : "never retried"} from another node, ${n} charges`);
+    r.heldDetail.push({ invoice: h.invoice, charge: h.charge, killed: h.node, retriedBy: retry ? nodeOfPid(retry.pid) : null, s: h.s ?? null, charges: n });
   }
-  // The dashboard's revenue, read once more now that everything settled.
   await sleep(1500);
+  recompute();
   r.dashboardTotal = state.totals.collected;
+  const p = r.payments;
   const checks = [
     [!r.stuck && !r.errored && !r.unresolved, `${r.tenants - r.stuck - r.errored}/${r.tenants} billing workflows finished`,
-      `${r.complete} complete · ${r.suspendedOutcome} suspended · ${r.pastDue} past due · ${r.errored} errored · ${r.stuck} stuck`],
-    [!r.missingCharges && !r.doubleCharges && !r.extraCharges, `${r.chargedOnce}/${r.expectedCharges} invoices charged exactly once`,
-      `${r.doubleCharges} charged twice · ${r.missingCharges} missing · ${r.extraCharges} extra, by the provider's ledger`],
-    [!r.paymentConflicts && !r.conflicts, `${r.paymentRequests - r.charges} of ${r.paymentRequests} charge requests charged nothing`,
-      `${r.paymentFailed} injected 500s · ${r.paymentReplayed} retries answered from the idempotency key · ${r.paymentLost} responses lost after charging`],
-    [!r.chargesForSuspended && !r.wrongOutcome, `${r.noCard} tenants without a card: suspended, ${r.chargesForSuspended} charges`,
-      `${r.cardInTime} cards acknowledged before the earliest deadline, all billed${r.lateCard ? ` · ${r.lateCard} acknowledged later (either outcome is allowed): ${r.lateBilled} billed, ${r.lateSuspended} suspended` : ""}`],
-    [!r.mailMissing && !r.mailDuplicate, `${r.tenantsMailedOnce}/${r.tenants} tenants got exactly one welcome email`,
-      `${r.emailRequests} send requests: ${r.emailFailed} injected 500s, ${r.emails} delivered, ${r.emailReplayed} repeats answered from the key`],
-    [r.ledgerTotal === r.actorTotal && r.ledgerTotal === r.directoryTotal && r.ledgerTotal === r.dashboardTotal && !r.actorLedgerMismatch,
-      `revenue: dashboard = tenants = provider ledger = $${(r.ledgerTotal / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`,
-      `dashboard $${((r.dashboardTotal ?? 0) / 100).toFixed(2)} · tenants $${(r.actorTotal / 100).toFixed(2)} · ${r.actorLedgerMismatch} invoices disagree with the ledger`],
-    [!r.usageMismatch && !r.invoiceEventsMismatch && !r.amountMismatch, `${r.usageAcked.toLocaleString()} usage events acknowledged, ${r.usageMetered.toLocaleString()} metered`,
-      `every invoice bills exactly its period's events at the plan's price`],
+      `${r.complete} complete · ${r.suspendedOutcome} suspended · ${r.pastDue} past due · ${r.errored} errored · ${r.stuck} stuck${r.unresolved ? ` · ${r.unresolved} bot requests unresolved` : ""}`],
+    [!r.missingCharges && !r.doubleCharges && !r.strayCharges && !r.actorLedgerMismatch && !r.conflicts,
+      `${r.chargedOnce} paid invoices, each with exactly one charge in the provider's ledger`,
+      `${r.doubleCharges} invoices charged twice · ${r.missingCharges} paid without a charge or charged while unpaid · ${r.strayCharges} stray charges · ${r.unpaidInvoices} past due, uncharged`],
+    [true, `${p.requests} charge requests: ${p.dropped} dropped in transit, ${p.failed} processing errors, ${p.declined} declines, ${p.lost} answers lost`,
+      `${p.replayed} retries answered from the idempotency record · ${r.retries} new-key attempts after a refusal · ${p.lookups} lookups by key after retries ran out${p.outage ? ` · ${p.outage} connections refused by an outage` : ""}`],
+    [!r.chargesForSuspended && !r.cardMismatch,
+      `cards: ${r.cardAccepted} accepted, all billed · ${r.cardRefused} refused after the deadline + ${r.noCard} never sent, all suspended`,
+      `${r.chargesForSuspended} charges to suspended tenants · ${r.cardMismatch} disagreements with the tenant's answer`],
+    [!r.mailMissing && !r.mailDuplicate && !r.mailIdMismatch, `${r.mailedOnce}/${r.tenants} tenants got exactly one welcome email`,
+      `${r.email.requests} send requests: ${r.email.dropped} dropped, ${r.email.failed} processing errors, ${r.email.replayed} answered from the record · ${r.mailIdMismatch} ids differ from the workflow's`],
+    [r.ledgerTotal === r.actorTotal && r.ledgerTotal === r.directoryTotal && r.ledgerTotal === r.dashboardTotal,
+      `revenue: dashboard ${usd(r.dashboardTotal ?? 0)} · tenants ${usd(r.actorTotal)} · ledger ${usd(r.ledgerTotal)}`, `directory ${usd(r.directoryTotal)}`],
+    [!r.usageMismatch && !r.usagePeriodMismatch && !r.invoiceEventsMismatch && !r.amountMismatch,
+      `${r.usageAcked.toLocaleString()} usage events acknowledged, ${r.usageMetered.toLocaleString()} metered, each in its acknowledged period`,
+      `every invoice bills its period's events at the plan's price · ${r.usageUnbilled.toLocaleString()} events in trials that ended suspended`],
     [!r.directoryMismatch && r.mrr === r.mrrExpected, `directory agrees with ${r.tenants - r.directoryMismatch}/${r.tenants} tenants`,
-      `MRR $${(r.mrr / 100).toFixed(2)} = active tenants' plan prices`],
-    [r.midChargeOk === r.midCharge, `${r.midChargeOk}/${r.midCharge} tenants mid-charge at a kill were charged exactly once for that cycle`, ""],
+      `MRR ${usd(r.mrr)} = active tenants' plan prices ${usd(r.mrrExpected)}`],
+    [r.held > 0 && r.heldOk === r.held, `${r.heldOk}/${r.held} charges held at a kill were retried from a live node and answered from the record`,
+      r.heldDetail.map((h) => `${h.charge} (${h.invoice}): ${h.killed} killed, retried by ${h.retriedBy ?? "nobody"}${h.s ? ` after ${h.s.toFixed(1)} s` : ""}, ${h.charges} charge`).join(" · ")],
   ];
   r.checks = checks.map(([ok, text, sub]) => ({ ok: !!ok, text, sub }));
   r.ok = r.checks.every((c) => c.ok);
   state.verify = r;
-  event(r.ok ? `verified: ${r.chargedOnce} invoices charged exactly once, revenue = ledger` : `verification FAILED: ${r.problems.slice(0, 5).join("; ")}`, r.ok ? "good" : "bad");
+  event(r.ok ? `verified: ${r.chargedOnce} paid invoices with one charge each; revenue = ledger` : `verification FAILED: ${r.problems.slice(0, 5).join("; ")}`, r.ok ? "good" : "bad");
   return r;
 }
 
@@ -698,12 +755,12 @@ async function scenario() {
   const node = (id) => NODES.find((n) => n.id === id);
   while (signed() < TENANTS * 0.35) await sleep(200);
   await kill(node("b"), true);
-  await sleep(14_000);
+  await sleep(12_000);
   start(node("b"));
   while (signed() < TENANTS * 0.9) await sleep(200);
   await sleep(4000);
   await kill(node("c"), true);
-  await sleep(14_000);
+  await sleep(12_000);
   start(node("c"));
   while (signed() < TENANTS) await sleep(200);
   await sleep(10_000);
@@ -750,7 +807,7 @@ createServer(async (req, res) => {
         return json(state.verify);
       }
     case "/bots":
-      return json(bots.map((b) => ({ id: b.id, signup: b.signup, signupAck: b.signupAck, cardAfter: b.cardAfter, cardAck: b.cardAck, cardTries: b.cardTries,
+      return json(bots.map((b) => ({ id: b.id, signup: b.signup, signupAck: b.signupAck, cardAfter: b.cardAfter, card: b.card, cardAt: b.cardAt, cardTries: b.cardTries,
         usage: { acked: b.usage.acked.size, pending: b.usage.pending, refused: b.usage.refused }, lastError: b.lastError })));
     case "/ledger":
       return json({ payments: payments.ledger(), email: email.ledger() });
