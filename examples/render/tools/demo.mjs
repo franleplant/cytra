@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// The render farm demo: local S3, three rcell nodes behind a front door,
+// The render farm demo: local S3, three cytra nodes behind a front door,
 // render jobs submitted by bots (and by you, from the app), and nodes you
 // kill with SIGKILL while tiles are rendering. A live audit re-renders every
 // tile that lands with public/fractal.js (JavaScript, not the nodes' wasm)
 // and compares the bytes. At the end, `verify` checks every image, every
 // tile, every delivery and every view.
 //
-//   cargo build -p rcell --release
+//   cargo build -p cytra --release
 //   (cd examples/render && cargo build --release --target wasm32-wasip2)
 //   node examples/render/tools/demo.mjs [--port 9600] [--door 8600]
 //
@@ -32,7 +32,7 @@ import { VIEWS, specOf } from "../public/views.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, "../../..");
-const RCELL = join(ROOT, "target/release/rcell");
+const CYTRA = join(ROOT, "target/release/cytra");
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []),
 );
@@ -44,7 +44,7 @@ const AUDIT_WORKERS = Number(args["audit-workers"] ?? 2);
 // A queue lease lasts the event timeout (30 s) plus 2 s: a batch whose node
 // died is redelivered that long after. verify waits it out.
 const LEASE_MS = 32_000;
-const STATE = join(ROOT, `.rcell/render-demo-${Date.now().toString(36)}`);
+const STATE = join(ROOT, `.cytra/render-demo-${Date.now().toString(36)}`);
 const NODES = [
   { id: "a", port: 8611 },
   { id: "b", port: 8621 },
@@ -52,27 +52,27 @@ const NODES = [
 ];
 const env = {
   ...process.env,
-  RCELL_BUCKET: "s3://render",
-  RCELL_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
-  RCELL_REGION: "us-east-1",
-  AWS_ACCESS_KEY_ID: "rcell",
-  AWS_SECRET_ACCESS_KEY: "rcell-local-secret",
-  RCELL_TTL_MS: "3000",
+  CYTRA_BUCKET: "s3://render",
+  CYTRA_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
+  CYTRA_REGION: "us-east-1",
+  AWS_ACCESS_KEY_ID: "cytra",
+  AWS_SECRET_ACCESS_KEY: "cytra-local-secret",
+  CYTRA_TTL_MS: "3000",
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const children = new Set();
 
 function run(name, argv) {
   const log = openSync(join(STATE, `${name}.log`), "a");
-  const p = spawn(RCELL, argv, { env, stdio: ["ignore", log, log] });
+  const p = spawn(CYTRA, argv, { env, stdio: ["ignore", log, log] });
   children.add(p);
   p.on("exit", () => children.delete(p));
   return p;
 }
 
-function rcell(argv) {
+function cytra(argv) {
   return new Promise((ok, fail) =>
-    execFile(RCELL, argv, { env, cwd: ROOT, maxBuffer: 1 << 22 }, (e, out, err) => (e ? fail(new Error(err || e.message)) : ok(out))),
+    execFile(CYTRA, argv, { env, cwd: ROOT, maxBuffer: 1 << 22 }, (e, out, err) => (e ? fail(new Error(err || e.message)) : ok(out))),
   );
 }
 
@@ -102,7 +102,7 @@ mkdirSync(STATE, { recursive: true });
 console.log(`state in ${STATE}`);
 run("s3", ["s3", "--data", join(STATE, "s3"), "--listen", `127.0.0.1:${S3_PORT}`, "--create-bucket", "render"]);
 await sleep(500);
-await rcell(["deploy", "examples/render", "--no-build"]);
+await cytra(["deploy", "examples/render", "--no-build"]);
 
 function startNode(n) {
   n.proc = run(n.id, [
@@ -326,7 +326,7 @@ async function pollJobs() {
 async function pollCells() {
   for (;;) {
     try {
-      const out = await rcell(["cells"]);
+      const out = await cytra(["cells"]);
       for (const line of out.trim().split("\n")) {
         const [scope, owner] = line.split("\t");
         const m = owner?.match(/^(\S+) \(epoch (\d+)\)/);

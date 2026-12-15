@@ -7,4 +7,4 @@
 # Every profile URL serves the about page under its own URL.
 /people/:name /about 200
 # Off-site.
-/source https://example.com/rcell 307
+/source https://example.com/cytra 307

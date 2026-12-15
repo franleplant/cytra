@@ -1,12 +1,12 @@
-rcell
+cytra
 Licensed under the Apache License 2.0.
 
-rcell is a separate project. Its architecture follows celld
+cytra is a separate project. Its architecture follows celld
 (https://github.com/denoland/celld, Copyright 2026 Deno Land Inc.,
 Apache-2.0): the bucket layout, ownership records with fencing epochs, node
 leases and self-fencing, the per-cell SQLite with LTX replication, the
 acknowledgement rule, wake hints for alarms, and cron claims. The code in
-crates/rcell, crates/rcell-sdk, and crates/local-s3 was written for rcell.
+crates/cytra, crates/cytra-sdk, and crates/local-s3 was written for cytra.
 
 Vendored code
 -------------
@@ -29,10 +29,10 @@ directory.
 Adapted code
 ------------
 
-crates/rcell-logic/src/gc.rs adapts the epoch GC plan from celld's
+crates/cytra-logic/src/gc.rs adapts the epoch GC plan from celld's
 crates/logic/epoch_gc.rs (Copyright 2026 Deno Land Inc., Apache-2.0). The
-fleet durability rules in crates/rcell-logic/src/fleet.rs follow the safety
-rules documented in celld's crates/logic/log_tier.rs; the code is rcell's.
+fleet durability rules in crates/cytra-logic/src/fleet.rs follow the safety
+rules documented in celld's crates/logic/log_tier.rs; the code is cytra's.
 
 Tools
 -----

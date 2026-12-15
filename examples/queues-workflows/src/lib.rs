@@ -1,4 +1,4 @@
-//! Queues and Workflows on rcell.
+//! Queues and Workflows on cytra.
 //!
 //!   POST /send/<BINDING>?delay=s     body -> one message (text)
 //!   POST /send-batch/<BINDING>       ["a","b",...] -> one durable batch
@@ -9,7 +9,7 @@
 //!   POST /wf/<BINDING>/<id>/event/<type>   JSON payload -> sendEvent
 //!
 //! The consumer records every delivery in the `Sink` actor (with the node
-//! that ran it, `var("RCELL_NODE_ID")`), then settles
+//! that ran it, `var("CYTRA_NODE_ID")`), then settles
 //! by body prefix: `retry...` retries the message, `throw...` makes the
 //! handler fail (unsettled messages retry), `slow...` takes 1.5 s, anything
 //! else is acknowledged. A batch holding a `hold...` message takes 600 ms
@@ -18,8 +18,8 @@
 //! WebSocket to the test's server open while the handler runs, waiting
 //! <ms> on the first attempt. After `max_retries` a message moves to the
 //! dead-letter queue, whose deliveries are recorded and acknowledged.
-use rcell_sdk::prelude::*;
-use rcell_sdk::serde_json::{self, json, Value};
+use cytra_sdk::prelude::*;
+use cytra_sdk::serde_json::{self, json, Value};
 use std::time::Duration;
 
 /// Records queue deliveries and counts workflow side effects.
@@ -335,7 +335,7 @@ impl Worker for App {
                     "batch_size": size,
                     "timestamp": m.timestamp_ms,
                     "at": now_ms(),
-                    "node": var("RCELL_NODE_ID"),
+                    "node": var("CYTRA_NODE_ID"),
                 }))?,
             )?;
             if body.starts_with("slow") {
@@ -378,4 +378,4 @@ impl Worker for App {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [Sink], workflows = [SignupFlow, ApprovalFlow]);
+cytra_sdk::app!(worker = App, actors = [Sink], workflows = [SignupFlow, ApprovalFlow]);

@@ -14,7 +14,7 @@
 //!   POST /counter/<name>/sql        -> runs the body as SQL (to test the guard)
 //!   GET  /counter/<name>/fetch?url= -> outbound fetch from the actor
 //!   cron triggers add 1 to counter "cron"
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 
 pub struct Counter {
     name: String,
@@ -87,7 +87,7 @@ impl Actor for Counter {
     fn call(&mut self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
         match method {
             "get" => Ok(serde_json::to_vec(&Self::value()?)?),
-            // Calls itself: a re-entrant call (rcell_logic::reentry).
+            // Calls itself: a re-entrant call (cytra_logic::reentry).
             "selfcall" => {
                 // The write commits and is durable before the outbound call
                 // leaves; the re-entrant call runs as its own event.
@@ -216,7 +216,7 @@ impl Worker for App {
             }
             Some("hello") => Ok(Response::text(format!(
                 "hello from {}",
-                var("GREETING_TARGET").unwrap_or_else(|| "rcell".into())
+                var("GREETING_TARGET").unwrap_or_else(|| "cytra".into())
             ))),
             _ => Ok(Response::not_found()),
         }
@@ -231,4 +231,4 @@ impl App {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [Counter]);
+cytra_sdk::app!(worker = App, actors = [Counter]);

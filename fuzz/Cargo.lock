@@ -1529,7 +1529,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rcell-fuzz"
+name = "cytra-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
@@ -1538,14 +1538,14 @@ dependencies = [
  "libfuzzer-sys",
  "local-s3",
  "object_store",
- "rcell-logic",
- "rcell-sim",
+ "cytra-logic",
+ "cytra-sim",
  "tempfile",
  "tokio",
 ]
 
 [[package]]
-name = "rcell-logic"
+name = "cytra-logic"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1555,13 +1555,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "rcell-sim"
+name = "cytra-sim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "futures-util",
- "rcell-logic",
+ "cytra-logic",
  "serde_json",
 ]
 

@@ -1,6 +1,6 @@
 # Tessera: a render farm
 
-Tessera renders deep Mandelbrot zooms on an rcell fleet. A job is a 1024x1024
+Tessera renders deep Mandelbrot zooms on an cytra fleet. A job is a 1024x1024
 image in 64 tiles. Each job runs as a workflow, its tiles go out on a queue,
 and consumers on every node render them in wasm (supersampled, 16 samples a pixel, up to 8,000
 iterations a sample). Each tile is stored once in the job's cell, which also
@@ -48,7 +48,7 @@ queue tiles / tiles-retry ──▶ worker.queue on any node:
 - **The worker** (`src/lib.rs`) routes `/api/...` and consumes both queues.
   It handles one tile a batch: `Job.claim`, render (with a `Job.progress`
   call every 2 s, checked every 12 rows), `Job.submit`. It names its node
-  with `var("RCELL_NODE_ID")`. Progress reports are rare on purpose: each
+  with `var("CYTRA_NODE_ID")`. Progress reports are rare on purpose: each
   is a durable event in the job's cell, which all of the job's consumers
   share. Reporting every 12 rows made renders four times slower.
 - **`src/fractal.rs`** is the maths: IEEE doubles and integers only, no
@@ -71,7 +71,7 @@ can look lost. The job's cell is the one writer of the tiles, so it decides:
   a **discarded** duplicate. It is compared with the stored bytes and
   logged as `same` or `differs` (`differs` would be a determinism bug).
 
-The farm spreads over the fleet because rcell hands each leased batch to the
+The farm spreads over the fleet because cytra hands each leased batch to the
 live node with the fewest batches in flight (see the root README, Queues).
 `max_concurrency` is 9 for `tiles` and 3 for `tiles-retry`.
 
@@ -94,7 +94,7 @@ that a tile never changes.
 ```sh
 just render-demo
 # or:
-cargo build -p rcell --release
+cargo build -p cytra --release
 (cd examples/render && cargo build --release --target wasm32-wasip2)
 node examples/render/tools/demo.mjs
 ```

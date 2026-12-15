@@ -1,4 +1,4 @@
-# rcell
+# cytra
 
 Self-hosted, distributed **actors written in Rust**.
 
@@ -8,7 +8,7 @@ Self-hosted, distributed **actors written in Rust**.
 16 actors on 3 nodes while two nodes are killed with `kill -9`. 2,381 paints,
 0 lost, 0 duplicated. [Full video (48 s)](docs/media/canvas.mp4).*
 
-rcell runs Durable-Object-style actors on your own machines, with celld's fleet
+cytra runs Durable-Object-style actors on your own machines, with celld's fleet
 model: nodes share nothing but an S3-compatible bucket, a conditional write gives
 one node ownership of an actor under a fencing epoch, every actor is a SQLite
 database replicated to the bucket, and a write is acknowledged only after it is
@@ -34,13 +34,13 @@ for what was studied, reused, and rebuilt, and why.
 
 Everything can be developed and tested **completely locally**: the repo ships
 `local-s3`, a small S3-compatible server with correct conditional writes, and
-`rcell dev` embeds it, so you need no cloud account, no Docker, and no emulator.
+`cytra dev` embeds it, so you need no cloud account, no Docker, and no emulator.
 
 ## Quick start
 
 ```sh
 nix develop                      # Rust + wasm32-wasip2, wasm-tools, awscli, just
-cargo run -p rcell -- dev examples/counter
+cargo run -p cytra -- dev examples/counter
 ```
 
 ```sh
@@ -52,14 +52,14 @@ curl -XPUT -d hi localhost:9876/kv/greeting     # KV namespace
 curl -XPOST 'localhost:9876/counter/a/alarm?in=1000'   # alarm adds 100
 ```
 
-`rcell dev` starts an embedded S3 server (state in `.rcell/dev`), builds the
+`cytra dev` starts an embedded S3 server (state in `.cytra/dev`), builds the
 component, deploys it, starts one node, and rebuilds and redeploys on every
 source change while keeping actor state. `--clean` starts from empty state.
 
 ## Writing actors
 
 ```rust
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 
 pub struct Counter;
 
@@ -81,7 +81,7 @@ impl Actor for Counter {
 }
 
 // `/<class>/<name>/...` routes to actors; or bring your own `Worker`.
-rcell_sdk::app!(actors = [Counter]);
+cytra_sdk::app!(actors = [Counter]);
 ```
 
 Build with `cargo build --release --target wasm32-wasip2` (`crate-type = ["cdylib"]`).
@@ -171,7 +171,7 @@ writes made so far commit, the head is released only after they are durable,
 and storage is read-only for the rest of the event. Handlers that do not set
 `STREAM_REQUESTS` get `req.body` buffered, as before.
 
-The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
+The platform surface, defined in [wit/cytra.wit](wit/cytra.wit):
 
 | | |
 | --- | --- |
@@ -188,10 +188,10 @@ The platform surface, defined in [wit/rcell.wit](wit/rcell.wit):
 | Streams | `stream::request_body()` reads a request incrementally, `stream::respond()` writes a response as it is produced, `stub.fetch_streaming()` and `stream::fetch()` stream both ways, `StreamedResponse::respond()` proxies without copying |
 | Queues | `Queue::new("BINDING").send(body, opts)` / `send_batch`, acknowledged once durable; `Worker::queue(batch)` consumes with per-message `ack`/`retry`, batching, delays, retries and a dead-letter queue; at least once, each queue is a replicated cell |
 | Workflows | `WorkflowEntrypoint::run(event, step)` with durable `step.do_`, `do_with` (retries, backoff), `sleep`, `sleep_until`, `wait_for_event`; `Workflow::new("BINDING").create/get`, `status`, `pause`, `resume`, `terminate`, `send_event`; each instance is a replicated cell, replayed on resume |
-| Other | `var()` (`var("RCELL_NODE_ID")` names the node running the event, unless the app sets that variable), outbound `fetch()`, `log::*`, `now_ms()` |
-| Limits | 128 MB memory per instance; 30 s per event without progress, including time spent waiting in host calls (a streamed body resets it on progress); buffered bodies and buffered `fetch` responses up to 100 MB, streamed bodies unlimited; application SQL: one statement per call, 10 s per statement, 100,000 rows and 64 MB per result, no transaction control, ATTACH, temporary tables, virtual tables other than FTS3/4/5 and R-Tree, pragmas outside an allowlist, or `_rcell_`/`_litestream_` tables; re-entrant calls run on a second instance of the actor (shared storage, not in-memory fields), nested up to 4 deep |
+| Other | `var()` (`var("CYTRA_NODE_ID")` names the node running the event, unless the app sets that variable), outbound `fetch()`, `log::*`, `now_ms()` |
+| Limits | 128 MB memory per instance; 30 s per event without progress, including time spent waiting in host calls (a streamed body resets it on progress); buffered bodies and buffered `fetch` responses up to 100 MB, streamed bodies unlimited; application SQL: one statement per call, 10 s per statement, 100,000 rows and 64 MB per result, no transaction control, ATTACH, temporary tables, virtual tables other than FTS3/4/5 and R-Tree, pragmas outside an allowlist, or `_cytra_`/`_litestream_` tables; re-entrant calls run on a second instance of the actor (shared storage, not in-memory fields), nested up to 4 deep |
 
-Application config is `rcell.json`, the analogue of `wrangler.json`:
+Application config is `cytra.json`, the analogue of `wrangler.json`:
 
 ```json
 {
@@ -284,7 +284,7 @@ impl WorkflowEntrypoint for SignupFlow {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [], workflows = [SignupFlow]);
+cytra_sdk::app!(worker = App, actors = [], workflows = [SignupFlow]);
 // elsewhere: Workflow::new("SIGNUP").create(Some("ann"), &params)?.status()?
 ```
 
@@ -307,8 +307,8 @@ most 16 MiB together, since every replay receives all of them; a result over
 either limit fails its step the same way, and `send_event` refuses an event
 that would pass the total. Sleeps and retry back-offs
 store their deadline and arm the instance's alarm, so a waiting instance
-holds no wasm instance and survives failover. `rcell workflows list SIGNUP`
-and `rcell workflows status SIGNUP <id>` inspect instances.
+holds no wasm instance and survives failover. `cytra workflows list SIGNUP`
+and `cytra workflows status SIGNUP <id>` inspect instances.
 
 Events work as on Cloudflare (`step.waitForEvent` / `instance.sendEvent`):
 
@@ -336,17 +336,17 @@ stored event without waiting again.
 ## Running a fleet
 
 ```sh
-export RCELL_BUCKET=s3://my-bucket            # plus --endpoint for R2/MinIO/local-s3
-rcell deploy examples/counter
-rcell node --node-id a --listen 0.0.0.0:8080 --internal-listen 10.0.0.12:8081
-rcell node --node-id b --listen 0.0.0.0:8080 --internal-listen 10.0.0.13:8081
-rcell diagnose      # storage self-test + probe of every live node
-rcell cells         # actor instances and their owners
-rcell d1 migrations apply DB --path examples/assets-d1
-rcell d1 execute DB --command "SELECT * FROM notes"
+export CYTRA_BUCKET=s3://my-bucket            # plus --endpoint for R2/MinIO/local-s3
+cytra deploy examples/counter
+cytra node --node-id a --listen 0.0.0.0:8080 --internal-listen 10.0.0.12:8081
+cytra node --node-id b --listen 0.0.0.0:8080 --internal-listen 10.0.0.13:8081
+cytra diagnose      # storage self-test + probe of every live node
+cytra cells         # actor instances and their owners
+cytra d1 migrations apply DB --path examples/assets-d1
+cytra d1 execute DB --command "SELECT * FROM notes"
 ```
 
-`rcell deploy` uploads each asset once under `deploy-assets/<sha256>` and
+`cytra deploy` uploads each asset once under `deploy-assets/<sha256>` and
 records a manifest (path, digest, size, content type, ETag) in the deployment
 record. A node keeps asset bodies in a bounded memory cache (64 MiB by
 default). Asset routing follows Cloudflare: only `GET` and `HEAD` are looked
@@ -357,7 +357,7 @@ navigate`) while other misses go to the worker; through the binding it always
 applies.
 
 `_redirects` and `_headers` at the top of the asset directory follow
-Cloudflare's syntax. `rcell deploy` parses them, stores the rules in the
+Cloudflare's syntax. `cytra deploy` parses them, stores the rules in the
 manifest, and refuses an invalid file with its line number. Patterns are
 paths with `:placeholder`s (one segment) and one `*` splat (captured as
 `:splat`); destinations and header values substitute them. Patterns match
@@ -404,9 +404,9 @@ change `connection`, `content-length` or `transfer-encoding`. With
 `run_worker_first`, both files apply only to requests made through the
 binding.
 
-`rcell d1` finds a live node through the leases in the bucket and sends the
+`cytra d1` finds a live node through the leases in the bucket and sends the
 SQL to its internal listener, signed with the fleet secret; the node routes it
-to the database's owner as it routes a worker's binding call. `rcell dev`
+to the database's owner as it routes a worker's binding call. `cytra dev`
 applies pending migrations at start and after every redeploy, and redeploys
 when the sources, the asset directory or a migrations directory change.
 Migrations are recorded in `d1_migrations` (wrangler's table), each applied
@@ -435,7 +435,7 @@ requests (accepting the old form would reopen replays). Upgrade a fleet
 from an earlier version by stopping every node, then starting them on the
 new version; later releases keep the wire format or say so here.
 
-Node options for the protocol (`rcell node --help`): followers per cell
+Node options for the protocol (`cytra node --help`): followers per cell
 epoch (`--followers`, default 1; 0 is the bucket proof only), the chain size
 above which a restore is paged, how often a cell snapshots itself, the epoch
 GC grace period, and resident-cell and memory limits for shedding.
@@ -449,13 +449,13 @@ just verify   # specs, tests, a simulation soak, simulator trace conformance, fu
 
 - `specs/`: the TLA+ specifications, each configuration with a pinned
   verdict (`just specs`); see [docs/verification.md](docs/verification.md).
-- `crates/rcell-sim`: deterministic simulation of the protocol code over
+- `crates/cytra-sim`: deterministic simulation of the protocol code over
   thousands of seeded adversarial schedules, with every deliberately broken
   variant required to be caught.
-- `crates/rcell/tests/hardening.rs`: alarms retried after an outbound call
+- `crates/cytra/tests/hardening.rs`: alarms retried after an outbound call
   and a failure, unproven KV writes refused, the SQL guard, host-call
   deadlines.
-- `crates/rcell/tests/protocol.rs`: fleet durability through an owner's
+- `crates/cytra/tests/protocol.rs`: fleet durability through an owner's
   upload outage
   and an owner crash, a dead follower replaced, epoch GC, paged restore,
   placement, shedding, rebalancing, and spec traces of a fleet run checked
@@ -466,21 +466,21 @@ just verify   # specs, tests, a simulation soak, simulator trace conformance, fu
 - `crates/local-s3/tests/conformance.rs`: the four conditional writes celld's
   storage probe requires, ranged reads, listing with pagination, bulk delete,
   multipart, all through the real `object_store` S3 client.
-- `crates/rcell/tests/ltx_spike.rs`: the replication contract rcell relies on
+- `crates/cytra/tests/ltx_spike.rs`: the replication contract cytra relies on
   (every epoch prefix is self-contained after its first sync).
-- `crates/rcell/tests/fleet.rs`: real wasm components on in-process fleets:
+- `crates/cytra/tests/fleet.rs`: real wasm components on in-process fleets:
   storage, rollback, RPC, KV, R2, alarms, re-entrant calls on one node and
   across nodes, two-node single
   ownership under 40 concurrent writes, failover after a crash, idle
   eviction and restore, a fenced owner never acknowledging, cron exactly once
   per occurrence across two nodes, and redeploys that keep state.
-- `crates/rcell/tests/assets_d1.rs`: the `examples/assets-d1` component:
+- `crates/cytra/tests/assets_d1.rs`: the `examples/assets-d1` component:
   asset serving, 304s, redirects, SPA fallback, nearest 404 page,
   `run_worker_first`, the assets binding, the content-addressed upload; D1
   CRUD from two nodes with one owner, batch rollback, read-only queries that
-  upload nothing, migrations applied once, D1 from an actor, the `rcell d1`
+  upload nothing, migrations applied once, D1 from an actor, the `cytra d1`
   path, and failover with every acknowledged write intact.
-- `crates/rcell/tests/websockets_streaming.rs`: examples/chat on in-process
+- `crates/cytra/tests/websockets_streaming.rs`: examples/chat on in-process
   fleets: a chat room with clients on two nodes, tags, attachments surviving
   hibernation, owner failover with sockets kept open, edge node death, sends
   and streamed responses held by the output gate, a 300 MB streamed response
@@ -490,7 +490,7 @@ just verify   # specs, tests, a simulation soak, simulator trace conformance, fu
   actor pinned while connected, a worker's request-scoped socket), their
   sends held by the output gate, and the close event after an owner
   failover.
-- `crates/rcell/tests/queues_workflows.rs`: the
+- `crates/cytra/tests/queues_workflows.rs`: the
   [queues-workflows example](examples/queues-workflows/src/lib.rs) on
   in-process fleets: send and consume, batching, retries then the
   dead-letter queue, delayed delivery, redelivery after the owner crashes,
@@ -512,11 +512,11 @@ and refuses a store that ignores conditions.
 
 | path | |
 | --- | --- |
-| `wit/rcell.wit` | the host/guest contract |
-| `crates/rcell-sdk` | the guest SDK actors are written with |
-| `crates/rcell` | the node, CLI, and `rcell dev` |
-| `crates/rcell-logic` | the coordination protocol: decisions and the per-cell orchestration |
-| `crates/rcell-sim` | deterministic simulation of the protocol |
+| `wit/cytra.wit` | the host/guest contract |
+| `crates/cytra-sdk` | the guest SDK actors are written with |
+| `crates/cytra` | the node, CLI, and `cytra dev` |
+| `crates/cytra-logic` | the coordination protocol: decisions and the per-cell orchestration |
+| `crates/cytra-sim` | deterministic simulation of the protocol |
 | `specs` | TLA+ specifications, pinned verdicts, conformance configs |
 | `fuzz` | cargo-fuzz targets |
 | `crates/local-s3` | local S3-compatible server (library + binary) |

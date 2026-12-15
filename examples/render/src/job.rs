@@ -19,8 +19,8 @@
 //! JSON header, then the tile's RGB bytes.
 use crate::fractal::{fnv64, Spec};
 use crate::protocol::*;
-use rcell_sdk::prelude::*;
-use rcell_sdk::serde_json::{self, json, Value};
+use cytra_sdk::prelude::*;
+use cytra_sdk::serde_json::{self, json, Value};
 
 const VIEWER: &str = "viewer";
 

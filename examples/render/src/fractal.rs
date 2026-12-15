@@ -5,7 +5,7 @@
 //!
 //! A view is a centre and a scale (complex units per pixel). They travel as
 //! the hex of the f64 bits, so no decimal round trip can move them.
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// Palettes: stops of 0xRRGGBB, cycled every `cycle` iterations.

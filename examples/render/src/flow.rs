@@ -17,8 +17,8 @@
 use crate::farm::Listing;
 use crate::fractal::Spec;
 use crate::protocol::*;
-use rcell_sdk::prelude::*;
-use rcell_sdk::serde_json::{json, Value};
+use cytra_sdk::prelude::*;
+use cytra_sdk::serde_json::{json, Value};
 use std::time::Duration;
 
 /// How long the workflow waits for the `rendered` event before it checks.

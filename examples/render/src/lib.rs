@@ -1,4 +1,4 @@
-//! Tessera, a render farm on rcell. A job renders a Mandelbrot view in
+//! Tessera, a render farm on cytra. A job renders a Mandelbrot view in
 //! tiles: a workflow fans the tiles out on a queue, consumers on every node
 //! render them in wasm, and the job's cell stores each tile once and streams
 //! it to the job's viewers as it lands.
@@ -26,8 +26,8 @@ mod png;
 mod protocol;
 
 use protocol::*;
-use rcell_sdk::prelude::*;
-use rcell_sdk::serde_json::{self, json, Value};
+use cytra_sdk::prelude::*;
+use cytra_sdk::serde_json::{self, json, Value};
 
 fn valid_id(id: &str) -> bool {
     (1..=48).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -127,7 +127,7 @@ impl Worker for App {
     }
 
     fn queue(batch: MessageBatch) -> Result<()> {
-        let node = var("RCELL_NODE_ID").unwrap_or_else(|| "?".into());
+        let node = var("CYTRA_NODE_ID").unwrap_or_else(|| "?".into());
         for m in &batch.messages {
             match render(m, &node) {
                 Ok(()) => m.ack(),
@@ -141,4 +141,4 @@ impl Worker for App {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [job::Job, farm::Farm], workflows = [flow::RenderJob]);
+cytra_sdk::app!(worker = App, actors = [job::Job, farm::Farm], workflows = [flow::RenderJob]);
