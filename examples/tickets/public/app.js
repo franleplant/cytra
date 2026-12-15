@@ -20,7 +20,9 @@ for (const c of clients) {
 }
 
 function status() {
-  const missing = clients.filter((c) => !(c.open && c.synced)).length;
+  // A routine idle sync is not a reconnect: count a section only when its
+  // socket is closed or its sync has gone unanswered for a while.
+  const missing = clients.filter((c) => !c.open || (!c.synced && Date.now() - c.syncSentAt > 3000)).length;
   $("status").textContent = missing ? `${missing} section${missing > 1 ? "s" : ""} reconnecting…` : "live";
   $("status").className = `status ${missing ? "wait" : "live"}`;
 }
