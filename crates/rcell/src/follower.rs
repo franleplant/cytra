@@ -103,11 +103,11 @@ fn retry_eintr(mut call: impl FnMut() -> libc::c_int) -> std::io::Result<()> {
     }
 }
 
-/// Order a file's data before anything written after it (macOS
-/// `F_BARRIERFSYNC`, much cheaper than a full flush), so a rename that
-/// publishes the file can never reach stable storage ahead of its contents.
-/// Falls back to `F_FULLFSYNC` where barriers are unsupported. Elsewhere
-/// `fsync` is already stable, so ordering holds.
+/// Hand a file's data to the device and order it before anything written
+/// after it, so a rename that publishes the file can never reach stable
+/// storage ahead of its contents. On macOS that is `F_BARRIERFSYNC` (an
+/// fsync plus a barrier, much cheaper than a full flush), or `F_FULLFSYNC`
+/// where barriers are unsupported. Elsewhere `fsync` is already stable.
 fn barrier(f: &std::fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -197,8 +197,7 @@ fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = std::fs::File::create(&tmp)?;
     f.write_all(bytes)?;
-    fsync(&f)?;
-    // The contents are stable before the rename that publishes them.
+    // The contents are ordered before the rename that publishes them.
     barrier(&f)?;
     std::fs::rename(&tmp, path)?;
     fsync_dir(path.parent().unwrap_or(Path::new(".")))
@@ -209,6 +208,20 @@ impl FollowerStore {
         std::fs::create_dir_all(&root)?;
         let flusher = Flusher::new(&root)?;
         Ok(FollowerStore { root, locks: Mutex::new(HashMap::new()), flusher, ready: Mutex::new(Default::default()) })
+    }
+
+    /// Make what `load` read stable before an answer that did not just
+    /// `save` reports it. The state on disk can be ahead of stable storage:
+    /// a crash or an error after an earlier rename and before its directory
+    /// fsync or its flush. So fsync the cell's directory (the rename), then
+    /// flush.
+    fn settle(&self, cell: &str) -> Result<()> {
+        let dir = self.dir(cell);
+        if dir.exists() {
+            fsync_dir(&dir)?;
+        }
+        self.flusher.flush()?;
+        Ok(())
     }
 
     /// The lock that serializes changes to `cell`.
@@ -272,10 +285,9 @@ impl FollowerStore {
                 self.save(&r.cell, &st)?;
             }
         }
-        // Every answer reports the state on disk, which may be ahead of
-        // stable storage (a resend after a failed flush, or after a crash
-        // between the rename and the flush): flush before answering.
-        self.flusher.flush()?;
+        if !matches!(&res, Ok(a) if a.appended) {
+            self.settle(&r.cell)?;
+        }
         Ok(res)
     }
 
@@ -285,7 +297,7 @@ impl FollowerStore {
         let _g = lock.lock().unwrap();
         let mut st = self.load(&r.cell)?;
         if !r.seal {
-            self.flusher.flush()?;
+            self.settle(&r.cell)?;
             return Ok(st.fragments.get(&r.epoch).copied());
         }
         let frag = st.seal(r.epoch);
