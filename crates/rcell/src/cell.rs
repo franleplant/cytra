@@ -17,7 +17,7 @@ use crate::body::{BodyStream, SharedBody};
 use crate::engine::{self, EventCtx, Instance, LoadedApp};
 use crate::node::{cell_channel, Node};
 use crate::replica::{own_key, HostEnv};
-use crate::types::{enc, now_ms, Event, HttpResp, KvOp, NodeLease, OwnRecord, Reply, Scope};
+use crate::types::{enc, now_ms, Event, HttpResp, KvOp, NodeLease, OwnRecord, QueueOp, Reply, Scope};
 use crate::ws::{OutFrame, UNKNOWN_WS};
 use anyhow::{anyhow, bail, Result};
 use rcell_logic::env::Env;
@@ -80,6 +80,9 @@ impl SharedReply {
         }
     }
 }
+
+/// Most queue sends one transaction (and one durability proof) covers.
+const MAX_SEND_BATCH: usize = 256;
 
 pub fn spawn(node: Arc<Node>, scope: Scope, gen: u64) -> CellHandle {
     let (tx, rx) = cell_channel();
@@ -203,6 +206,8 @@ async fn run(
     if matches!(scope, Scope::Actor { .. }) {
         report_stale_clients(&node, &scope, cell.conn());
     }
+    // A message taken while gathering a batch of queue sends, served next.
+    let mut held: Option<CellMsg> = None;
     loop {
         // Work that waits for no one: upload what the fleet acknowledged,
         // notice a finished hydration, compact, collect old epochs.
@@ -217,13 +222,19 @@ async fn run(
         }
         // Re-entrant calls normally arrive while an event waits (and are
         // served inside it); one that arrives late is an ordinary event.
-        let next = async {
-            tokio::select! {
-                m = rx.recv() => m,
-                Some(m) = cell.reentry_rx.recv() => Some(m),
+        let msg = match held.take() {
+            Some(m) => Ok(Some(m)),
+            None => {
+                let next = async {
+                    tokio::select! {
+                        m = rx.recv() => m,
+                        Some(m) = cell.reentry_rx.recv() => Some(m),
+                    }
+                };
+                tokio::time::timeout(node.cfg.idle_evict, next).await
             }
         };
-        let msg = match tokio::time::timeout(node.cfg.idle_evict, next).await {
+        let msg = match msg {
             Ok(Some(m)) => m,
             Ok(None) => break,
             // An actor with outbound connections open stays resident: the
@@ -246,6 +257,43 @@ async fn run(
             }
         };
         match msg {
+            CellMsg::Event { event: Event::Queue { op: QueueOp::Send { messages } }, body: None, reply, .. }
+                if matches!(cell.kind, Kind::Queue { .. }) =>
+            {
+                // Sends queued behind this one join it (group commit): the
+                // queue cell is one writer for every producer in the fleet.
+                let mut sends = vec![messages];
+                let mut replies = vec![reply];
+                while sends.len() < MAX_SEND_BATCH {
+                    match rx.try_recv() {
+                        Ok(CellMsg::Event { event: Event::Queue { op: QueueOp::Send { messages } }, body: None, reply, .. }) => {
+                            sends.push(messages);
+                            replies.push(reply);
+                        }
+                        Ok(other) => {
+                            held = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let outs = cell.handle_sends(&node, sends).await;
+                if cell.fenced {
+                    node.remove_cell(&scope, gen);
+                }
+                for (reply, out) in replies.into_iter().zip(outs) {
+                    let _ = reply.send(out);
+                }
+                if cell.fenced {
+                    tracing::error!(scope = %scope.display(), epoch = cell.epoch, "cell fenced: lost ownership or durability");
+                    if let Some(CellMsg::Event { reply, .. }) = held.take() {
+                        let _ = reply.send(CellOutcome::Retry);
+                    }
+                    cell.stop(&node, false).await;
+                    drain_all(&node, &scope, gen, rx, &mut cell).await;
+                    return;
+                }
+            }
             CellMsg::Event { event, chain, body, reply } => {
                 let reply = SharedReply::new(reply);
                 let out = cell.handle(&node, event, chain, body, &reply).await;
@@ -762,23 +810,43 @@ impl ActiveCell {
             }
         };
         let _ = (d1_wrote, before);
+        let alarm_before = alarm_before.map(|a| a.0);
+        match self.finish(node, has_alarm, is_alarm, is_actor, alarm_before, effects, outbox).await? {
+            Some(why) => Ok(not_acked(why)),
+            None => Ok(reply),
+        }
+    }
+
+    /// After an event's (or a batch's) writes: prove them durable (the output
+    /// gate), keep the wake hints in step with the alarm, start the effects,
+    /// and release WebSocket output. `Some(why)` when the writes are not
+    /// acknowledged (the cell is fenced).
+    #[allow(clippy::too_many_arguments)]
+    async fn finish(
+        &mut self,
+        node: &Arc<Node>,
+        has_alarm: bool,
+        is_alarm: bool,
+        is_actor: bool,
+        alarm_before: Option<i64>,
+        mut effects: Vec<Effect>,
+        outbox: Vec<OutFrame>,
+    ) -> Result<Option<String>> {
         if self.fenced {
             // A commit point inside the event could not prove durability.
-            return Ok(not_acked("write not acknowledged: durability was not proven".into()));
+            return Ok(Some("write not acknowledged: durability was not proven".into()));
         }
         // Whatever the event committed (including schema changes) shows up
         // as captured frames.
-        {
-            if let Err(e) = self.make_durable(node).await {
-                self.fenced = true;
-                // Never acknowledge (and start nothing): the write may not
-                // survive.
-                return Ok(not_acked(format!("write not acknowledged: {e:#}")));
-            }
+        if let Err(e) = self.make_durable(node).await {
+            self.fenced = true;
+            // Never acknowledge (and start nothing): the write may not
+            // survive.
+            return Ok(Some(format!("write not acknowledged: {e:#}")));
         }
         if has_alarm {
             let alarm_after = engine::read_alarm(self.conn())?.map(|a| a.0);
-            let changed = alarm_after != alarm_before.map(|a| a.0);
+            let changed = alarm_after != alarm_before;
             // Service cells reconcile their hints on every alarm event, as an
             // actor does for a stale one.
             if changed || (is_alarm && !is_actor) {
@@ -803,7 +871,41 @@ impl ActiveCell {
         }
         // The output gate is open: the event's writes are durable.
         node.ws_flush(&self.scope, outbox);
-        Ok(reply)
+        Ok(None)
+    }
+
+    /// Queue sends that waited behind one another: one transaction, one
+    /// frame and one durability proof for all of them. Each reply is sent
+    /// only after that proof, as for a single send.
+    async fn handle_sends(&mut self, node: &Arc<Node>, sends: Vec<Vec<crate::types::QueueSend>>) -> Vec<CellOutcome> {
+        let n = sends.len();
+        let failed = |scope: &Scope, e: &anyhow::Error| CellOutcome::Failed(format!("{}: {e:#}", scope.display()));
+        let alarm_before = match engine::read_alarm(self.conn()) {
+            Ok(a) => a.map(|a| a.0),
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                return (0..n).map(|_| failed(&self.scope, &e)).collect();
+            }
+        };
+        let results = {
+            let Kind::Queue { name, conn } = &self.kind else { unreachable!("sends batched for a queue cell only") };
+            crate::queue::send_batch(conn, node, name, &sends)
+        };
+        let results = match results {
+            Ok(r) => r,
+            Err(e) => return (0..n).map(|_| failed(&self.scope, &e)).collect(),
+        };
+        match self.finish(node, true, false, false, alarm_before, Vec::new(), Vec::new()).await {
+            Ok(None) => results
+                .into_iter()
+                .map(|r| match r {
+                    Ok(()) => CellOutcome::Done(Reply::Unit, None),
+                    Err(e) => failed(&self.scope, &e),
+                })
+                .collect(),
+            Ok(Some(why)) => (0..n).map(|_| CellOutcome::Done(Reply::Error { message: why.clone() }, None)).collect(),
+            Err(e) => (0..n).map(|_| failed(&self.scope, &e)).collect(),
+        }
     }
 
     fn kv_event(&mut self, op: KvOp) -> Result<Reply> {

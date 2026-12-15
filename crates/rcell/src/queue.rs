@@ -157,6 +157,52 @@ fn next_wake(conn: &Connection, c: &QueueConsumer, now: i64) -> Result<Option<i6
     })
 }
 
+fn insert_messages(c: &Connection, messages: &[QueueSend], now: i64) -> Result<()> {
+    for m in messages {
+        c.execute(
+            "INSERT INTO q_messages(id, body, content_type, timestamp_ms, attempts, visible_ms) VALUES (?, ?, ?, ?, 0, ?)",
+            params![
+                uuid::Uuid::new_v4().simple().to_string(),
+                m.body,
+                m.content_type,
+                now,
+                now + m.delay_seconds as i64 * 1000
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Several producers' sends to the queue cell `name`, in arrival order, in
+/// one transaction (so one frame and one durability proof cover them all).
+/// Each send has its own savepoint: one that fails leaves the others. The
+/// outer error is a failure of the whole transaction (nothing committed).
+pub fn send_batch(conn: &Connection, node: &Arc<Node>, name: &str, sends: &[Vec<QueueSend>]) -> Result<Vec<Result<()>>> {
+    let app = node.app().ok_or_else(|| anyhow!("no deployment loaded"))?;
+    let consumer = app.config.queue_consumer(name).cloned();
+    let now = now_ms();
+    in_txn(conn, |c| {
+        let mut out = Vec::with_capacity(sends.len());
+        for messages in sends {
+            c.execute_batch("SAVEPOINT send")?;
+            match insert_messages(c, messages, now) {
+                Ok(()) => {
+                    c.execute_batch("RELEASE send")?;
+                    out.push(Ok(()));
+                }
+                Err(e) => {
+                    c.execute_batch("ROLLBACK TO send; RELEASE send")?;
+                    out.push(Err(e));
+                }
+            }
+        }
+        if let Some(cons) = &consumer {
+            set_alarm(c, next_wake(c, cons, now)?)?;
+        }
+        Ok(out)
+    })
+}
+
 /// Handle one event of the queue cell `name`.
 pub async fn event(
     conn: &Connection,
@@ -175,18 +221,7 @@ pub async fn event(
         Event::Queue { op: QueueOp::Send { messages } } => {
             let now = now_ms();
             in_txn(conn, |c| {
-                for m in &messages {
-                    c.execute(
-                        "INSERT INTO q_messages(id, body, content_type, timestamp_ms, attempts, visible_ms) VALUES (?, ?, ?, ?, 0, ?)",
-                        params![
-                            uuid::Uuid::new_v4().simple().to_string(),
-                            m.body,
-                            m.content_type,
-                            now,
-                            now + m.delay_seconds as i64 * 1000
-                        ],
-                    )?;
-                }
+                insert_messages(c, &messages, now)?;
                 if let Some(cons) = &consumer {
                     set_alarm(c, next_wake(c, cons, now)?)?;
                 }
