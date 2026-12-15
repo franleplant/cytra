@@ -540,6 +540,7 @@ and refuses a store that ignores conditions.
 | `examples/canvas` | a shared pixel canvas in 16 tile cells, with a fleet demo that kills nodes and proves the picture, logs, views and leaderboard agree |
 | `examples/render` | Tessera, a render farm: each job a workflow that fans tiles out on a queue rendered in wasm on every node, with a fleet demo that kills nodes mid-render and checks every image bit-exact against a JavaScript reference |
 | `examples/queues-workflows` | a queue consumer and a workflow |
+| `examples/saas` | a subscription SaaS whose per-tenant billing is a workflow, with a fleet demo that kills nodes mid-charge and checks every invoice was charged exactly once against a mock payment provider's ledger |
 
 ## License
 

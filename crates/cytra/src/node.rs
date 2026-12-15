@@ -158,7 +158,12 @@ pub struct Node {
     lease_now: tokio::sync::Notify,
     next_gen: AtomicU64,
     fenced: AtomicBool,
+    /// The published lease's expiry (wall clock, Unix ms) as peers judge it.
     lease_expires: AtomicI64,
+    /// The same expiry on the monotonic clock (send instant + TTL), so a
+    /// wall-clock step or a suspended machine cannot stretch the lease
+    /// locally. The node treats its lease as expired at the earlier of the two.
+    lease_deadline: Mutex<std::time::Instant>,
     lease_etag: tokio::sync::Mutex<String>,
     peer_secret: Vec<u8>,
     shutdown_tx: watch::Sender<bool>,
@@ -251,6 +256,8 @@ impl Node {
             .ok_or_else(|| anyhow!("fleet/peer-auth.json vanished"))?;
 
         let session = uuid::Uuid::new_v4().simple().to_string();
+        let etag = claim_lease(&bucket, &cfg).await?;
+        let sent_at = std::time::Instant::now();
         let started_ms = now_ms();
         let lease = NodeLease {
             node: cfg.node_id.clone(),
@@ -262,10 +269,18 @@ impl Node {
             capacity: cfg.max_resident,
             starting: true,
         };
-        // A new session overwrites this node id's previous lease. Cells the
-        // previous session owned are then taken over (their records name the
-        // old session).
-        let etag = bucket.put_json(&lease_key(&cfg.node_id), &lease).await?;
+        // The new session replaces the previous one conditionally: if the
+        // previous process is somehow still renewing, one of the two loses
+        // the race and fences. Cells the previous session owned are then
+        // taken over (their records name the old session).
+        let key = lease_key(&cfg.node_id);
+        let etag = match etag {
+            Some(old) => bucket.update_json(&key, &old, &lease).await?,
+            None => bucket.create_json(&key, &lease).await?,
+        };
+        let Cas::Applied(etag) = etag else {
+            bail!("node id {} was claimed by another session while this one started", cfg.node_id)
+        };
         let (shutdown_tx, _) = watch::channel(false);
         let (app_http, app_http_stream) = crate::egress::app_clients(cfg.deny_private_egress)?;
         let node = Arc::new(Node {
@@ -303,6 +318,7 @@ impl Node {
             next_gen: AtomicU64::new(1),
             fenced: AtomicBool::new(false),
             lease_expires: AtomicI64::new(lease.expires_ms),
+            lease_deadline: Mutex::new(sent_at + cfg.ttl),
             lease_etag: tokio::sync::Mutex::new(etag),
             peer_secret: hex::decode(auth.secret)?,
             shutdown_tx,
@@ -313,6 +329,7 @@ impl Node {
         });
         // Renew the lease before anything slow (compiling the deployment).
         tokio::spawn(node.clone().lease_loop());
+        tokio::spawn(node.clone().lease_watchdog());
         Ok(node)
     }
 
@@ -352,16 +369,31 @@ impl Node {
         self.shutdown_tx.subscribe()
     }
 
-    /// A routed request is safe only while the published lease is unexpired.
-    fn check_live(&self) -> Result<()> {
+    /// New work is accepted only while the node may answer.
+    pub(crate) fn check_live(&self) -> Result<()> {
+        self.may_answer()
+    }
+
+    /// Whether this node may still let an answer or other output leave: it
+    /// is not fenced (a graceful shutdown fences first) and its lease is
+    /// unexpired.
+    pub(crate) fn may_answer(&self) -> Result<()> {
         if self.is_fenced() {
             bail!("node is fenced");
         }
-        if now_ms() >= self.lease_expires.load(Ordering::SeqCst) {
+        if self.lease_left().is_zero() {
             self.fence("node_lease_watchdog_fence");
             bail!("node lease expired");
         }
         Ok(())
+    }
+
+    /// The time left on this node's lease: the earlier of the wall-clock and
+    /// the monotonic deadline; zero once either passed.
+    pub(crate) fn lease_left(&self) -> Duration {
+        let wall = Duration::from_millis((self.lease_expires.load(Ordering::SeqCst) - now_ms()).max(0) as u64);
+        let mono = self.lease_deadline.lock().unwrap().saturating_duration_since(std::time::Instant::now());
+        wall.min(mono)
     }
 
     /// Stop every cell without releasing it and refuse all work. Peers see
@@ -385,25 +417,80 @@ impl Node {
         }
     }
 
-    /// Graceful shutdown: release every cell and delete the lease so peers
-    /// can take over immediately.
+    /// Graceful shutdown: close client WebSockets, stop serving, release
+    /// every cell, and release the lease so peers can take over immediately.
+    /// Events still running fail ("node is fenced"); they are not answered.
     pub async fn shutdown(self: &Arc<Self>) {
         if self.is_fenced() {
             return;
         }
+        // Client WebSockets first, while the node can still dispatch: their
+        // actors get the close events.
         self.ws_shutdown().await;
+        // Then stop serving at once: no new work, and no answer leaves from
+        // here on (an event still running fails with "node is fenced").
+        // local() checks the fence under the cells lock, so no cell is
+        // spawned after this; the lease loop, the watchdog and the tick loop
+        // stop.
         if self.fenced.swap(true, Ordering::SeqCst) {
             return;
         }
         let _ = self.shutdown_tx.send(true);
-        let handles: Vec<_> = self.cells.lock().unwrap().drain().map(|(_, h)| h).collect();
-        for h in handles {
-            let (tx, rx) = oneshot::channel();
-            if h.tx.send(CellMsg::StopAndAck { reply: tx }).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+        // Stop every cell, releasing it, within a deadline: a cell that does
+        // not stop in time keeps its record, and the lease is left to lapse.
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN;
+        let mut all_stopped = true;
+        loop {
+            let handles: Vec<_> = self.cells.lock().unwrap().drain().map(|(_, h)| h).collect();
+            if handles.is_empty() {
+                break;
+            }
+            for h in handles {
+                let stop = async {
+                    let (tx, rx) = oneshot::channel();
+                    h.tx.send(CellMsg::StopAndAck { reply: tx }).await.ok()?;
+                    rx.await.ok()
+                };
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !matches!(tokio::time::timeout(left.min(Duration::from_secs(10)), stop).await, Ok(Some(()))) {
+                    all_stopped = false;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                all_stopped = false;
+                break;
             }
         }
-        let _ = self.bucket.delete(&lease_key(&self.cfg.node_id)).await;
+        let clean = all_stopped && self.cells.lock().unwrap().is_empty() && !self.lease_left().is_zero();
+        if !clean {
+            tracing::warn!(node = %self.cfg.node_id, "not every cell stopped in time (or the lease ran out); leaving the lease to lapse");
+            tracing::info!(node = %self.cfg.node_id, "node stopped");
+            return;
+        }
+        // Release the lease by replacing the record this session holds with
+        // an expired one: conditional on its ETag, so a new session that has
+        // already claimed the node id keeps its record (an unconditional
+        // delete would remove it, and peers would take its cells while it
+        // still serves them). The lease loop has stopped, and a renewal it
+        // had in flight held this lock, so no renewal follows the release.
+        let etag = self.lease_etag.lock().await;
+        let tombstone = NodeLease {
+            node: self.cfg.node_id.clone(),
+            session: self.session.clone(),
+            advertise: self.cfg.advertise.clone(),
+            expires_ms: 0,
+            started_ms: self.started_ms,
+            resident_cells: 0,
+            capacity: self.cfg.max_resident,
+            starting: false,
+        };
+        let (bucket, key) = (self.bucket.for_leases(), lease_key(&self.cfg.node_id));
+        match tokio::time::timeout(Duration::from_secs(2), bucket.update_json(&key, &etag, &tombstone)).await {
+            Ok(Ok(Cas::Applied(_))) => {}
+            Ok(Ok(Cas::Conflict)) => tracing::info!(node = %self.cfg.node_id, "the lease record changed hands; not releasing it"),
+            Ok(Err(e)) => tracing::warn!(node = %self.cfg.node_id, "releasing the lease: {e:#}"),
+            Err(_) => tracing::warn!(node = %self.cfg.node_id, "releasing the lease timed out; it expires on its own"),
+        }
         tracing::info!(node = %self.cfg.node_id, "node stopped");
     }
 
@@ -593,7 +680,14 @@ impl Node {
         if queue.send(CellMsg::Event { event, chain, body, reply: tx }).await.is_err() {
             return CellOutcome::Retry;
         }
-        rx.await.unwrap_or(CellOutcome::Retry)
+        let out = rx.await.unwrap_or(CellOutcome::Retry);
+        // An answer from this node's cell leaves only while the node may
+        // still serve: events queued or running when it fenced (or when its
+        // lease ran out) are not answered, whatever they computed.
+        match (&out, self.may_answer()) {
+            (CellOutcome::Done(..), Err(e)) => CellOutcome::Failed(format!("{}: {e}", scope.display())),
+            _ => out,
+        }
     }
 
     /// Serve a dispatch from a peer: only this node's own cells, no forwarding.
@@ -753,8 +847,10 @@ impl Node {
         let mut peers = Vec::new();
         let mut starting = HashSet::new();
         for (k, _) in self.bucket.list("nodes/").await? {
+            // The clock before the read, as in `Replica::owner_live`.
+            let asked = now_ms();
             let Some((l, _)) = self.bucket.get_json::<NodeLease>(&k).await? else { continue };
-            if l.expires_ms <= now_ms() {
+            if l.expires_ms <= asked {
                 continue;
             }
             if l.starting {
@@ -948,16 +1044,29 @@ impl Node {
 
     async fn lease_loop(self: Arc<Self>) {
         let mut shutdown = self.shutdown_rx();
+        // Renewals start every third of the TTL, counted from the start of
+        // the previous one, not from its end: a renewal's lease runs from
+        // when it started, so pausing a full period after a slow write would
+        // spend the lease's margin on the wait. A renewal slower than the
+        // period is abandoned at the period (so three attempts fit in a
+        // lease), and the next one starts at once.
         let period = self.cfg.ttl / 3;
+        let mut ticks = tokio::time::interval(period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticks.tick().await; // the first tick is immediate; start() wrote the lease
+        // Expiries this session sent: a renewal whose answer was lost may
+        // have been applied, and the record then holds one of these.
+        let mut sent: std::collections::VecDeque<(i64, std::time::Instant)> = Default::default();
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(period) => {}
+                _ = ticks.tick() => {}
                 _ = self.lease_now.notified() => {}
                 _ = shutdown.changed() => return,
             }
             if self.is_fenced() {
                 return;
             }
+            let sent_at = std::time::Instant::now();
             let expires = now_ms() + self.cfg.ttl.as_millis() as i64;
             let lease = NodeLease {
                 node: self.cfg.node_id.clone(),
@@ -970,27 +1079,95 @@ impl Node {
                 starting: !self.is_serving(),
             };
             let mut etag = self.lease_etag.lock().await;
+            // A renewal must land while the lease it extends is still valid:
+            // once that lease expires, peers may take the node's cells over
+            // (a guard band later), and a renewal accepted after that would
+            // let the node go on serving cells it no longer owns. So a
+            // renewal gets at most the time left on the current lease.
+            let left = self.lease_left();
+            if left.is_zero() {
+                drop(etag);
+                self.fence("node_lease_watchdog_fence");
+                return;
+            }
+            sent.push_back((expires, sent_at));
+            if sent.len() > 16 {
+                sent.pop_front();
+            }
             let t0 = std::time::Instant::now();
-            let res = self.bucket.update_json(&lease_key(&self.cfg.node_id), &etag, &lease).await;
+            let (bucket, key) = (self.bucket.for_leases(), lease_key(&self.cfg.node_id));
+            let res = match tokio::time::timeout(left.min(period), bucket.update_json(&key, &etag, &lease)).await {
+                Ok(res) => res,
+                Err(_) => Err(anyhow!("no answer within {} ms", t0.elapsed().as_millis())),
+            };
             tracing::debug!(node = %self.cfg.node_id, ms = t0.elapsed().as_millis() as u64, ok = res.is_ok(), "node_lease_write");
             match res {
+                Ok(Cas::Applied(_)) if self.lease_left().is_zero() => {
+                    // Applied after the lease it extends expired (a clock
+                    // stepped under the timeout): peers may have moved on.
+                    drop(etag);
+                    self.fence("node_lease_watchdog_fence");
+                    return;
+                }
                 Ok(Cas::Applied(new)) => {
                     *etag = new;
                     self.lease_expires.store(expires, Ordering::SeqCst);
+                    *self.lease_deadline.lock().unwrap() = sent_at + self.cfg.ttl;
                 }
                 Ok(Cas::Conflict) => {
-                    drop(etag);
-                    self.fence("node_lease_record_mismatch_fence");
-                    return;
-                }
-                Err(e) => {
-                    tracing::warn!("lease renewal failed: {e:#}");
-                    if now_ms() >= self.lease_expires.load(Ordering::SeqCst) {
-                        drop(etag);
-                        self.fence("node_lease_watchdog_fence");
-                        return;
+                    // The record changed under us. If it holds a renewal of
+                    // this session whose answer was lost, adopt it. Anything
+                    // else means another session took the node id: fence.
+                    let left = self.lease_left();
+                    let read = tokio::time::timeout(left.min(period), bucket.get_json::<NodeLease>(&key)).await;
+                    match read {
+                        Ok(Ok(Some((l, tag)))) if l.session == self.session && sent.iter().any(|(e, _)| *e == l.expires_ms) => {
+                            *etag = tag;
+                            // The renewal was applied before this read, and
+                            // the read finished while our lease was still
+                            // valid, so it extended a valid lease: adopt its
+                            // expiry on both clocks, and renew again at once.
+                            if !self.lease_left().is_zero() {
+                                let at = sent.iter().find(|(e, _)| *e == l.expires_ms).map(|(_, at)| *at).expect("found above");
+                                self.lease_expires.store(l.expires_ms, Ordering::SeqCst);
+                                *self.lease_deadline.lock().unwrap() = at + self.cfg.ttl;
+                            }
+                            tracing::info!(node = %self.cfg.node_id, "a lease renewal was applied but its answer was lost; adopted it");
+                            ticks.reset_immediately();
+                        }
+                        Ok(Ok(_)) => {
+                            drop(etag);
+                            self.fence("node_lease_record_mismatch_fence");
+                            return;
+                        }
+                        // No answer: try again on the next tick (the watchdog
+                        // fences at the expiry if none comes).
+                        _ => tracing::warn!(node = %self.cfg.node_id, "lease record unreadable after a conflict"),
                     }
                 }
+                Err(e) => tracing::warn!("lease renewal failed: {e:#}"),
+            }
+        }
+    }
+
+    /// Fence when the lease expires unrenewed, whether or not a request
+    /// arrives to notice it: a node that keeps cells resident past its lease
+    /// could serve them after a peer took them over. The sleep is capped so
+    /// that a clock step or a suspend is noticed within a quarter second.
+    async fn lease_watchdog(self: Arc<Self>) {
+        let mut shutdown = self.shutdown_rx();
+        loop {
+            if self.is_fenced() {
+                return;
+            }
+            let left = self.lease_left();
+            if left.is_zero() {
+                self.fence("node_lease_watchdog_fence");
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(left.min(Duration::from_millis(250))) => {}
+                _ = shutdown.changed() => return,
             }
         }
     }
@@ -1154,8 +1331,37 @@ enum ForwardError {
     AfterSend(anyhow::Error),
 }
 
+/// How long a graceful shutdown waits for its cells to stop.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(30);
+
 pub fn lease_key(node_id: &str) -> String {
     format!("nodes/{}.json", enc(node_id))
+}
+
+/// Before a new session takes over a node id, wait out the previous
+/// session's lease plus the guard band: peers judge that session's cells by
+/// its lease, and the previous process may still be alive. Returns the ETag
+/// of the record to replace, or `None` when there is none. A lease that is
+/// still being renewed after three TTLs means another process runs with
+/// this node id: an error.
+async fn claim_lease(bucket: &Bucket, cfg: &NodeConfig) -> Result<Option<String>> {
+    let key = lease_key(&cfg.node_id);
+    let give_up = std::time::Instant::now() + cfg.ttl * 3 + Duration::from_millis(crate::replica::LEASE_GUARD_MS as u64);
+    loop {
+        // The clock before the read: a lease that had expired (plus the
+        // guard band) before we asked cannot be valid when the answer comes.
+        let asked = now_ms();
+        let Some((l, tag)) = bucket.get_json::<NodeLease>(&key).await? else { return Ok(None) };
+        let until = l.expires_ms + crate::replica::LEASE_GUARD_MS;
+        if until <= asked {
+            return Ok(Some(tag));
+        }
+        if std::time::Instant::now() > give_up {
+            bail!("node id {} is held by a live session; is another process running with it?", cfg.node_id);
+        }
+        tracing::info!(node = %cfg.node_id, wait_ms = until - asked, "waiting out the previous session's lease");
+        tokio::time::sleep(Duration::from_millis((until - asked).clamp(1, 500) as u64)).await;
+    }
 }
 
 /// A cell's channel capacity; senders wait when it is full (backpressure).

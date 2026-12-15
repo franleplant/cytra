@@ -149,11 +149,21 @@ impl Fleet {
 
     /// A local S3 server with one bucket and an engine; nothing deployed.
     pub async fn start() -> Fleet {
+        Fleet::start_behind(|r| r).await
+    }
+
+    /// Like [`Fleet::start`], with the S3 server's router wrapped by `wrap`
+    /// (to delay or fail chosen requests).
+    #[allow(dead_code)]
+    pub async fn start_behind(wrap: impl FnOnce(axum::Router) -> axum::Router) -> Fleet {
         init_tracing();
         let dir = tempfile::tempdir().unwrap();
         let s3 = local_s3::LocalS3::new(dir.path().join("s3")).unwrap();
         s3.create_bucket("fleet").unwrap();
-        let addr = s3.spawn("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = wrap(s3.router());
+        tokio::spawn(async move { axum::serve(listener, app).await });
         let builder = AmazonS3Builder::new()
             .with_endpoint(format!("http://{addr}"))
             .with_allow_http(true)
@@ -164,7 +174,8 @@ impl Fleet {
             .with_conditional_put(S3ConditionalPut::ETagMatch);
         let bucket = Bucket {
             store: Arc::new(builder.clone().build().unwrap()),
-            fault_store: Arc::new(builder.build().unwrap()),
+            fault_store: Arc::new(builder.clone().build().unwrap()),
+            lease_store: Arc::new(cytra::bucket::lease_client(builder).build().unwrap()),
             prefix: String::new(),
             name: "fleet".into(),
         };
@@ -180,6 +191,11 @@ impl Fleet {
     }
 
     pub async fn node(&self, id: &str, tweak: impl FnOnce(&mut NodeConfig)) -> Running {
+        self.try_node(id, tweak).await.unwrap()
+    }
+
+    /// Like [`Fleet::node`], returning a start that failed.
+    pub async fn try_node(&self, id: &str, tweak: impl FnOnce(&mut NodeConfig)) -> anyhow::Result<Running> {
         let mut cfg = NodeConfig::new(id, self.dir.path().join(id));
         // Long enough that a renewal delayed by a loaded test machine does not
         // fence a healthy node; failover tests wait out this lease.
@@ -188,9 +204,7 @@ impl Fleet {
         cfg.exit_on_fence = false;
         tweak(&mut cfg);
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        cytra::start_node(cfg, self.bucket.clone(), self.engine.clone(), any, any)
-            .await
-            .unwrap()
+        cytra::start_node(cfg, self.bucket.clone(), self.engine.clone(), any, any).await
     }
 
     pub async fn owner(&self, scope: &Scope) -> Option<OwnRecord> {

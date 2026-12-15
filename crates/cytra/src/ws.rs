@@ -245,6 +245,12 @@ impl Node {
         if frames.is_empty() {
             return;
         }
+        // A fenced node (or one whose lease ran out) sends nothing: a peer
+        // may own the actor by now.
+        if let Err(e) = self.may_answer() {
+            tracing::debug!(scope = %scope.display(), "dropping {} WebSocket frames: {e}", frames.len());
+            return;
+        }
         let me = self.edge();
         let mut lost = Vec::new();
         let mut remote: Vec<(WsEdge, Vec<(String, WsOut)>)> = Vec::new();
@@ -342,7 +348,16 @@ impl Node {
                     frames.push((conn, out));
                 }
             }
-            let missing = match self.send_to_edge(&edge, frames).await {
+            // Queued while the node could still answer; checked again now,
+            // as the node may have fenced (or its lease run out) since.
+            if let Err(e) = self.may_answer() {
+                tracing::debug!(edge = %edge.node, "dropping {} queued WebSocket frames: {e}", frames.len());
+                continue;
+            }
+            // The frames may leave only while the lease holds, so the send
+            // gets no longer than what is left of it.
+            let sent = tokio::time::timeout(self.lease_left(), self.send_to_edge(&edge, frames)).await;
+            let missing = match sent.unwrap_or_else(|_| Err(anyhow::anyhow!("the lease ran out while sending"))) {
                 Ok(r) => r.missing,
                 Err(e) => {
                     tracing::debug!(edge = %edge.node, "websocket frames not delivered: {e:#}");

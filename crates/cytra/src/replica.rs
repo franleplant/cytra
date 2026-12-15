@@ -31,6 +31,9 @@ use std::time::Duration;
 /// plus this; acknowledged writes never depend on it.
 pub const LEASE_GUARD_MS: i64 = 1_000;
 
+/// How long a takeover waits for another node's lease record.
+const LEASE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub fn own_key(scope: &Scope) -> String {
     format!("cells/{}/own.json", scope.key())
 }
@@ -281,10 +284,22 @@ impl Env for HostEnv {
     }
 
     async fn owner_live(&self, own: &Own) -> Result<bool> {
-        let lease = self.node.bucket.get_json::<NodeLease>(&lease_key(&own.node)).await?;
+        // The clock is read before the request: the record that comes back
+        // was current at some moment after `asked`, so a lease that had
+        // expired (plus the guard band) by `asked` was expired when it was
+        // read, and its owner refuses any renewal that lands after its own
+        // expiry. Comparing with the clock after a slow answer would instead
+        // depose an owner whose renewals all landed in time. A slow answer
+        // is cut off: the activation fails and is tried again.
+        let asked = now_ms();
+        let key = lease_key(&own.node);
+        let read = self.node.bucket.get_json::<NodeLease>(&key);
+        let lease = tokio::time::timeout(LEASE_READ_TIMEOUT, read)
+            .await
+            .map_err(|_| anyhow::anyhow!("reading the lease of {} took over {LEASE_READ_TIMEOUT:?}", own.node))??;
         // A guard band past the expiry: the owner stops serving at its own
         // expiry, and the two clocks may disagree by up to this much.
-        Ok(matches!(lease, Some((l, _)) if l.session == own.session && l.expires_ms + LEASE_GUARD_MS > now_ms()))
+        Ok(matches!(lease, Some((l, _)) if l.session == own.session && l.expires_ms + LEASE_GUARD_MS > asked))
     }
 
     async fn any_data(&self) -> Result<bool> {
@@ -512,8 +527,10 @@ impl Env for HostEnv {
     async fn live_nodes(&self) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for (k, _) in self.node.bucket.list("nodes/").await? {
+            // The clock before the read, as in `owner_live`.
+            let asked = now_ms();
             if let Some((l, _)) = self.node.bucket.get_json::<NodeLease>(&k).await? {
-                if l.expires_ms > now_ms() {
+                if l.expires_ms > asked {
                     out.push(l.node);
                 }
             }

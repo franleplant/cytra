@@ -1622,6 +1622,11 @@ async fn a_starting_node_refuses_peer_dispatches() {
         })
         .await;
     tokio::time::sleep(Duration::from_millis(4500)).await;
+    // The previous session has since stopped: its lease in the bucket has
+    // run out (so the new session may claim the id at once), while `a`
+    // still holds the view it read, which says live and not starting.
+    let ended = cytra::types::NodeLease { expires_ms: cytra::types::now_ms() - 5_000, ..old.clone() };
+    fleet.bucket.put_json(&cytra::node::lease_key("s"), &ended).await.unwrap();
 
     // The node restarts: joined (its lease says starting), deployment not
     // loaded, internal listener serving.
