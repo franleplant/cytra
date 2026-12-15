@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrylog billing</title>
+<style>
+  :root {
+    --bg: #07040f; --panel: #130c24; --line: #2a1d45; --text: #f6f0ff; --soft: #b3a7cc; --dim: #75689a;
+    --bad: #ff4d6d; --good: #2fe0a0; --warn: #ff9a3d; --pink: #ff2bd6; --cyan: #3df5ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 15px/1.35 ui-sans-serif, system-ui, -apple-system, sans-serif; overflow: hidden; }
+  body { transition: box-shadow .15s; }
+  body.hit { box-shadow: inset 0 0 0 5px var(--bad); }
+  .wrap { display: grid; grid-template-columns: minmax(0, 1fr) 460px; gap: 18px; padding: 12px 16px 10px; height: 100%; }
+  .stage { display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; }
+  header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 22px; letter-spacing: -0.5px; background: linear-gradient(90deg, var(--cyan), var(--good)); -webkit-background-clip: text; color: transparent; }
+  header .sub { color: var(--soft); font-size: 14px; }
+  .caption { font-size: 18px; font-weight: 650; min-height: 46px; line-height: 1.25; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--soft); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 13px; height: 13px; border-radius: 4px; display: inline-block; }
+  .legend b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .grid { position: relative; flex: 1; min-height: 0; }
+  .grid canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .disclose { color: var(--dim); font-size: 12px; }
+  aside { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .card { background: var(--panel); border-radius: 12px; padding: 10px 14px; }
+  .nodes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .node { background: var(--panel); border-radius: 12px; padding: 8px 10px; display: flex; align-items: center; gap: 8px; border: 2px solid transparent; white-space: nowrap; }
+  .node .sw { width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; font-weight: 800; font-size: 18px; color: var(--bg); }
+  .node .meta { color: var(--soft); font-size: 13px; }
+  .node .owned { margin-left: auto; font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; text-align: right; }
+  .node .owned small { display: none; }
+  body.stage .node .owned small { display: block; font-size: 13px; font-weight: 600; color: var(--soft); }
+  .node.down { background: #2a0a18; border-color: var(--bad); box-shadow: 0 0 24px rgba(255,77,109,.45); }
+  .node.down .meta { color: var(--bad); font-size: 14px; font-weight: 800; }
+  .node.fresh { animation: hit .5s 3; }
+  @keyframes hit { 50% { transform: scale(1.04); } }
+  .hero { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .hero .v { font-size: 34px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.05; }
+  .hero .k { color: var(--soft); font-size: 13px; margin-top: 4px; }
+  .hero .good { color: var(--good); }
+  .hero .warn { color: var(--warn); }
+  .hero .bad { color: var(--bad); }
+  .clock.run .v { color: var(--bad); }
+  .clock.done .v { color: var(--good); }
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; }
+  .metric .v { font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .metric .k { color: var(--soft); font-size: 12px; }
+  .metric.good .v { color: var(--good); }
+  .metric.bad .v { color: var(--bad); }
+  .low { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; overflow: auto; }
+  .low h3 { margin: 0; font-size: 13px; color: var(--soft); font-weight: 600; }
+  .log { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+  .log div { color: var(--soft); }
+  .log .bad { color: var(--bad); font-weight: 700; }
+  .log .good { color: var(--good); font-weight: 700; }
+  .log time { color: var(--dim); margin-right: 6px; font-variant-numeric: tabular-nums; }
+  .check { display: flex; flex-direction: column; gap: 4px; font-size: 14px; line-height: 1.2; }
+  .check div { display: flex; gap: 10px; align-items: baseline; opacity: 0; transform: translateX(-6px); transition: opacity .3s, transform .3s; }
+  .check div.in { opacity: 1; transform: none; }
+  .check b { width: 18px; flex: none; color: var(--good); }
+  .check .x b { color: var(--bad); }
+  .check small { color: var(--soft); font-size: 12px; }
+  .stageonly { display: none; }
+  /* ?stage: a layout for recording at 1400x1080. The tenant grid is the
+     picture; the side column keeps a few large numbers and one caption. */
+  body.stage { font-size: 18px; }
+  body.stage .wrap { grid-template-columns: 960px 1fr; gap: 26px; padding: 20px 24px; }
+  body.stage header .sub, body.stage .disclose, body.stage .metrics, body.stage .hero { display: none; }
+  body.stage header h1 { font-size: 30px; }
+  body.stage .legend { font-size: 16px; gap: 6px 16px; }
+  body.stage .legend i { width: 16px; height: 16px; }
+  body.stage aside { gap: 14px; }
+  body.stage .caption { font-size: 25px; font-weight: 750; min-height: 124px; line-height: 1.22; }
+  body.stage .nodes { grid-template-columns: 1fr; gap: 10px; }
+  body.stage .node { padding: 11px 16px; font-size: 21px; font-weight: 700; }
+  body.stage .node .sw { width: 44px; height: 44px; font-size: 25px; border-radius: 10px; }
+  body.stage .node .meta { font-size: 15px; }
+  body.stage .node.down .meta { font-size: 19px; }
+  body.stage .node .owned { font-size: 34px; }
+  body.stage .card { padding: 14px 18px; }
+  body.stage .stageonly { display: block; }
+  body.stage .big .v { font-size: 50px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.05; }
+  body.stage .big .k { color: var(--soft); font-size: 16px; margin-top: 2px; }
+  body.stage .bigpair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  body.stage .bigpair .v { font-size: 40px; }
+  body.stage .low h3 { font-size: 17px; }
+  body.stage .check { font-size: 17px; gap: 7px; }
+  body.stage .check small, body.stage .check br { display: none; }
+  /* Once verified, the checklist takes the room of the revenue cards. */
+  body.stage.verified .hideonverify { display: none; }
+  body.stage.verified .caption { min-height: 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="stage">
+    <header>
+      <h1>Ferrylog billing on rcell</h1>
+      <span class="sub" id="sub">one tile per tenant · its billing is a durable workflow, run by one node at a time</span>
+    </header>
+    <div class="caption" id="caption"></div>
+    <div class="legend" id="legend"></div>
+    <div class="grid" id="gridbox"><canvas id="grid"></canvas></div>
+    <div class="disclose">3 rcell processes + local S3 on one machine · 3 s leases · real SIGKILL · mock payment provider fails 30% of charges and drops 5% of responses after charging</div>
+  </section>
+  <aside>
+    <div class="nodes" id="nodes"></div>
+    <div class="card stageonly big hideonverify"><div class="v" id="mrr2">$0</div><div class="k" id="mrr2k">MRR · active subscriptions</div></div>
+    <div class="stageonly bigpair hideonverify">
+      <div class="card big"><div class="v" id="coll2">$0</div><div class="k" id="coll2k">collected</div></div>
+      <div class="card big"><div class="v" id="retr2">0</div><div class="k" id="retr2k">charge retries</div></div>
+    </div>
+    <div class="card stageonly big clock" id="clock2"><div class="v" id="clock2v">–</div><div class="k" id="clock2k">no node killed yet</div></div>
+    <div class="hero">
+      <div class="card"><div class="v" id="mrr">$0</div><div class="k">MRR · active subscriptions</div></div>
+      <div class="card"><div class="v" id="coll">$0</div><div class="k" id="collk">collected</div></div>
+      <div class="card"><div class="v" id="retr">0</div><div class="k" id="retrk">charge retries</div></div>
+      <div class="card clock" id="clock"><div class="v" id="clockv">–</div><div class="k" id="clockk">no node killed yet</div></div>
+    </div>
+    <div class="card metrics">
+      <div class="metric" id="dbl-box"><div class="v" id="dbl">0</div><div class="k">invoices charged twice (provider ledger, live)</div></div>
+      <div class="metric"><div class="v" id="reqs">0</div><div class="k">charge requests · 500s · lost responses</div></div>
+      <div class="metric" id="mail-box"><div class="v" id="mail">0</div><div class="k">welcome emails delivered · repeats deduplicated</div></div>
+      <div class="metric"><div class="v" id="usage">0</div><div class="k">invoices paid</div></div>
+    </div>
+    <div class="card low" id="low"></div>
+  </aside>
+</div>
+<script>
+const NODE = { a: "#5b8cff", b: "#f5b83d", c: "#c38bff" };
+const STAGES = [
+  ["queued", "not signed up", "#130c24"],
+  ["signup", "signing up", "#4a4f6a"],
+  ["trial", "trial", "#2f6fd6"],
+  ["awaiting_card", "waiting for a card", "#d9a62a"],
+  ["charging", "charging", "#9a5cff"],
+  ["retrying", "retrying a charge", "#ff7a1a"],
+  ["active", "active", "#1fbf7f"],
+  ["suspended", "suspended (no card)", "#5c1a2c"],
+  ["past_due", "past due", "#ff3355"],
+];
+const COLOR = Object.fromEntries(STAGES.map(([k, , c]) => [k, c]));
+const $ = (id) => document.getElementById(id);
+const STAGE = new URLSearchParams(location.search).has("stage");
+if (STAGE) { document.body.classList.add("stage"); document.querySelector("aside").insertBefore($("caption"), $("nodes").nextSibling); }
+const money = (c) => "$" + Math.round((c ?? 0) / 100).toLocaleString("en-US");
+const money2 = (c) => "$" + ((c ?? 0) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+const mix = (a, b, t) => a.map((x, i) => Math.round(x + (b[i] - x) * t));
+let state = null;
+const anim = {}; // id -> { from, to, at }
+
+const cv = $("grid"), ctx = cv.getContext("2d");
+let W = 0, H = 0, layout = null;
+function resize() {
+  const box = $("gridbox").getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  W = box.width; H = box.height;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  layout = null;
+}
+window.addEventListener("resize", resize);
+
+function computeLayout(n) {
+  // Square tiles, as large as fit.
+  let best = null;
+  for (let cols = 1; cols <= n; cols++) {
+    const rows = Math.ceil(n / cols);
+    const size = Math.min(W / cols, H / rows);
+    if (!best || size > best.size) best = { cols, rows, size };
+  }
+  const gap = Math.max(2, Math.round(best.size * 0.08));
+  return { ...best, gap, ox: (W - best.cols * best.size) / 2, oy: 0 };
+}
+
+const down = (t) => t.owner && state && !state.nodes[t.owner]?.up;
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!state) return;
+  if (!W) resize();
+  const ids = state.order;
+  layout ??= computeLayout(ids.length);
+  const { cols, size, gap, ox, oy } = layout;
+  ctx.clearRect(0, 0, W, H);
+  const s = size - gap, r = Math.max(3, s * 0.14);
+  const cycles = state.config.cycles;
+  ids.forEach((id, i) => {
+    const t = state.tenants[id];
+    const x = ox + (i % cols) * size + gap / 2, y = oy + Math.floor(i / cols) * size + gap / 2;
+    // The stage colour, eased from the previous one.
+    let a = anim[id];
+    const target = COLOR[t.stage] ?? "#333";
+    if (!a) a = anim[id] = { from: target, to: target, at: 0 };
+    if (a.to !== target) { a.from = a.cur ?? a.to; a.to = target; a.at = now; }
+    const k = Math.min(1, (now - a.at) / 450);
+    const rgb = mix(hex(a.from), hex(a.to), k);
+    a.cur = "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("");
+    roundRect(x, y, s, s, r);
+    if (t.stage === "queued") {
+      ctx.strokeStyle = "#2a1d45"; ctx.lineWidth = 1.5; ctx.stroke();
+      return;
+    }
+    ctx.fillStyle = `rgb(${rgb})`; ctx.fill();
+    // Charging pulses; a retry flashes an orange ring.
+    if (t.stage === "charging" || t.stage === "retrying") {
+      const p = 0.5 + 0.5 * Math.sin(now / (t.stage === "retrying" ? 90 : 160) + i);
+      ctx.lineWidth = Math.max(2, s * 0.07);
+      ctx.strokeStyle = t.stage === "retrying" ? `rgba(255,230,180,${0.35 + 0.65 * p})` : `rgba(255,255,255,${0.25 + 0.5 * p})`;
+      roundRect(x + 1, y + 1, s - 2, s - 2, r); ctx.stroke();
+    }
+    // A workflow that just moved to a new node: washed in its colour.
+    const age = t.move?.failover ? Date.now() - t.move.at : Infinity;
+    if (age < 2500) {
+      ctx.save(); roundRect(x, y, s, s, r); ctx.clip();
+      ctx.fillStyle = NODE[t.move.to] + Math.round((1 - age / 2500) * 0xb0).toString(16).padStart(2, "0");
+      ctx.fillRect(x, y, s, s); ctx.restore();
+    }
+    // The owner is dead: red hatching until a live node runs it.
+    if (down(t) && !t.done && t.stage !== "suspended") {
+      ctx.save(); roundRect(x, y, s, s, r); ctx.clip();
+      ctx.fillStyle = "rgba(7,4,15,.55)"; ctx.fillRect(x, y, s, s);
+      ctx.strokeStyle = "rgba(255,77,109,.85)"; ctx.lineWidth = Math.max(2, s * 0.06);
+      const off = (now / 25) % (s * 0.35);
+      for (let q = -s; q < s * 2; q += s * 0.35) { ctx.beginPath(); ctx.moveTo(x + q + off, y); ctx.lineTo(x + q + off - s, y + s); ctx.stroke(); }
+      ctx.restore();
+    }
+    // Paid cycles: one pip each.
+    const pip = Math.max(2.5, s * 0.075), pg = pip * 2.9;
+    for (let c = 0; c < cycles; c++) {
+      ctx.beginPath();
+      ctx.arc(x + s - pip * 1.9 - (cycles - 1 - c) * pg, y + s - pip * 1.9, pip, 0, Math.PI * 2);
+      ctx.fillStyle = c < (t.paid ?? 0) ? "rgba(255,255,255,.95)" : "rgba(7,4,15,.35)";
+      ctx.fill();
+    }
+    if (t.stage === "suspended") {
+      ctx.strokeStyle = "rgba(255,120,140,.55)"; ctx.lineWidth = Math.max(2, s * 0.06);
+      const m = s * 0.3;
+      ctx.beginPath(); ctx.moveTo(x + m, y + m); ctx.lineTo(x + s - m, y + s - m); ctx.moveTo(x + s - m, y + m); ctx.lineTo(x + m, y + s - m); ctx.stroke();
+    }
+    // Owner badge.
+    if (t.owner && s > 22) {
+      const br = Math.max(7, s * 0.17), bx = x + br + s * 0.07, by = y + br + s * 0.07;
+      ctx.beginPath(); ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.fillStyle = down(t) ? "#ff4d6d" : NODE[t.owner] ?? "#666";
+      ctx.globalAlpha = t.resident || down(t) ? 1 : 0.45;
+      ctx.fill();
+      ctx.fillStyle = "#07040f"; ctx.font = `800 ${Math.round(br * 1.25)}px ui-sans-serif, system-ui`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(t.owner, bx, by + 0.5);
+      ctx.globalAlpha = 1; ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    }
+  });
+  // A kill: flash the grid and stamp the command over it.
+  const f = state.failover, since = f ? Date.now() - f.at : Infinity;
+  if (since < 2500) {
+    const al = 1 - since / 2500;
+    ctx.fillStyle = `rgba(255,30,70,${0.35 * al})`; ctx.fillRect(0, 0, W, H);
+    const fs = Math.min(W / 8, 90);
+    ctx.font = `900 ${fs}px ui-sans-serif, system-ui`; ctx.textAlign = "center";
+    ctx.lineWidth = fs / 8; ctx.strokeStyle = `rgba(7,4,15,${al})`; ctx.fillStyle = `rgba(255,255,255,${al})`;
+    ctx.strokeText(`kill -9 node ${f.node}`, W / 2, H / 2); ctx.fillText(`kill -9 node ${f.node}`, W / 2, H / 2);
+    if (f.charging?.length) {
+      ctx.font = `800 ${fs * 0.42}px ui-sans-serif, system-ui`;
+      const sub = `${f.charging.length} charge${f.charging.length > 1 ? "s" : ""} in flight`;
+      ctx.lineWidth = fs / 14; ctx.strokeText(sub, W / 2, H / 2 + fs * 0.75); ctx.fillText(sub, W / 2, H / 2 + fs * 0.75);
+    }
+    ctx.textAlign = "left";
+  }
+}
+requestAnimationFrame(frame);
+
+let lastKilled = new Set(), shown = 0;
+function caption() {
+  const f = state.failover, v = state.verify, st = state.totals.stages ?? {};
+  const signed = state.order.length - (st.queued ?? 0);
+  if (v?.running) return "Bots stopped. Every workflow finishes; then the tenants are checked against the provider's and the email service's ledgers.";
+  if (v) return v.ok ? "Verified against the provider's and the email service's ledgers." : "Verification failed.";
+  if (f && !f.done) return `kill -9 node ${f.node}${f.charging?.length ? `, mid-charge for ${f.charging.length}` : ""}: ${f.tenants.length} workflows lost their node. They resume on the others.`;
+  if (f?.done && Date.now() - f.done < 7000) return `${((f.done - f.at) / 1000).toFixed(1)} s later they run on live nodes. Charges retry under the same idempotency key, so none is repeated.`;
+  if (state.signups && signed < state.order.length) return `Signup storm: ${signed} of ${state.order.length} tenants. Each signup starts a billing workflow: provision, welcome email, trial, wait for a card.`;
+  if ((st.charging ?? 0) + (st.retrying ?? 0) > 0) return "The provider fails 30% of charges and drops some responses after charging. Steps retry; the ledger keeps one charge per invoice.";
+  if (signed === 0) return "A subscription SaaS on 3 nodes. Each tile is a tenant; its billing runs as a durable workflow.";
+  return "Renewals every 10 s: meter usage, charge, repeat.";
+}
+
+function render() {
+  const t = state.totals, l = state.ledger ?? {}, au = state.audit ?? {};
+  const owned = {};
+  for (const x of Object.values(state.tenants)) if (x.owner && x.resident) owned[x.owner] = (owned[x.owner] ?? 0) + 1;
+  const killedNow = new Set(Object.entries(state.nodes).filter(([, n]) => n.killed).map(([id]) => id));
+  const fresh = [...killedNow].filter((id) => !lastKilled.has(id));
+  if (fresh.length) { document.body.classList.add("hit"); setTimeout(() => document.body.classList.remove("hit"), 600); }
+  lastKilled = killedNow;
+  $("nodes").innerHTML = Object.entries(state.nodes).map(([id, n]) => `
+    <div class="node ${n.up ? "" : "down"} ${fresh.includes(id) ? "fresh" : ""}">
+      <div class="sw" style="background:${NODE[id]}">${id}</div>
+      <div><div>node ${id}</div><div class="meta">${n.up ? "up" : n.killed ? "KILLED" : n.started ? "starting…" : "unreachable"}</div></div>
+      <div class="owned">${n.up ? owned[id] ?? 0 : 0}<small>workflows</small></div>
+    </div>`).join("");
+  const st = t.stages ?? {};
+  $("legend").innerHTML = STAGES.filter(([k]) => k !== "queued" || st.queued).map(([k, label, c]) =>
+    `<span><i style="background:${c};${k === "queued" ? "box-shadow:inset 0 0 0 1.5px #2a1d45" : ""}"></i>${label} <b>${st[k] ?? 0}</b></span>`).join("");
+  $("caption").textContent = caption();
+  const eq = l.total === t.collected;
+  for (const [v, k] of [["mrr", null], ["mrr2", null]]) $(v).textContent = money(t.mrr);
+  $("coll").textContent = money(t.collected); $("coll2").textContent = money(t.collected);
+  const ck = `collected, per the app · provider ledger ${money(l.total)}${eq ? " ✓" : ""}`;
+  $("collk").textContent = ck; $("coll2k").textContent = ck;
+  $("coll").className = $("coll2").className = "v " + (eq ? "good" : "");
+  $("retr").textContent = (t.retries ?? 0).toLocaleString(); $("retr2").textContent = (t.retries ?? 0).toLocaleString();
+  const rk = `charge retries · ${au.doubleCharges ?? 0} double charges`;
+  $("retrk").textContent = rk; $("retr2k").textContent = rk;
+  $("retr").className = $("retr2").className = "v " + (au.doubleCharges ? "bad" : t.retries ? "warn" : "");
+  $("dbl").textContent = au.doubleCharges ?? 0;
+  $("dbl-box").className = `metric ${au.doubleCharges ? "bad" : "good"}`;
+  $("reqs").textContent = `${l.requests ?? 0} · ${l.failed ?? 0} · ${l.lost ?? 0}`;
+  $("mail").textContent = `${l.emails ?? 0} · ${l.emailReplayed ?? 0}`;
+  $("mail-box").className = `metric ${au.duplicateEmails ? "bad" : "good"}`;
+  $("usage").textContent = (t.paidInvoices ?? 0).toLocaleString();
+
+  const f = state.failover;
+  for (const [box, v, k] of [["clock", "clockv", "clockk"], ["clock2", "clock2v", "clock2k"]]) {
+    const big = box === "clock2" ? " big" : "";
+    if (!f) { $(box).className = `card clock${big}${box === "clock2" ? " stageonly" : ""}`; continue; }
+    if (!f.done) {
+      $(box).className = `card clock run${big}${box === "clock2" ? " stageonly" : ""}`;
+      $(v).textContent = `${((Date.now() - f.at) / 1000).toFixed(1)} s`;
+      $(v).style.fontSize = "";
+      $(k).textContent = `${f.left ?? f.tenants.length} of node ${f.node}'s ${f.tenants.length} workflows waiting for a live node`;
+    } else {
+      $(box).className = `card clock done${big}${box === "clock2" ? " stageonly" : ""}`;
+      const log = state.failoverLog ?? [];
+      $(v).textContent = log.map((x) => `${x.s.toFixed(1)} s`).join(" · ");
+      $(v).style.fontSize = log.length > 1 ? (box === "clock2" ? "38px" : "26px") : "";
+      $(k).textContent = log.map((x) => `${x.tenants} workflows of ${x.node}`).join(" · ") + " back on live nodes";
+    }
+  }
+
+  const v = state.verify;
+  document.body.classList.toggle("verified", !!(v && !v.running && v.checks));
+  if (v && !v.running && v.error && !v.checks) {
+    $("low").innerHTML = `<h3>Verification could not finish</h3><div class="check"><div class="x in"><b>✗</b><span>${v.error}</span></div></div>`;
+    $("low").style.display = "";
+  } else if (v && !v.running) {
+    if (shown === 0) shown = performance.now();
+    $("low").style.display = "";
+    const head = `<h3>${v.ok ? "Verified" : "Verification failed"} after ${v.kills} kill${v.kills === 1 ? "" : "s"} · ${v.tenants} tenants</h3>`;
+    $("low").innerHTML = head + `<div class="check">` + v.checks.map((c, i) =>
+      `<div class="${c.ok ? "" : "x"} ${performance.now() - shown > i * 400 ? "in" : ""}"><b>${c.ok ? "✓" : "✗"}</b><span>${c.text}${c.sub ? `<br><small>${c.sub}</small>` : ""}</span></div>`).join("") + `</div>`;
+  } else if (v?.running) {
+    shown = 0;
+    $("low").style.display = "";
+    $("low").innerHTML = `<h3>Verifying</h3><div class="log"><div>${v.step}</div></div>`;
+  } else if (STAGE) {
+    shown = 0;
+    $("low").style.display = "none";
+  } else {
+    shown = 0;
+    $("low").style.display = "";
+    $("low").innerHTML = `<h3>events</h3><div class="log">` +
+      state.events.slice(-9).map((e) => `<div class="${e.kind}"><time>+${Math.round((e.at - state.started) / 1000)} s</time>${e.text}</div>`).join("") + `</div>`;
+  }
+}
+
+async function tick() {
+  try { state = await (await fetch("/state")).json(); render(); } catch {}
+  setTimeout(tick, 300);
+}
+tick();
+</script>
+</body>
+</html>
