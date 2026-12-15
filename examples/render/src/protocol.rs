@@ -22,7 +22,9 @@ pub struct Claim {
     pub attempt: u32,
 }
 
-/// A consumer's progress on a tile it claimed: `rows` rendered so far.
+/// A consumer's progress on a tile it claimed: `rows` rendered so far. The
+/// job answers `{"done": true}` when the tile is already stored, and the
+/// consumer stops.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Progress {
     pub i: u32,
@@ -44,21 +46,33 @@ pub struct SubmitHead {
     pub ms: i64,
 }
 
-/// What `Job.overdue` reports: tiles not stored yet, and those among them
-/// whose latest claim has shown no sign of life (the claim, or progress)
-/// for longer than the limit.
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub struct Overdue {
-    pub missing: u32,
-    /// (tile, node that claimed it)
-    pub overdue: Vec<(u32, String)>,
+/// One round of the workflow's dispatch loop asks the job what to send.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct RoundReq {
+    /// Tiles a job keeps sent and not stored at once.
+    pub window: u32,
+    /// A claimed tile whose consumer has been silent this long is lost.
+    pub silent_ms: i64,
+    /// A sent tile nobody has claimed for this long is lost (its message
+    /// was dropped, or is stuck).
+    pub unclaimed_ms: i64,
 }
 
-/// Tiles the workflow sent to the queue again.
+/// The job's answer: tiles not stored yet, tiles never sent that fit the
+/// window (centre first), and tiles lost, as (tile, node or "", why).
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Round {
+    pub missing: u32,
+    pub fresh: Vec<u32>,
+    pub lost: Vec<(u32, String, String)>,
+}
+
+/// What the workflow sent in a round, recorded by the job.
 #[derive(Serialize, Deserialize, Clone)]
-pub struct Requeued {
+pub struct Sent {
     pub round: u32,
-    pub tiles: Vec<(u32, String)>,
+    pub fresh: Vec<u32>,
+    pub lost: Vec<(u32, String, String)>,
 }
 
 /// The assembled image.

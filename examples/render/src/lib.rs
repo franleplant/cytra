@@ -78,20 +78,30 @@ fn render(m: &QueueMessage, node: &str) -> Result<()> {
         return Ok(());
     }
     let started = now_ms();
-    // Report progress at most every PROGRESS_MS, checked every BAND rows:
-    // the workflow presumes a tile lost when its consumer goes quiet, not
-    // when it is merely slow. Each report is a durable event in the job's
-    // cell, which every consumer of the job shares, so most tiles (a second
-    // or two) send none.
+    // Report progress every PROGRESS_MS, checked every BAND rows: the
+    // workflow presumes a tile lost when its consumer goes quiet, not when
+    // it is merely slow. Each report is a durable event in the job's cell,
+    // so not more often. A report answered `done` (another consumer stored
+    // the tile) stops the render.
     let mut last = started;
-    let (px, iters) = fractal::render_tile_bands(&t.spec, t.i, BAND, |rows| {
+    let mut done = false;
+    let rendered = fractal::render_tile_bands(&t.spec, t.i, BAND, |rows| {
         if now_ms() - last < PROGRESS_MS {
             return Ok(());
         }
         last = now_ms();
         let p = Progress { i: t.i, node: node.to_string(), msg: m.id.clone(), attempt: m.attempts, rows };
-        job.call_json::<_, Value>("progress", &p).map(|_| ())
-    })?;
+        let r: Value = job.call_json("progress", &p)?;
+        if r["done"] == true {
+            done = true;
+            return Err(err!("tile {} of {} is already stored", t.i, t.job));
+        }
+        Ok(())
+    });
+    if done {
+        return Ok(());
+    }
+    let (px, iters) = rendered?;
     let head = SubmitHead { i: t.i, node: node.to_string(), msg: m.id.clone(), attempt: m.attempts, iters, ms: now_ms() - started };
     let mut payload = serde_json::to_vec(&head)?;
     payload.push(b'\n');
@@ -102,8 +112,8 @@ fn render(m: &QueueMessage, node: &str) -> Result<()> {
 
 /// Rows rendered between two looks at the clock.
 const BAND: u32 = 12;
-/// The least time between two progress reports for a tile.
-const PROGRESS_MS: i64 = 2_000;
+/// The time between two progress reports for a tile.
+const PROGRESS_MS: i64 = 1_000;
 
 struct App;
 
@@ -120,7 +130,14 @@ impl Worker for App {
                 Some(png) => Ok(Response::new(200, png).with_header("content-type", "image/png")),
                 None => Ok(Response::new(404, "not assembled yet")),
             },
-            (_, ["api", "jobs", id, rest @ ..]) if matches!(rest.first(), Some(&"ws" | &"log" | &"tile")) => forward(id, req, rest),
+            (_, ["api", "jobs", id, rest @ ..]) if matches!(rest.first(), Some(&"ws" | &"log" | &"tile")) => {
+                // Only a listed job: a request for any other id would
+                // create an empty Job cell.
+                if !actor("Farm", "main").call_json::<_, bool>("has", &id)? {
+                    return Ok(Response::new(404, "no such job (yet)"));
+                }
+                forward(id, req, rest)
+            }
             (_, ["api", ..]) => Ok(Response::new(404, "no such API route")),
             _ => Assets::new("ASSETS").fetch(req),
         }

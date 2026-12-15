@@ -1,7 +1,8 @@
 //! `Farm:main`: the list of jobs, newest first. A job's workflow adds it in
 //! its first step, so a job is listed once it has started.
 //!
-//! Calls: `add` {id, title, by, tiles} (idempotent). Route: GET /jobs.
+//! Calls: `add` {id, title, by, tiles} (idempotent), `has` id -> bool.
+//! Route: GET /jobs.
 use cytra_sdk::prelude::*;
 use cytra_sdk::serde_json::{self, json, Value};
 
@@ -35,6 +36,11 @@ impl Actor for Farm {
                     params![l.id, l.title, l.by, l.tiles as i64, now_ms()],
                 )?;
                 Ok(b"null".to_vec())
+            }
+            "has" => {
+                let id: String = serde_json::from_slice(&payload)?;
+                let n = storage::sql("SELECT count(*) FROM jobs WHERE id = ?", params![id])?.scalar_i64().unwrap_or(0);
+                Ok(serde_json::to_vec(&(n > 0))?)
             }
             _ => Err(err!("no method {method}")),
         }

@@ -1,26 +1,27 @@
 //! `Job:<id>`: one cell per render job. It is the one place a tile is
 //! stored, so it is where at-least-once delivery becomes exactly-once
 //! storage: the first result for a tile is kept, and every later one is a
-//! duplicate, recorded and dropped. It also holds the job's viewers'
-//! WebSockets and the log the demo audits.
+//! duplicate, recorded and dropped. It also decides, for the workflow, which
+//! tiles to send next and which are lost, holds the job's viewers'
+//! WebSockets, and keeps the log the demo audits.
 //!
 //! Calls (from the consumer and the workflow):
-//!   init(spec) -> tiles          claim(Claim) -> {done}
-//!   submit(SubmitHead \n px)     overdue(ms) -> Overdue
-//!   progress(Progress)
-//!   requeued(Requeued)           pixels -> the whole image, RGB
-//!   finish(Assembled)
+//!   init(spec) -> tiles           round(RoundReq) -> Round
+//!   sent(Sent)                    claim(Claim) -> {done}
+//!   progress(Progress) -> {done}  submit(SubmitHead \n px) -> {stored}
+//!   pixels -> the whole image     finish(Assembled)
 //! Routes: GET /ws, /summary, /log, /tile/<i>.
 //!
 //! WebSocket frames. The client sends `{"t":"sync","have":"<hex bitmap>"}`;
 //! the job answers with a binary `tile` frame for every stored tile not in
 //! `have`, then a `state` frame. Live frames: `claim`, `progress`, `tile`,
-//! `requeue`, `dupe`, `done`. Binary frames are a 4-byte big-endian header length, the
-//! JSON header, then the tile's RGB bytes.
+//! `requeue`, `dupe`, `done`. Binary frames are a 4-byte big-endian header
+//! length, the JSON header, then the tile's RGB bytes.
 use crate::fractal::{fnv64, Spec};
 use crate::protocol::*;
 use cytra_sdk::prelude::*;
 use cytra_sdk::serde_json::{self, json, Value};
+use std::collections::{HashMap, HashSet};
 
 const VIEWER: &str = "viewer";
 
@@ -34,6 +35,10 @@ fn spec() -> Result<Spec> {
 
 fn stored_count() -> Result<u32> {
     Ok(storage::sql("SELECT count(*) FROM tiles", &[])?.scalar_i64().unwrap_or(0) as u32)
+}
+
+fn is_stored(i: u32) -> Result<bool> {
+    Ok(storage::sql("SELECT 1 FROM tiles WHERE i = ?", params![i as i64])?.rows.first().is_some())
 }
 
 fn event(kind: &str, i: u32, node: &str, msg: &str, attempt: u32, info: &str) -> Result<()> {
@@ -61,14 +66,13 @@ fn tile_frame(head: Value, px: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The latest claim of each tile not stored yet, unless a requeue came
-/// after it: (tile, node, attempt, last sign of life). A claim's consumer
-/// reports progress while it renders, so the last sign of life is the
-/// later of the claim and that claim's latest progress.
-fn in_flight() -> Result<Vec<(u32, String, u32, i64)>> {
+/// The latest of each not-stored tile's sends (`sent`, `requeue`) and
+/// claims: (kind, node, msg, attempt, at), with a claim's last sign of life
+/// (the claim, or that claim's latest progress) as its `at`.
+fn latest() -> Result<HashMap<u32, (String, String, String, u32, i64)>> {
     let rows = storage::sql(
-        "SELECT e.i, e.node, e.attempt, max(e.at, coalesce(p.at, 0)), e.kind FROM events e
-         JOIN (SELECT i, max(seq) AS seq FROM events WHERE kind IN ('claim', 'requeue') GROUP BY i) last
+        "SELECT e.i, e.kind, e.node, e.msg, e.attempt, max(e.at, coalesce(p.at, 0)) FROM events e
+         JOIN (SELECT i, max(seq) AS seq FROM events WHERE kind IN ('sent', 'requeue', 'claim') GROUP BY i) last
            ON e.seq = last.seq
          LEFT JOIN progress p ON p.i = e.i AND p.msg = e.msg AND p.attempt = e.attempt
          WHERE e.i NOT IN (SELECT i FROM tiles)",
@@ -77,16 +81,22 @@ fn in_flight() -> Result<Vec<(u32, String, u32, i64)>> {
     Ok(rows
         .rows
         .iter()
-        .filter(|r| r[4].as_str() == Some("claim"))
         .map(|r| {
-            (
-                r[0].as_i64().unwrap_or(0) as u32,
-                r[1].as_str().unwrap_or_default().to_string(),
-                r[2].as_i64().unwrap_or(0) as u32,
-                r[3].as_i64().unwrap_or(0),
-            )
+            let s = |k: usize| r[k].as_str().unwrap_or_default().to_string();
+            (r[0].as_i64().unwrap_or(0) as u32, (s(1), s(2), s(3), r[4].as_i64().unwrap_or(0) as u32, r[5].as_i64().unwrap_or(0)))
         })
         .collect())
+}
+
+/// Tiles being rendered now: (tile, node, attempt, last sign of life).
+fn in_flight() -> Result<Vec<(u32, String, u32, i64)>> {
+    let mut v: Vec<_> = latest()?
+        .into_iter()
+        .filter(|(_, (kind, ..))| kind == "claim")
+        .map(|(i, (_, node, _, attempt, at))| (i, node, attempt, at))
+        .collect();
+    v.sort();
+    Ok(v)
 }
 
 fn count(kind: &str) -> Result<i64> {
@@ -97,11 +107,16 @@ impl Job {
     fn state(&self) -> Result<Value> {
         let s = spec()?;
         let inflight: Vec<Value> = in_flight()?.into_iter().map(|(i, n, a, at)| json!([i, n, a, at])).collect();
-        let requeued: Vec<i64> = storage::sql("SELECT DISTINCT i FROM events WHERE kind = 'requeue'", &[])?
-            .rows
-            .iter()
-            .filter_map(|r| r[0].as_i64())
-            .collect();
+        // Each requeued tile and the node whose claim was lost ("" when
+        // nobody had claimed it).
+        let requeued: Vec<Value> = storage::sql(
+            "SELECT i, node FROM events WHERE seq IN (SELECT max(seq) FROM events WHERE kind = 'requeue' GROUP BY i) ORDER BY i",
+            &[],
+        )?
+        .rows
+        .iter()
+        .map(|r| json!([r[0].to_json(), r[1].to_json()]))
+        .collect();
         let mut nodes = serde_json::Map::new();
         for r in storage::sql("SELECT node, count(*), sum(iters) FROM tiles GROUP BY node", &[])?.rows {
             nodes.insert(r[0].as_str().unwrap_or("?").to_string(), json!([r[1].as_i64(), r[2].as_i64()]));
@@ -117,6 +132,7 @@ impl Job {
             "inflight": inflight,
             "requeued": requeued,
             "requeues": count("requeue")?,
+            "sent": count("sent")?,
             "claims": count("claim")?,
             "skipped": count("skipped")?,
             "discarded": count("discarded")?,
@@ -128,6 +144,35 @@ impl Job {
             "last_tile": last,
             "assembled": storage::get_json::<Value>("assembled")?,
         }))
+    }
+
+    /// Which tiles to send now: never-sent ones up to the window, centre
+    /// first, and lost ones (claimed, then silent; or sent and never
+    /// claimed). Read-only: the workflow sends them, then records them with
+    /// `sent`, so a step that dies in between sends them again.
+    fn round(&self, r: RoundReq) -> Result<Round> {
+        let s = spec()?;
+        let now = now_ms();
+        let stored: HashSet<u32> =
+            storage::sql("SELECT i FROM tiles", &[])?.rows.iter().filter_map(|r| r[0].as_i64()).map(|i| i as u32).collect();
+        let latest = latest()?;
+        let mut lost = Vec::new();
+        let mut outstanding = 0u32;
+        for (&i, (kind, node, _, _, at)) in &latest {
+            let age = now - at;
+            if kind == "claim" && age > r.silent_ms {
+                lost.push((i, node.clone(), "silent".to_string()));
+            } else if kind != "claim" && age > r.unclaimed_ms {
+                lost.push((i, String::new(), "unclaimed".to_string()));
+            } else {
+                outstanding += 1;
+            }
+        }
+        lost.sort();
+        let room = r.window.saturating_sub(outstanding + lost.len() as u32) as usize;
+        let fresh =
+            s.centre_out().into_iter().filter(|i| !stored.contains(i) && !latest.contains_key(i)).take(room).collect();
+        Ok(Round { missing: s.tiles() - stored.len() as u32, fresh, lost })
     }
 
     fn claim(&self, c: Claim) -> Result<Value> {
@@ -171,7 +216,8 @@ impl Job {
         }
         event("stored", head.i, &head.node, &head.msg, head.attempt, &hash)?;
         let frame = tile_frame(
-            json!({ "t": "tile", "i": head.i, "node": head.node, "attempt": head.attempt, "hash": hash, "ms": head.ms, "iters": head.iters }),
+            json!({ "t": "tile", "i": head.i, "node": head.node, "msg": head.msg, "attempt": head.attempt, "hash": hash,
+                "ms": head.ms, "iters": head.iters }),
             px,
         );
         for v in websocket::all(Some(VIEWER))? {
@@ -179,7 +225,7 @@ impl Job {
         }
         if stored_count()? == s.tiles() && !storage::get_json::<bool>("rendered_sent")?.unwrap_or(false) {
             storage::put_json("rendered_sent", &true)?;
-            // Wake the workflow. Best effort: its watchdog finds the job
+            // Wake the workflow. Best effort: its next round finds the job
             // complete anyway if this is lost.
             let sent = Workflow::new("RENDER").get(&self.id).and_then(|w| w.send_event(RENDERED, &json!({ "at": now_ms() })));
             if let Err(e) = sent {
@@ -187,15 +233,6 @@ impl Job {
             }
         }
         Ok(json!({ "stored": true }))
-    }
-
-    fn overdue(&self, older_than_ms: i64) -> Result<Overdue> {
-        let s = spec()?;
-        let cutoff = now_ms() - older_than_ms;
-        Ok(Overdue {
-            missing: s.tiles() - stored_count()?,
-            overdue: in_flight()?.into_iter().filter(|(_, _, _, at)| *at < cutoff).map(|(i, n, _, _)| (i, n)).collect(),
-        })
     }
 
     fn pixels(&self) -> Result<Vec<u8>> {
@@ -237,8 +274,8 @@ impl Actor for Job {
         )
         .expect("events schema");
         storage::sql(
-            "CREATE TABLE IF NOT EXISTS progress(i INTEGER PRIMARY KEY, msg TEXT NOT NULL, attempt INTEGER NOT NULL,
-                rows INTEGER NOT NULL, at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS progress(i INTEGER NOT NULL, msg TEXT NOT NULL, attempt INTEGER NOT NULL,
+                rows INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (i, msg, attempt))",
             &[],
         )
         .expect("progress schema");
@@ -256,28 +293,34 @@ impl Actor for Job {
                 }
                 json!(spec()?.tiles())
             }
+            "round" => json!(self.round(serde_json::from_slice(&payload)?)?),
+            "sent" => {
+                let r: Sent = serde_json::from_slice(&payload)?;
+                for i in &r.fresh {
+                    event("sent", *i, "", "", 0, "fan-out")?;
+                }
+                for (i, node, why) in &r.lost {
+                    event("requeue", *i, node, "", 0, &format!("{} {why}", r.round))?;
+                    broadcast(json!({ "t": "requeue", "i": i, "from": node, "why": why, "round": r.round }))?;
+                }
+                json!(r.fresh.len() + r.lost.len())
+            }
             "claim" => self.claim(serde_json::from_slice(&payload)?)?,
-            "submit" => self.submit(&payload)?,
-            "overdue" => json!(self.overdue(serde_json::from_slice(&payload)?)?),
             "progress" => {
-                // A sign of life from a consumer rendering a tile: rows done.
+                // A sign of life from a consumer rendering a tile.
                 let p: Progress = serde_json::from_slice(&payload)?;
+                if is_stored(p.i)? {
+                    return Ok(serde_json::to_vec(&json!({ "done": true }))?);
+                }
                 storage::sql(
                     "INSERT INTO progress(i, msg, attempt, rows, at) VALUES (?, ?, ?, ?, ?)
-                     ON CONFLICT(i) DO UPDATE SET msg = excluded.msg, attempt = excluded.attempt, rows = excluded.rows, at = excluded.at",
+                     ON CONFLICT(i, msg, attempt) DO UPDATE SET rows = excluded.rows, at = excluded.at",
                     params![p.i as i64, p.msg.as_str(), p.attempt as i64, p.rows as i64, now_ms()],
                 )?;
                 broadcast(json!({ "t": "progress", "i": p.i, "node": p.node, "rows": p.rows }))?;
-                json!(null)
+                json!({ "done": false })
             }
-            "requeued" => {
-                let r: Requeued = serde_json::from_slice(&payload)?;
-                for (i, node) in &r.tiles {
-                    event("requeue", *i, node, "", 0, &r.round.to_string())?;
-                    broadcast(json!({ "t": "requeue", "i": i, "from": node, "round": r.round }))?;
-                }
-                json!(r.tiles.len())
-            }
+            "submit" => self.submit(&payload)?,
             "pixels" => return self.pixels(),
             "finish" => {
                 let a: Assembled = serde_json::from_slice(&payload)?;
@@ -291,13 +334,15 @@ impl Actor for Job {
     }
 
     fn fetch(&mut self, req: Request) -> Result<Response> {
+        if storage::get("spec")?.is_none() {
+            return Ok(Response::new(404, "no such job"));
+        }
         let segs: Vec<String> = req.segments().into_iter().map(String::from).collect();
         match segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
             ["ws"] => {
                 let ws = websocket::accept(&[VIEWER])?;
                 Ok(Response::websocket(&ws))
             }
-            _ if storage::get("spec")?.is_none() => Ok(Response::new(404, "no such job")),
             ["summary"] => Response::json(&self.state()?),
             ["log"] => {
                 let tiles: Vec<Value> = storage::sql("SELECT i, node, msg, attempt, hash, iters, ms, at FROM tiles ORDER BY i", &[])?
@@ -334,14 +379,14 @@ impl Actor for Job {
         // `have`: hex digits, tile i is bit (i % 4) of digit i / 4.
         let have = frame["have"].as_str().unwrap_or("").as_bytes().to_vec();
         let has = |i: usize| have.get(i / 4).and_then(|c| (*c as char).to_digit(16)).is_some_and(|d| d >> (i % 4) & 1 == 1);
-        for r in storage::sql("SELECT i, node, attempt, hash, ms, iters, px FROM tiles ORDER BY i", &[])?.rows {
+        for r in storage::sql("SELECT i, node, msg, attempt, hash, ms, iters, px FROM tiles ORDER BY i", &[])?.rows {
             let i = r[0].as_i64().unwrap_or(0);
             if has(i as usize) {
                 continue;
             }
-            let SqlValue::Blob(px) = &r[6] else { continue };
-            let head = json!({ "t": "tile", "i": i, "node": r[1].to_json(), "attempt": r[2].to_json(), "hash": r[3].to_json(),
-                "ms": r[4].to_json(), "iters": r[5].to_json(), "sync": true });
+            let SqlValue::Blob(px) = &r[7] else { continue };
+            let head = json!({ "t": "tile", "i": i, "node": r[1].to_json(), "msg": r[2].to_json(), "attempt": r[3].to_json(),
+                "hash": r[4].to_json(), "ms": r[5].to_json(), "iters": r[6].to_json(), "sync": true });
             ws.send(tile_frame(head, px))?;
         }
         ws.send(self.state()?.to_string())

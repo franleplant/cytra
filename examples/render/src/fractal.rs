@@ -24,6 +24,10 @@ pub const MAX_TILES: u32 = 400;
 pub const MAX_TILE: u32 = 128;
 pub const MAX_ITER: u32 = 100_000;
 pub const MAX_SAMPLES: u32 = 4;
+/// The most iterations a tile may take, if every sample ran to `max_iter`:
+/// tile² x samples² x max_iter. About 3 s of wasm on an idle core, so a
+/// tile stays far below the 30 s event deadline on a busy machine.
+pub const MAX_TILE_WORK: u64 = 1_200_000_000;
 
 /// What a job renders.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -67,6 +71,24 @@ impl Spec {
     pub fn tiles(&self) -> u32 {
         self.cols() * (self.height / self.tile)
     }
+    /// The iterations tile could take at most (every sample inside).
+    pub fn tile_work(&self) -> u64 {
+        let (t, s) = (self.tile as u64, self.samples as u64);
+        t * t * s * s * self.max_iter as u64
+    }
+
+    /// Tiles from the centre out, so the middle of the view lands first.
+    pub fn centre_out(&self) -> Vec<u32> {
+        let (c, r) = (self.cols() as i64, (self.height / self.tile) as i64);
+        let mut order: Vec<u32> = (0..self.tiles()).collect();
+        // Doubled coordinates keep the centre exact for even grids.
+        order.sort_by_key(|&i| {
+            let (dx, dy) = (2 * (i as i64 % c) + 1 - c, 2 * (i as i64 / c) + 1 - r);
+            (dx * dx + dy * dy, i)
+        });
+        order
+    }
+
     pub fn tile_bytes(&self) -> usize {
         (self.tile * self.tile * 3) as usize
     }
@@ -83,6 +105,12 @@ impl Spec {
         }
         if self.samples == 0 || self.samples > MAX_SAMPLES {
             return Err(err!("samples must be 1-{MAX_SAMPLES}"));
+        }
+        if self.tile_work() > MAX_TILE_WORK {
+            return Err(err!(
+                "a tile could take {} iterations (tile² x samples² x max_iter), more than {MAX_TILE_WORK}: lower max_iter",
+                self.tile_work()
+            ));
         }
         if self.palette as usize >= PALETTES.len() || self.cycle == 0 || self.cycle > 100_000 {
             return Err(err!("unknown palette or bad cycle"));
@@ -216,6 +244,11 @@ mod tests {
         assert!(Spec { cx: "zz".into(), ..spec() }.validate().is_err());
         assert!(Spec { cx: hex(f64::NAN), ..spec() }.validate().is_err());
         assert!(Spec { samples: 9, ..spec() }.validate().is_err());
+        // 128 px tiles at 9 samples a pixel allow up to 8,138 iterations.
+        let big = Spec { width: 1024, height: 1024, tile: 128, samples: 3, ..spec() };
+        assert!(Spec { max_iter: 8_000, ..big.clone() }.validate().is_ok());
+        assert!(Spec { max_iter: 40_000, ..big.clone() }.validate().is_err());
+        assert_eq!(&big.centre_out()[..4], &[27, 28, 35, 36]);
         assert_eq!(spec().tiles(), 8);
     }
 
