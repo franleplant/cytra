@@ -1,6 +1,6 @@
 //! A small S3-compatible object server backed by a local directory.
 //!
-//! It implements the subset of the S3 REST API that rcell (and the
+//! It implements the subset of the S3 REST API that cytra (and the
 //! `object_store` crate) use, and it implements it *correctly* for the parts
 //! that fencing depends on:
 //!

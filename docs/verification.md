@@ -1,6 +1,6 @@
-# How rcell is verified
+# How cytra is verified
 
-rcell makes the promises celld makes:
+cytra makes the promises celld makes:
 
 - **An acknowledged write is durable.** A cell answers only after its write
   is proven: in the bucket with own.json re-read (the bucket proof), or on
@@ -58,9 +58,9 @@ What the model found while it was written:
   celld found both necessary in a model with non-atomic listings, which
   this one does not have; the code keeps both.
 
-## 2. Deterministic simulation (crates/rcell-sim)
+## 2. Deterministic simulation (crates/cytra-sim)
 
-The protocol lives in `crates/rcell-logic` as pure decisions plus one
+The protocol lives in `crates/cytra-logic` as pure decisions plus one
 orchestration written over the `Env` trait. The node implements `Env` with
 the bucket and celld-ltx; the simulator implements it with:
 
@@ -74,7 +74,7 @@ the bucket and celld-ltx; the simulator implements it with:
 Ghost state checks the promises after every step. A run is a function of
 its seed. `cargo test` runs thousands of seeds per configuration
 (persistence, paged persistence, one and two followers); `just dst 100000`
-soaks. Each deliberately broken variant (`Mutations` in rcell-logic) must be
+soaks. Each deliberately broken variant (`Mutations` in cytra-logic) must be
 caught:
 
 | mutation | caught by |
@@ -94,7 +94,7 @@ checks it on its own (`BreakPruneReread`).
 ## 3. Trace conformance
 
 Every protocol step is reported in the vocabulary of the specs
-(`rcell_logic::trace`). `everystate conform` then checks that a recorded
+(`cytra_logic::trace`). `everystate conform` then checks that a recorded
 run is a behaviour of the spec, and that the spec's invariants hold on
 every state the run reached.
 

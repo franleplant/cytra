@@ -1,7 +1,7 @@
-# Studying celld, and how rcell relates to it
+# Studying celld, and how cytra relates to it
 
 This page records what was learned from celld (studied at
-`denoland/celld` main, cloned 2026-12-05, v0.6.3), what rcell reuses, what it
+`denoland/celld` main, cloned 2026-12-05, v0.6.3), what cytra reuses, what it
 rebuilds, and what it does not yet do.
 
 ## What celld is
@@ -47,11 +47,11 @@ Servo crates pulled in by `lol_html`). Apache-2.0 allows copying, modifying,
 and redistributing, including in a separate project, provided the license and
 NOTICE attribution are kept and changes are marked. The "no pull requests /
 patches by email with a CLA" policy applies only to contributing back
-upstream. **Permissions were not a reason to write from scratch.** rcell
+upstream. **Permissions were not a reason to write from scratch.** cytra
 vendors `crates/ltx` unchanged and records the attribution chain in
 [NOTICE](../NOTICE). It uses none of the MPL crates.
 
-## Why rcell is a new host and not a fork
+## Why cytra is a new host and not a fork
 
 The goal was actors written in Rust, with the rest of the platform kept.
 celld already runs Rust through workers-rs (Rust → wasm, loaded by a JS shim
@@ -70,43 +70,43 @@ separable layer:
   WebSockets, HTMLRewriter...). A Rust actor API is a different, much smaller
   contract.
 
-So rcell is a new, smaller host built around wasmtime components, following
+So cytra is a new, smaller host built around wasmtime components, following
 celld's protocol and bucket layout. It reuses the part that is
 engine-independent and hard to get right: LTX replication.
 
 ## Concept mapping
 
-| celld | rcell |
+| celld | cytra |
 | --- | --- |
-| Wrangler bundle (JS), `wrangler.json` | one wasm component (`wit/rcell.wit`), `rcell.json` |
+| Wrangler bundle (JS), `wrangler.json` | one wasm component (`wit/cytra.wit`), `cytra.json` |
 | V8 isolate per cell, 128 MB heap | wasmtime instance per resident actor, 128 MB memory limit, epoch deadline |
-| Durable Object class | `impl Actor` + `app!` (`crates/rcell-sdk`) |
+| Durable Object class | `impl Actor` + `app!` (`crates/cytra-sdk`) |
 | `ctx.storage.sql`, KV API, alarms | `storage::sql`, `storage::get/put/...`, `storage::set_alarm` |
 | Input/output gates | one SQLite transaction per event, split at outbound calls; reply gated on the fleet or bucket proof (`cell.rs`, `engine.rs`) |
 | `cells/<cell>/own.json`, epochs | same key, same CAS/epoch rules (`cell.rs::activate`) |
 | `cells/<cell>/ltx/e<epoch>/` | same, via vendored `celld-ltx` (`EpochChain`, paged VFS, continuation markers) |
 | node lease + `SELF-FENCE`, exit 3 | same (`node.rs::lease_loop`, `Node::fence`) |
-| storage self-test | same four writes + ranged read (`bucket.rs::self_test`), on start and in `rcell diagnose` |
+| storage self-test | same four writes + ranged read (`bucket.rs::self_test`), on start and in `cytra diagnose` |
 | `fleet/peer-auth.json` HMAC | same file, HMAC-SHA256 over ts + path + body (`node.rs::sign`) |
 | `deploy/current.json`, `deploy-blobs/` | same keys, component validated before publish (`deploy.rs`) |
 | `wake/` alarm hints, SQLite is truth | same (`cell.rs::publish_wake`, `node.rs::scan_alarms`) |
 | Cron: one run per occurrence | conditional create of `cron/<hash>/<occurrence>` (`node.rs::run_crons`) |
 | KV namespace = a cell | same: a host-implemented cell with its own SQLite (`cell.rs::kv_event`) |
 | R2 binding in the fleet bucket | `r2/<bucket>/<key>` in the fleet bucket |
-| D1 database = a cell | same: `cells/d1/<db>/`, a host-implemented cell (`d1.rs`); `rcell d1` goes through a node's signed internal route |
+| D1 database = a cell | same: `cells/d1/<db>/`, a host-implemented cell (`d1.rs`); `cytra d1` goes through a node's signed internal route |
 | Static assets, uploaded with the deployment | `deploy-assets/<sha256>` plus a manifest in `deploy/current.json`, with `_headers` and `_redirects` parsed into it at deploy time (celld stores the raw files and parses them when a node loads the index); memory cache instead of celld's disk cache (`assets.rs`, `assets/rules.rs`) |
 | Queue = a cell, `queue(batch)` handler | same: cell `queue/<name>` holds the messages; the owner leases a batch durably, runs the worker's `queue` export, and settles it (`queue.rs`) |
 | Workflow instance = a cell, replayed `run()` | same: cell `workflow/<name>/<id>` holds params, status, step results and deadlines; one new step per replay, durable before the next; the guest exits at a suspension, a trap in a step is a retried attempt, and a step that fails for good returns its error to `run` (`workflow.rs`) |
 | `step.waitForEvent`, `instance.sendEvent`, buffered events | same: events stored in the instance's cell; a send and a pending wait (or a wait and a buffered event) meet in one transaction; the send kicks the instance (`workflow.rs`) |
-| `celld dev` with a local store | `rcell dev` with an embedded S3 server (`crates/local-s3`) |
-| `ctx.acceptWebSocket`, hibernation, `ws_registry.rs` | `websocket::accept`, connections held by the edge node, metadata in `_rcell_ws` (`ws.rs`) |
+| `celld dev` with a local store | `cytra dev` with an embedded S3 server (`crates/local-s3`) |
+| `ctx.acceptWebSocket`, hibernation, `ws_registry.rs` | `websocket::accept`, connections held by the edge node, metadata in `_cytra_ws` (`ws.rs`) |
 | WebSocket sends batched behind the output gate | an event's sends flushed after its durability proof (`cell.rs`, `Node::ws_flush`) |
 | Outbound WebSockets (`ws_client.rs`, `new WebSocket()`, `fetch()` upgrade) | `websocket::connect` in an actor (held by the owner node, events and output gate shared with accepted sockets), `websocket::dial` in a worker (request-scoped) (`ws_client.rs`) |
 | HTTP streams (`http_streams.rs`) | `streams` WIT interface, framed peer dispatch (`body.rs`) |
-| `celld diagnose`, `cell list` | `rcell diagnose`, `rcell cells` |
+| `celld diagnose`, `cell list` | `cytra diagnose`, `cytra cells` |
 
 One implementation detail carried over by necessity: `celld-ltx` holds a
-SQLite connection across awaits, so cell futures are not `Send`. rcell runs
+SQLite connection across awaits, so cell futures are not `Send`. cytra runs
 each cell on a fixed thread (current-thread runtime + `LocalSet`), as celld
 runs cells on its own serial executor.
 
@@ -123,30 +123,30 @@ The goal asked for a local S3 backend or an AWS emulator. Findings:
 - celld's `celld dev` uses a SQLite-backed object store, not the S3 protocol,
   so local runs do not exercise the production client.
 
-rcell therefore ships `local-s3`: about 700 lines over a directory, speaking
+cytra therefore ships `local-s3`: about 700 lines over a directory, speaking
 the S3 REST subset that `object_store` uses, with correct conditional writes.
 It is checked by a conformance test through the real S3 client, and by the
-same storage self-test every node runs. `rcell dev` embeds it, `rcell s3` runs
+same storage self-test every node runs. `cytra dev` embeds it, `cytra s3` runs
 it standalone for multi-process fleets, and production points `--endpoint` at
 R2, AWS S3, or any store that passes the self-test.
 
-## How rcell closes celld's protocol features
+## How cytra closes celld's protocol features
 
-| celld | rcell |
+| celld | cytra |
 | --- | --- |
-| fleet durability: follower ensemble, write-all, seal marks, recovery gate | per-cell followers named in own.json (`fol`), owed recoveries (`recs`), `FollowerCell` seal marks fsynced on the follower, fleet proof raced with the bucket proof (`rcell_logic::fleet`, `crates/rcell/src/follower.rs`) |
+| fleet durability: follower ensemble, write-all, seal marks, recovery gate | per-cell followers named in own.json (`fol`), owed recoveries (`recs`), `FollowerCell` seal marks fsynced on the follower, fleet proof raced with the bucket proof (`cytra_logic::fleet`, `crates/cytra/src/follower.rs`) |
 | epoch chains, continuation markers, paged restore | celld-ltx's `EpochChain`, `seed_continuation` and paged VFS; pages fault in through a dedicated client, hydration in the background (`replica.rs`) |
-| epoch GC (`logic/epoch_gc.rs`) | adapted as `rcell_logic::gc`, run after compaction |
-| input and output gates | outbound calls are output points; re-entrant calls run inside the waiting event (`rcell_logic::reentry`) |
-| placement, pressure, rebalance | `rcell_logic::placement`: rendezvous with two choices, LRU shedding over resident and memory limits, idle-cell handoff |
-| TLA+, deterministic simulation, fault injection | TLA+ specs checked with everystate, `rcell-sim`, trace conformance of simulator and node runs, fuzzing ([verification.md](verification.md)) |
+| epoch GC (`logic/epoch_gc.rs`) | adapted as `cytra_logic::gc`, run after compaction |
+| input and output gates | outbound calls are output points; re-entrant calls run inside the waiting event (`cytra_logic::reentry`) |
+| placement, pressure, rebalance | `cytra_logic::placement`: rendezvous with two choices, LRU shedding over resident and memory limits, idle-cell handoff |
+| TLA+, deterministic simulation, fault injection | TLA+ specs checked with everystate, `cytra-sim`, trace conformance of simulator and node runs, fuzzing ([verification.md](verification.md)) |
 
-## What rcell does not do yet
+## What cytra does not do yet
 
 These are honest gaps relative to celld, roughly in order of importance:
 
 1. **Fleet durability granularity.** celld streams one write-ahead log per
-   node to its followers; rcell keeps one ensemble per cell epoch. A
+   node to its followers; cytra keeps one ensemble per cell epoch. A
    follower that stops answering makes writes fall back to the bucket proof
    until the owner replaces it (after three such writes, once its lease has
    lapsed). Fleet-acknowledged frames are tiered into the bucket between
@@ -186,8 +186,8 @@ node that holds a socket and the cell that owns the actor:
   any other event, one at a time per connection, so a connection's messages
   arrive in order and each runs in one transaction. After a failover they go
   to the new owner; the socket does not move. (celld cannot move a transport
-  to a new owner; rcell can, because the transport never left the edge.)
-- `_rcell_ws` in the actor's database holds each connection's edge node,
+  to a new owner; cytra can, because the transport never left the edge.)
+- `_cytra_ws` in the actor's database holds each connection's edge node,
   session, peer address, tags and attachment. This is what lets the actor be
   evicted while connections are open, and what a new owner uses after a
   failover.
@@ -209,8 +209,8 @@ Outbound connections (an actor's `websocket::connect`):
 
 - The owner node dials, during the event, after an output point (the
   event's earlier writes are durable before the handshake leaves). The
-  connection gets a row in `_rcell_ws` naming the owner as its edge, plus a
-  row in `_rcell_ws_client`, both in the event's transaction; if the event
+  connection gets a row in `_cytra_ws` naming the owner as its edge, plus a
+  row in `_cytra_ws_client`, both in the event's transaction; if the event
   fails, the rows roll back and the connection closes.
 - From then on it is served like an accepted connection: the server's
   messages, errors and close are actor events, one at a time and in order,

@@ -4,7 +4,7 @@
 #![no_main]
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use rcell_logic::fleet::{FollowerCell, Refusal};
+use cytra_logic::fleet::{FollowerCell, Refusal};
 use std::collections::BTreeMap;
 
 #[derive(Arbitrary, Debug)]
@@ -16,7 +16,7 @@ enum Op {
 
 fuzz_target!(|ops: Vec<Op>| {
     let mut f = FollowerCell::default();
-    let mut sealed_answer: BTreeMap<u64, Option<rcell_logic::fleet::Fragment>> = BTreeMap::new();
+    let mut sealed_answer: BTreeMap<u64, Option<cytra_logic::fleet::Fragment>> = BTreeMap::new();
     for op in ops {
         match op {
             Op::Append { epoch, owner, base, txid } => {

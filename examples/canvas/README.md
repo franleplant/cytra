@@ -1,6 +1,6 @@
 # canvas
 
-A shared 256x256 pixel canvas on rcell. Everyone with the page open paints
+A shared 256x256 pixel canvas on cytra. Everyone with the page open paints
 on it live. The canvas is 16 tiles of 64x64 pixels, and each tile is a cell:
 one writer, its own log, and its own viewers' WebSockets. A fleet spreads
 the tiles over its nodes and moves them when a node dies.
@@ -56,7 +56,7 @@ handshakes to a host one at a time.
 ## Demo
 
 ```sh
-cargo build -p rcell --release
+cargo build -p cytra --release
 (cd examples/canvas && cargo build --release --target wasm32-wasip2)
 node examples/canvas/tools/demo.mjs
 ```
