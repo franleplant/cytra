@@ -28,6 +28,34 @@ async fn epochs(fleet: &Fleet, scope: &Scope) -> Vec<u64> {
     v
 }
 
+/// A node whose lease writes are slow (1.1 s of a 3 s lease) keeps its
+/// lease: renewals start every second, counted from the previous start, so
+/// each lands 2.2 s into the lease it extends. Counted from the end of the
+/// previous write, a renewal starts 2.1 s into that lease and lands at
+/// 3.2 s, after it expired, and the node fences itself on the next request
+/// while healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_lease_writes_do_not_fence_a_healthy_node() {
+    let fleet = Fleet::new(&[]).await;
+    let a = fleet
+        .node("a", |c| {
+            c.ttl = Duration::from_millis(3000);
+            c.lease_write_delay = Some(Duration::from_millis(1100));
+        })
+        .await;
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    let mut n = 0;
+    while std::time::Instant::now() < until {
+        let (status, body) = post(&a, "/counter/lease/inc").await;
+        assert_eq!(status, 200, "request {n}: {body}");
+        assert!(!a.node.is_fenced(), "fenced after {n} requests");
+        n += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(n > 20, "only {n} requests in 8 s");
+    a.node.shutdown().await;
+}
+
 /// Writes acknowledged by the fleet proof while the owner cannot reach the
 /// bucket survive the owner's crash: the next owner seals the follower,
 /// uploads what it holds, and restores with every acknowledged write.

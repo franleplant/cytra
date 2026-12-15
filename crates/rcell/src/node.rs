@@ -56,6 +56,9 @@ pub struct NodeConfig {
     /// Fault injection for tests: while set, this node's LTX uploads fail
     /// (a bucket outage seen from one node).
     pub fail_uploads: Option<Arc<AtomicBool>>,
+    /// Fault injection for tests: every node-lease write takes this much
+    /// longer (a slow bucket).
+    pub lease_write_delay: Option<Duration>,
     /// Refuse application requests to private addresses (see `egress`).
     pub deny_private_egress: bool,
 }
@@ -81,6 +84,7 @@ impl NodeConfig {
             rebalance: true,
             trace_dir: None,
             fail_uploads: None,
+            lease_write_delay: None,
             deny_private_egress: false,
         }
     }
@@ -811,15 +815,25 @@ impl Node {
     async fn lease_loop(self: Arc<Self>) {
         let mut shutdown = self.shutdown_rx();
         let period = self.cfg.ttl / 3;
+        // Renewals start every `period`, counted from the previous start:
+        // a lease written at `t` lasts until `t + ttl`, so the next renewal
+        // has `ttl - period` to land however long this one took. (Counting
+        // from the end of the previous write left a slow bucket only
+        // `ttl - period - write time`, and fenced healthy nodes.)
+        let mut next = tokio::time::Instant::now() + period;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(period) => {}
+                _ = tokio::time::sleep_until(next) => {}
                 _ = shutdown.changed() => return,
             }
             if self.is_fenced() {
                 return;
             }
+            next = tokio::time::Instant::now() + period;
             let expires = now_ms() + self.cfg.ttl.as_millis() as i64;
+            if let Some(d) = self.cfg.lease_write_delay {
+                tokio::time::sleep(d).await;
+            }
             let lease = NodeLease {
                 node: self.cfg.node_id.clone(),
                 session: self.session.clone(),
