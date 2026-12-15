@@ -277,6 +277,45 @@ async fn queue_redelivers_after_the_owner_crashes() {
     other.node.shutdown().await;
 }
 
+/// Sends that wait behind one another in the queue cell commit as one
+/// transaction and one proof: every one is acknowledged, stored once and
+/// delivered once, from the owner and from another node alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_queue_sends_group_commit() {
+    common::init_tracing();
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+    let mut tasks = Vec::new();
+    for i in 0..120 {
+        let node = if i % 2 == 0 { a.node.clone() } else { b.node.clone() };
+        tasks.push(tokio::spawn(async move {
+            let messages = vec![rcell::types::QueueSend {
+                body: format!("burst-{i}").into_bytes(),
+                content_type: "text".into(),
+                delay_seconds: 0,
+            }];
+            node.dispatch(Scope::Queue { name: "jobs".into() }, Event::Queue { op: QueueOp::Send { messages } }, vec![])
+                .await
+        }));
+    }
+    for t in tasks {
+        let r = t.await.unwrap();
+        assert!(matches!(r, Ok(Reply::Unit)), "send not acknowledged: {r:?}");
+    }
+    eventually("120 deliveries", Duration::from_secs(20), async || {
+        attempts_by_body(&a, "jobs").await.keys().filter(|k| k.starts_with("burst-")).count() == 120
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let by_body = attempts_by_body(&a, "jobs").await;
+    for i in 0..120 {
+        assert_eq!(by_body.get(&format!("burst-{i}")), Some(&vec![1]), "burst-{i} delivered once");
+    }
+    a.node.shutdown().await;
+    b.node.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn queue_never_delivers_twice_across_two_nodes() {
     let fleet = qw_fleet().await;

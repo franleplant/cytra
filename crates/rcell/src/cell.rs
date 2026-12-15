@@ -277,6 +277,7 @@ async fn run(
                         Err(_) => break,
                     }
                 }
+                tracing::trace!(scope = %scope.display(), sends = sends.len(), "queue sends in one transaction");
                 let outs = cell.handle_sends(&node, sends).await;
                 if cell.fenced {
                     node.remove_cell(&scope, gen);
