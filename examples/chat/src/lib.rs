@@ -23,7 +23,7 @@
 //! "/to <user> <text>" goes only to sockets tagged <user>; "whoami" answers
 //! with the connection's attachment; "/nick <name>" changes it; "/bye" makes
 //! the room close the socket. Binary messages are echoed.
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// Byte `i` of a generated body.
@@ -334,4 +334,4 @@ impl Worker for App {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [Room]);
+cytra_sdk::app!(worker = App, actors = [Room]);

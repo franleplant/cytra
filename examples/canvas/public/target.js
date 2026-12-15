@@ -80,7 +80,7 @@ export function target() {
     px[(HORIZON + 1) * W + x] = mix(px[(HORIZON + 1) * W + x], 0xff2bd6, 0.6);
   }
   // Title on the floor, with a drop shadow.
-  const word = "rcell", scale = 5, gap = 1;
+  const word = "cytra", scale = 5, gap = 1;
   const width = word.length * (5 + gap) * scale - gap * scale;
   const oy = 200;
   const plot = (sx, sy, col) => {

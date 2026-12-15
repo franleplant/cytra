@@ -22,7 +22,7 @@
 //! also checks the expiry itself, so a hold whose alarm is late (its owner
 //! node died) still cannot be confirmed after its time.
 use crate::protocol::*;
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 
 const VIEWER: &str = "viewer";
 

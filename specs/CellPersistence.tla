@@ -1,6 +1,6 @@
 --------------------------- MODULE CellPersistence ---------------------------
 (***************************************************************************)
-(* rcell's per-cell persistence protocol.                                  *)
+(* cytra's per-cell persistence protocol.                                  *)
 (*                                                                         *)
 (* One cell, a few nodes, a linearizable bucket. The bucket holds the      *)
 (* ownership record cells/<c>/own.json and the LTX objects of each epoch   *)
@@ -15,7 +15,7 @@
 (* take the cell over at any moment (a lease is only a liveness device;    *)
 (* safety must not depend on it), and any node may crash at any step.      *)
 (*                                                                         *)
-(* Code map (crates/rcell-logic, crates/rcell/src/cell.rs):                *)
+(* Code map (crates/cytra-logic, crates/cytra/src/cell.rs):                *)
 (*   Acquire        activate(): conditional create / CAS of own.json       *)
 (*   Restore        restore over the epoch chain (EpochChain::build rule)  *)
 (*                  and seed_continuation's marker at cut + 1              *)

@@ -1,6 +1,6 @@
 # tickets
 
-A ticket drop on rcell. Orbit Hall has 516 seats in 12 sections, and The
+A ticket drop on cytra. Orbit Hall has 516 seats in 12 sections, and The
 Velvet Satellites play one night only. Thousands of buyers rush the doors,
 grab seats, and pay through a checkout saga. Each section is a cell, so
 the hall is spread over the fleet, and the drop keeps going while nodes
@@ -100,7 +100,7 @@ changes), and that its seats match the server's hash at the same version.
 ```sh
 just tickets-demo
 # or:
-cargo build -p rcell --release
+cargo build -p cytra --release
 (cd examples/tickets && cargo build --release --target wasm32-wasip2)
 node examples/tickets/tools/demo.mjs
 ```

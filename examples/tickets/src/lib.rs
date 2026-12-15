@@ -1,4 +1,4 @@
-//! A ticket drop on rcell: Orbit Hall's 516 seats in 12 sections, each
+//! A ticket drop on cytra: Orbit Hall's 516 seats in 12 sections, each
 //! section a cell, sold to a rush of buyers through a checkout saga.
 //!
 //! Cells:
@@ -22,7 +22,7 @@ mod section;
 
 use checkout::CheckoutParams;
 use protocol::*;
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 use serde_json::json;
 
 fn forward(stub: ActorStub, mut req: Request, rest: &[&str]) -> Result<Response> {
@@ -127,4 +127,4 @@ impl Worker for App {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [section::Section], workflows = [checkout::Checkout]);
+cytra_sdk::app!(worker = App, actors = [section::Section], workflows = [checkout::Checkout]);

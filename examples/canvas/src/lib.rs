@@ -1,4 +1,4 @@
-//! A shared pixel canvas on rcell: 256x256 pixels in 16 tiles, each tile a
+//! A shared pixel canvas on cytra: 256x256 pixels in 16 tiles, each tile a
 //! cell, painted live by anyone with the page open.
 //!
 //! Actors (cells, one writer each):
@@ -16,7 +16,7 @@ mod protocol;
 mod tile;
 
 use protocol::*;
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 
 fn forward(stub: ActorStub, mut req: Request, rest: &[&str]) -> Result<Response> {
     let query = req.url.split_once('?').map(|(_, q)| format!("?{q}")).unwrap_or_default();
@@ -66,4 +66,4 @@ impl Worker for App {
     }
 }
 
-rcell_sdk::app!(worker = App, actors = [tile::Tile, board::Board]);
+cytra_sdk::app!(worker = App, actors = [tile::Tile, board::Board]);

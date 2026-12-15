@@ -1,6 +1,6 @@
 /target
 **/target
-.rcell/
+.cytra/
 .local-s3/
 result
 .claude/
@@ -8,3 +8,5 @@ result
 /fuzz/artifacts
 /fuzz/corpus
 /fuzz/coverage
+# state from before the rename
+.rcell/

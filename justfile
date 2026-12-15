@@ -14,7 +14,7 @@ specs:
 
 # Deterministic simulation soak: SEEDS seeds per configuration.
 dst SEEDS="20000":
-    RCELL_DST_SEEDS={{SEEDS}} cargo test --release -p rcell-sim
+    CYTRA_DST_SEEDS={{SEEDS}} cargo test --release -p cytra-sim
 
 # Simulator traces checked against the specs with everystate conform.
 conform SEEDS="50":
@@ -38,7 +38,7 @@ example:
 
 # The chat app (examples/chat-app) on the dev loop.
 chat:
-    cargo run -p rcell --release -- dev examples/chat-app
+    cargo run -p cytra --release -- dev examples/chat-app
 
 # Correctness and latency run against a running chat app.
 chat-check BASE="http://127.0.0.1:9876" *ARGS="--rooms 4 --clients 8 --messages 30 --chaos 0.15":
@@ -46,7 +46,7 @@ chat-check BASE="http://127.0.0.1:9876" *ARGS="--rooms 4 --clients 8 --messages 
 
 # Local development loop for the example (embedded S3, hot redeploy).
 dev:
-    cargo run -p rcell -- dev examples/counter
+    cargo run -p cytra -- dev examples/counter
 
 # Two processes + local S3 + kill -9 failover demo.
 fleet:
@@ -61,12 +61,12 @@ lint:
 
 # The canvas fleet demo (examples/canvas): dashboard on :9300.
 canvas-demo:
-    cargo build -p rcell --release
+    cargo build -p cytra --release
     cd examples/canvas && cargo build --release --target wasm32-wasip2
     node examples/canvas/tools/demo.mjs
 
 # The ticket drop demo (examples/tickets): dashboard on :9500.
 tickets-demo:
-    cargo build -p rcell --release
+    cargo build -p cytra --release
     cd examples/tickets && cargo build --release --target wasm32-wasip2
     node examples/tickets/tools/demo.mjs

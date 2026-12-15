@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// A live fleet demo: local S3, three rcell nodes, the chat app, bots chatting
+// A live fleet demo: local S3, three cytra nodes, the chat app, bots chatting
 // in many rooms, and a dashboard that shows which node owns each room.
 //
-//   cargo build -p rcell --release
+//   cargo build -p cytra --release
 //   (cd examples/chat-app && cargo build --release --target wasm32-wasip2)
 //   node examples/chat-app/tools/fleet-demo.mjs [--rooms 30] [--bots 3] [--port 9200]
 //
@@ -29,7 +29,7 @@ import { RoomClient } from "../public/chat-client.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, "../../..");
-const RCELL = join(ROOT, "target/release/rcell");
+const CYTRA = join(ROOT, "target/release/cytra");
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []),
 );
@@ -38,7 +38,7 @@ const BOTS = Number(args.bots ?? 3);
 const PORT = Number(args.port ?? 9200);
 const S3_PORT = 9100;
 const DOOR_PORT = Number(args.door ?? 8100);
-const STATE = join(ROOT, `.rcell/fleet-demo-${Date.now().toString(36)}`);
+const STATE = join(ROOT, `.cytra/fleet-demo-${Date.now().toString(36)}`);
 const NODES = [
   { id: "a", port: 8101 },
   { id: "b", port: 8111 },
@@ -46,27 +46,27 @@ const NODES = [
 ];
 const env = {
   ...process.env,
-  RCELL_BUCKET: "s3://fleet",
-  RCELL_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
-  RCELL_REGION: "us-east-1",
-  AWS_ACCESS_KEY_ID: "rcell",
-  AWS_SECRET_ACCESS_KEY: "rcell-local-secret",
-  RCELL_TTL_MS: "3000",
+  CYTRA_BUCKET: "s3://fleet",
+  CYTRA_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
+  CYTRA_REGION: "us-east-1",
+  AWS_ACCESS_KEY_ID: "cytra",
+  AWS_SECRET_ACCESS_KEY: "cytra-local-secret",
+  CYTRA_TTL_MS: "3000",
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const children = new Set();
 
 function run(name, argv) {
   const log = openSync(join(STATE, `${name}.log`), "a");
-  const p = spawn(RCELL, argv, { env, stdio: ["ignore", log, log] });
+  const p = spawn(CYTRA, argv, { env, stdio: ["ignore", log, log] });
   children.add(p);
   p.on("exit", () => children.delete(p));
   return p;
 }
 
-function rcell(argv) {
+function cytra(argv) {
   return new Promise((ok, fail) =>
-    execFile(RCELL, argv, { env, cwd: ROOT, maxBuffer: 1 << 20 }, (e, out, err) => (e ? fail(new Error(err || e.message)) : ok(out))),
+    execFile(CYTRA, argv, { env, cwd: ROOT, maxBuffer: 1 << 20 }, (e, out, err) => (e ? fail(new Error(err || e.message)) : ok(out))),
   );
 }
 
@@ -94,7 +94,7 @@ mkdirSync(STATE, { recursive: true });
 console.log(`state in ${STATE}`);
 run("s3", ["s3", "--data", join(STATE, "s3"), "--listen", `127.0.0.1:${S3_PORT}`, "--create-bucket", "fleet"]);
 await sleep(500);
-await rcell(["deploy", "examples/chat-app", "--no-build"]);
+await cytra(["deploy", "examples/chat-app", "--no-build"]);
 
 function startNode(n) {
   n.proc = run(n.id, [
@@ -125,11 +125,11 @@ const event = (text, kind = "info") => {
   console.log(text);
 };
 
-// Ownership, from the bucket: what `rcell cells` prints.
+// Ownership, from the bucket: what `cytra cells` prints.
 async function pollCells() {
   for (;;) {
     try {
-      const out = await rcell(["cells", "Room"]);
+      const out = await cytra(["cells", "Room"]);
       for (const line of out.trim().split("\n")) {
         const [scope, owner] = line.split("\t");
         const room = scope?.split(/[:/]/).pop();

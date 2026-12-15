@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// The ticket drop demo: local S3, three rcell nodes behind a front door, a
+// The ticket drop demo: local S3, three cytra nodes behind a front door, a
 // mock payment provider, and thousands of bot buyers rushing Orbit Hall's
 // 516 seats (12 section cells). You kill nodes while they check out. At the
 // end, `verify` proves no seat was sold twice, every charge is a ticket or
 // a refund, no hold leaked, every saga finished, and every view agrees.
 //
-//   cargo build -p rcell --release
+//   cargo build -p cytra --release
 //   (cd examples/tickets && cargo build --release --target wasm32-wasip2)
 //   node examples/tickets/tools/demo.mjs [--buyers 2000] [--arrival 20]
 //
@@ -29,7 +29,7 @@ import { venueClients, seatHash, FREE, HELD, SOLD } from "../public/seatmap-clie
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, "../../..");
-const RCELL = join(ROOT, "target/release/rcell");
+const CYTRA = join(ROOT, "target/release/cytra");
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []),
 );
@@ -50,7 +50,7 @@ const HUMAN_FIRST = args["human-first"] ?? "timeout"; // a person's first charge
 const LEASE_MS = num("lease", 3000);         // node leases (the failover time is about this plus 1-2 s)
 const SPARE = num("spare", 8);               // Floor L's front row is left to people
 const WATCHERS = 4;                          // seat-map views the bots share
-const STATE = join(ROOT, `.rcell/tickets-demo-${Date.now().toString(36)}`);
+const STATE = join(ROOT, `.cytra/tickets-demo-${Date.now().toString(36)}`);
 const NODES = [
   { id: "a", port: 8511 },
   { id: "b", port: 8521 },
@@ -58,12 +58,12 @@ const NODES = [
 ];
 const env = {
   ...process.env,
-  RCELL_BUCKET: "s3://tickets",
-  RCELL_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
-  RCELL_REGION: "us-east-1",
-  AWS_ACCESS_KEY_ID: "rcell",
-  AWS_SECRET_ACCESS_KEY: "rcell-local-secret",
-  RCELL_TTL_MS: String(LEASE_MS),
+  CYTRA_BUCKET: "s3://tickets",
+  CYTRA_ENDPOINT: `http://127.0.0.1:${S3_PORT}`,
+  CYTRA_REGION: "us-east-1",
+  AWS_ACCESS_KEY_ID: "cytra",
+  AWS_SECRET_ACCESS_KEY: "cytra-local-secret",
+  CYTRA_TTL_MS: String(LEASE_MS),
   // The dev shell sets RUST_LOG; TICKETS_LOG overrides it for the nodes.
   ...(process.env.TICKETS_LOG ? { RUST_LOG: process.env.TICKETS_LOG } : {}),
 };
@@ -74,15 +74,15 @@ const isBot = (b) => /^fan\d+$/.test(b ?? "");
 
 function run(name, argv) {
   const log = openSync(join(STATE, `${name}.log`), "a");
-  const p = spawn(RCELL, argv, { env, stdio: ["ignore", log, log] });
+  const p = spawn(CYTRA, argv, { env, stdio: ["ignore", log, log] });
   children.add(p);
   p.on("exit", () => children.delete(p));
   return p;
 }
 
-function rcell(argv) {
+function cytra(argv) {
   return new Promise((ok, fail) =>
-    execFile(RCELL, argv, { env, cwd: ROOT, maxBuffer: 1 << 24 }, (e, out, err) => (e ? fail(new Error(err || e.message)) : ok(out))),
+    execFile(CYTRA, argv, { env, cwd: ROOT, maxBuffer: 1 << 24 }, (e, out, err) => (e ? fail(new Error(err || e.message)) : ok(out))),
   );
 }
 
@@ -110,7 +110,7 @@ mkdirSync(STATE, { recursive: true });
 console.log(`state in ${STATE}`);
 run("s3", ["s3", "--data", join(STATE, "s3"), "--listen", `127.0.0.1:${S3_PORT}`, "--create-bucket", "tickets"]);
 await sleep(500);
-await rcell(["deploy", "examples/tickets", "--no-build"]);
+await cytra(["deploy", "examples/tickets", "--no-build"]);
 
 function startNode(n) {
   n.proc = run(n.id, [
@@ -121,7 +121,7 @@ function startNode(n) {
 }
 for (const n of NODES) startNode(n);
 await Promise.all(NODES.map((n) => waitHttp(`http://127.0.0.1:${n.port + 1}/healthz`)));
-await rcell(["d1", "migrations", "apply", "TICKETS", "--path", "examples/tickets"]);
+await cytra(["d1", "migrations", "apply", "TICKETS", "--path", "examples/tickets"]);
 console.log(`fleet up: ${NODES.map((n) => `${n.id}=${n.url}`).join(" ")}`);
 
 // ----- state the dashboard shows --------------------------------------------
@@ -156,7 +156,7 @@ const event = (text, kind = "info") => {
 };
 
 // A cell's ownership record, read from the bucket (local-s3 checks no
-// signatures). `rcell cells` would do, but it lists every key under cells/.
+// signatures). `cytra cells` would do, but it lists every key under cells/.
 async function ownRecord(key) {
   try {
     const r = await fetch(`http://127.0.0.1:${S3_PORT}/tickets/cells/${key}/own.json`, { signal: AbortSignal.timeout(2000) });

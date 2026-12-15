@@ -1,13 +1,13 @@
 # chat-app
 
-A chat app built on rcell as an ordinary user of the platform: rooms,
+A chat app built on cytra as an ordinary user of the platform: rooms,
 presence, typing indicators, unread counts, link previews and an hourly
 digest, with a web UI made from [ui-sdk](https://ui-sdk.dev/) web components.
 
 ```sh
 nix develop
-cargo build -p rcell --release
-./target/release/rcell dev examples/chat-app      # http://127.0.0.1:9876
+cargo build -p cytra --release
+./target/release/cytra dev examples/chat-app      # http://127.0.0.1:9876
 ```
 
 ## Shape
@@ -99,7 +99,7 @@ which node owns each room, plus message rate, confirm latency, reconnects
 and violations.
 
 ```sh
-cargo build -p rcell --release
+cargo build -p cytra --release
 (cd examples/chat-app && cargo build --release --target wasm32-wasip2)
 node examples/chat-app/tools/fleet-demo.mjs
 

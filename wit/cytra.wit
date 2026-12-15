@@ -1,0 +1,539 @@
+// The contract between an cytra node (host) and an application component
+// (guest). An application is ONE wasm component that contains a stateless
+// worker entry point and any number of actor classes, the same shape as a
+// Wrangler bundle with Durable Object classes.
+package cytra:app@0.1.0;
+
+interface types {
+  record http-request {
+    method: string,
+    // Path plus query, e.g. "/counter/a?x=1". The host strips scheme/authority.
+    url: string,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  record http-response {
+    status: u16,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  variant sql-value {
+    null,
+    integer(s64),
+    real(f64),
+    text(string),
+    blob(list<u8>),
+  }
+
+  record sql-result {
+    columns: list<string>,
+    rows: list<list<sql-value>>,
+    rows-written: u64,
+  }
+
+  // Identifies an actor instance: class name plus a stable instance name.
+  record actor-id {
+    class: string,
+    name: string,
+  }
+
+  // A WebSocket message.
+  variant ws-message {
+    text(string),
+    binary(list<u8>),
+  }
+
+  // Status line and headers of a streamed response.
+  record response-head {
+    status: u16,
+    headers: list<tuple<string, string>>,
+  }
+}
+
+// Storage of the actor that is currently handling an event. Every event runs
+// inside one SQLite transaction: its writes commit together when the handler
+// returns, and roll back when it fails or traps. The response is released only
+// after the commit is durable in the bucket (the output gate).
+//
+// Calling these from the worker entry point (no actor) returns an error.
+interface storage {
+  use types.{sql-value, sql-result};
+
+  sql-exec: func(query: string, params: list<sql-value>) -> result<sql-result, string>;
+
+  // A small key/value table in the same database (Durable Object storage API).
+  get: func(key: string) -> result<option<list<u8>>, string>;
+  put: func(key: string, value: list<u8>) -> result<_, string>;
+  delete: func(key: string) -> result<bool, string>;
+  %list: func(prefix: string, limit: u32) -> result<list<tuple<string, list<u8>>>, string>;
+
+  // One alarm per actor, as on Cloudflare. Unix epoch milliseconds.
+  set-alarm: func(at-ms: s64) -> result<_, string>;
+  get-alarm: func() -> result<option<s64>, string>;
+  delete-alarm: func() -> result<_, string>;
+}
+
+// Bindings from the deployment config plus platform services.
+interface env {
+  use types.{http-request, http-response, actor-id};
+
+  // A plain-text variable from the deployment config (`vars`).
+  var: func(name: string) -> option<string>;
+
+  // Call another actor (or this one's siblings). Routed through the fleet to
+  // the node that owns it; the target is activated on demand.
+  actor-fetch: func(id: actor-id, req: http-request) -> result<http-response, string>;
+  actor-call: func(id: actor-id, method: string, payload: list<u8>) -> result<list<u8>, string>;
+
+  // KV namespace binding. Each namespace is itself a replicated cell.
+  kv-get: func(namespace: string, key: string) -> result<option<list<u8>>, string>;
+  kv-put: func(namespace: string, key: string, value: list<u8>) -> result<_, string>;
+  kv-delete: func(namespace: string, key: string) -> result<_, string>;
+  kv-list: func(namespace: string, prefix: string, limit: u32) -> result<list<string>, string>;
+
+  // R2-style bucket binding, stored directly in the fleet bucket.
+  r2-get: func(bucket: string, key: string) -> result<option<list<u8>>, string>;
+  r2-put: func(bucket: string, key: string, value: list<u8>) -> result<_, string>;
+  r2-delete: func(bucket: string, key: string) -> result<_, string>;
+  r2-list: func(bucket: string, prefix: string, limit: u32) -> result<list<string>, string>;
+
+  // Outbound HTTP(S) to the internet.
+  http-fetch: func(req: http-request) -> result<http-response, string>;
+
+  // Options for `http-fetch-with`.
+  record fetch-options {
+    // Give up when the response (head and body) has not arrived within
+    // this many milliseconds (`AbortSignal.timeout(ms)` on Cloudflare).
+    // The error then starts with "timeout:". None: the platform's limit.
+    timeout-ms: option<u32>,
+  }
+
+  // `http-fetch` with options.
+  http-fetch-with: func(req: http-request, options: fetch-options) -> result<http-response, string>;
+
+  now-ms: func() -> s64;
+  log: func(level: u8, message: string);
+}
+
+// Static assets binding (`assets.binding` in the config).
+interface assets {
+  use types.{http-request, http-response};
+
+  // Serve a GET or HEAD request from the deployment's static assets, with
+  // the config's html_handling and not_found_handling. `req.url` may be a
+  // path or an absolute URL; only its path and query are used. Any other
+  // method answers 405; a miss answers 404 unless not_found_handling
+  // supplies a page.
+  assets-fetch: func(binding: string, req: http-request) -> result<http-response, string>;
+}
+
+// D1 database bindings (`d1_databases` in the config). Each database is a
+// replicated cell with one owner fleet-wide; a call that writes returns only
+// after the write is durable in the bucket.
+interface d1 {
+  use types.{sql-value};
+
+  record d1-statement {
+    sql: string,
+    params: list<sql-value>,
+  }
+
+  record d1-meta {
+    // Rows changed by the statement (INSERT, UPDATE, DELETE).
+    changes: u64,
+    // Rowid of the last inserted row; 0 when the statement inserted nothing.
+    last-row-id: s64,
+    duration-ms: f64,
+    rows-written: u64,
+    // False for a read-only statement.
+    changed-db: bool,
+  }
+
+  record d1-result {
+    columns: list<string>,
+    rows: list<list<sql-value>>,
+    meta: d1-meta,
+  }
+
+  record d1-exec-result {
+    count: u32,
+    duration-ms: f64,
+  }
+
+  // Prepared statements (one statement each) in one transaction: every
+  // result, or an error and nothing written.
+  d1-batch: func(binding: string, statements: list<d1-statement>) -> result<list<d1-result>, string>;
+
+  // One or more statements without parameters (e.g. a schema), in one
+  // transaction.
+  d1-exec: func(binding: string, sql: string) -> result<d1-exec-result, string>;
+}
+
+// Streaming bodies. A request handled by `worker-fetch` or `actor-fetch` may
+// arrive with its body as a stream: then `http-request.body` is empty and
+// `request-body` returns the stream. Requests from the public listener are
+// always streamed; `env.actor-fetch` with a buffered body delivers it
+// buffered. The SDK hides this from handlers that want a buffered body.
+interface streams {
+  use types.{http-request, response-head, actor-id};
+
+  // A body read incrementally: the current request's, or the response of a
+  // streaming fetch.
+  resource incoming-body {
+    // Up to `max` bytes (at least one), or none at the end of the body.
+    read: func(max: u32) -> result<option<list<u8>>, string>;
+  }
+
+  // The body of a streamed response, sent to the client as it is written.
+  resource body-writer {
+    write: func(chunk: list<u8>) -> result<_, string>;
+    // Ends the body. A writer dropped without `finish` aborts the response.
+    finish: func() -> result<_, string>;
+  }
+
+  // The body of the request this event is handling, when it was delivered
+  // as a stream. Returns it once; later calls return none.
+  request-body: func() -> option<incoming-body>;
+
+  // Start a streamed response to the request this event is handling. The
+  // value the handler returns afterwards is ignored.
+  //
+  // In an actor this is the event's commit point (the output gate): the
+  // writes made so far commit, and the head is released only after they are
+  // durable in the bucket. The rest of the event is read-only.
+  respond-streaming: func(head: response-head) -> result<body-writer, string>;
+
+  // Respond with `body` as the response body, without copying it through
+  // the guest (proxying). Same commit rule as `respond-streaming`.
+  respond-with: func(head: response-head, body: incoming-body) -> result<_, string>;
+
+  // `env.actor-fetch` with streamed bodies in both directions. `req.body` is
+  // ignored when `body` is given.
+  actor-fetch-streaming: func(id: actor-id, req: http-request, body: option<incoming-body>) -> result<tuple<response-head, incoming-body>, string>;
+
+  // `env.http-fetch` with streamed bodies in both directions.
+  http-fetch-streaming: func(req: http-request, body: option<incoming-body>) -> result<tuple<response-head, incoming-body>, string>;
+}
+
+// WebSockets accepted by actors (hibernatable). The connection is held by
+// the node that received the upgrade request; its metadata (tags,
+// attachment) is stored in the actor's database, so the actor need not stay
+// resident while connections are open. Messages and closes arrive as actor
+// events (`actor-websocket-*` in `handlers`).
+//
+// Sends and closes are output: they leave only after the event's writes are
+// durable, and are dropped when the event fails. Only available in actors.
+interface websockets {
+  use types.{ws-message};
+
+  record websocket-info {
+    id: string,
+    tags: list<string>,
+    attachment: option<list<u8>>,
+  }
+
+  // Accept the WebSocket upgrade this fetch event is handling. Respond with
+  // status 101 to complete it. Returns the connection id.
+  accept: func(tags: list<string>, attachment: option<list<u8>>) -> result<string, string>;
+  send: func(id: string, msg: ws-message) -> result<_, string>;
+  close: func(id: string, code: u16, reason: string) -> result<_, string>;
+  // A small value kept with the connection; survives eviction and failover.
+  set-attachment: func(id: string, attachment: option<list<u8>>) -> result<_, string>;
+  get: func(id: string) -> result<option<websocket-info>, string>;
+  // Open connections of this actor, optionally only those with `tag`.
+  %list: func(tag: option<string>) -> result<list<websocket-info>, string>;
+}
+
+// Outbound WebSockets: dialing a WebSocket server, as Cloudflare's `fetch()`
+// with `Upgrade: websocket` followed by `accept()` on the returned socket.
+interface websocket-client {
+  use types.{ws-message};
+
+  // Actors: dial a WebSocket server (`ws://`, `wss://`, `http://` or
+  // `https://` URL) and accept the connection as one of this actor's
+  // WebSockets. Returns the connection id, used with `websockets.send`,
+  // `close`, `set-attachment`, `get` and `list` like an accepted
+  // connection. Messages and closes from the server arrive as
+  // `actor-websocket-*` events, serialized with the actor's other events,
+  // one transaction each; sends leave only after the event's writes are
+  // durable.
+  //
+  // Dialing is an output point: the writes made so far are made durable
+  // before the handshake leaves. The connection is recorded in this
+  // event's transaction; if the event fails, the connection is closed.
+  //
+  // The node that owns the actor holds the connection, and the actor stays
+  // resident while it is open. The connection does not move: when the
+  // owner changes (failover), it closes, and the new owner gives the actor
+  // a close event (code 1006) when it activates.
+  connect: func(url: string, headers: list<tuple<string, string>>, tags: list<string>, attachment: option<list<u8>>) -> result<string, string>;
+
+  // What a request-scoped client socket received.
+  variant client-event {
+    message(ws-message),
+    // The server closed the connection: code and reason (1006 when the
+    // connection was lost without a close frame).
+    close(tuple<u16, string>),
+  }
+
+  // A connection scoped to the current request (workers only). It closes
+  // when the handle is dropped or the request ends.
+  resource client-socket {
+    send: func(msg: ws-message) -> result<_, string>;
+    // The next message or close, waiting at most `timeout-ms`; none when
+    // nothing arrived in time.
+    receive: func(timeout-ms: u32) -> result<option<client-event>, string>;
+    close: func(code: u16, reason: string) -> result<_, string>;
+  }
+
+  // Workers: dial a WebSocket server for use within this request.
+  dial: func(url: string, headers: list<tuple<string, string>>) -> result<client-socket, string>;
+}
+
+interface handlers {
+  use types.{http-request, http-response, actor-id, ws-message};
+
+  // Names of the actor classes this component implements.
+  actor-classes: func() -> list<string>;
+
+  // The stateless entry point: every request to the node's public listener.
+  worker-fetch: func(req: http-request) -> http-response;
+
+  // Actor events. The host guarantees that at most one event runs at a time
+  // for a given actor id, fleet-wide.
+  // An error rolls back the event's writes; the caller sees a 500.
+  actor-fetch: func(id: actor-id, req: http-request) -> result<http-response, string>;
+  actor-call: func(id: actor-id, method: string, payload: list<u8>) -> result<list<u8>, string>;
+  actor-alarm: func(id: actor-id) -> result<_, string>;
+
+  // Cron trigger, once per occurrence across the fleet.
+  scheduled: func(cron: string, scheduled-ms: s64) -> result<_, string>;
+
+  // WebSocket events for connections the actor accepted. Each is one event
+  // (one transaction), serialized with the actor's other events. A close
+  // comes from the client or reports a lost connection (code 1006); the
+  // connection stays readable in `websockets` until the close handler
+  // returns. A close the actor made produces no close event.
+  actor-websocket-message: func(id: actor-id, conn: string, msg: ws-message) -> result<_, string>;
+  actor-websocket-close: func(id: actor-id, conn: string, code: u16, reason: string, was-clean: bool) -> result<_, string>;
+  actor-websocket-error: func(id: actor-id, conn: string, error: string) -> result<_, string>;
+}
+
+// ---------------------------------------------------------------------------
+// Queues (Cloudflare Queues). Each queue is a host-implemented cell with its
+// own replicated SQLite database holding the messages.
+// ---------------------------------------------------------------------------
+
+interface queue-types {
+  // One message to send. `content-type` is a hint for the consumer
+  // ("json", "text" or "bytes"); the body is always opaque bytes.
+  record outgoing-message {
+    body: list<u8>,
+    content-type: string,
+    // Hold the message back for this many seconds (at most 86400).
+    // None uses the producer's `delivery_delay`.
+    delay-seconds: option<u32>,
+  }
+
+  record queue-message {
+    // Stable across redeliveries: usable as an idempotency key.
+    id: string,
+    // When the message was sent (Unix epoch milliseconds).
+    timestamp-ms: s64,
+    body: list<u8>,
+    content-type: string,
+    // Delivery attempts, including this one (1 on first delivery).
+    attempts: u32,
+  }
+
+  record queue-batch {
+    queue: string,
+    messages: list<queue-message>,
+  }
+
+  // How the consumer settled one message.
+  variant settlement {
+    ack,
+    // Deliver again after this many seconds (None: the consumer's
+    // `retry_delay`).
+    retry(option<u32>),
+  }
+
+  record queue-outcome {
+    // One entry per delivered message, by message id.
+    settlements: list<tuple<string, settlement>>,
+    // The handler failed; unsettled messages were marked for retry.
+    error: option<string>,
+  }
+}
+
+// Producer side: `queues.producers` bindings.
+interface queues {
+  use queue-types.{outgoing-message};
+
+  // Resolves once the messages are durable in the queue's cell (bucket
+  // proof). At most 100 messages and 256 KB per call, 128 KB per message.
+  send: func(binding: string, messages: list<outgoing-message>) -> result<_, string>;
+}
+
+// Consumer side: the host delivers batches from the queues listed in
+// `queues.consumers`, at least once, and never hands one message to two
+// consumers at a time.
+interface queue-consumer {
+  use queue-types.{queue-batch, queue-outcome};
+
+  queue: func(batch: queue-batch) -> queue-outcome;
+}
+
+// ---------------------------------------------------------------------------
+// Workflows (Cloudflare Workflows). Each instance is a cell holding its
+// params, status, step results and deadlines. `run` is replayed from the
+// start every time the instance resumes; completed steps return their
+// stored result.
+// ---------------------------------------------------------------------------
+
+interface workflow-types {
+  enum instance-status {
+    queued,
+    running,
+    paused,
+    waiting,
+    complete,
+    errored,
+    terminated,
+  }
+
+  record instance-info {
+    status: instance-status,
+    // The JSON value `run` returned, once complete.
+    output: option<list<u8>>,
+    error: option<string>,
+  }
+
+  enum instance-action {
+    pause,
+    resume,
+    terminate,
+  }
+
+  record workflow-event {
+    instance-id: string,
+    // The params given to `create` (JSON by convention).
+    payload: list<u8>,
+    // When the instance was created (Unix epoch milliseconds).
+    timestamp-ms: s64,
+  }
+
+  enum backoff {
+    constant,
+    linear,
+    exponential,
+  }
+
+  record retry-policy {
+    // Retries after the first attempt.
+    limit: u32,
+    delay-ms: u64,
+    backoff: backoff,
+  }
+
+  record step-failure {
+    name: string,
+    error: string,
+    retries: retry-policy,
+  }
+
+  // What one replay of `run` produced. A replay runs at most one new step:
+  // the host makes its result durable before replaying again.
+  variant run-outcome {
+    // `run` returned; the payload is its JSON output.
+    complete(list<u8>),
+    // A new step completed with this JSON result.
+    step-done(tuple<string, list<u8>>),
+    // A new step failed; the host retries it per its policy. After the
+    // last retry the step completes with its failure, which the next
+    // replay returns to `run` as an error.
+    step-failed(step-failure),
+    // Suspend until the deadline (Unix epoch milliseconds).
+    sleep(tuple<string, s64>),
+    // `run` failed outside a step: the instance becomes errored.
+    failed(string),
+  }
+}
+
+// Workflow bindings (`workflows` in the config).
+interface workflows {
+  use workflow-types.{instance-info, instance-action};
+
+  // Create an instance (a random id when none is given). Fails when the
+  // id already exists.
+  create: func(binding: string, id: option<string>, params: list<u8>) -> result<string, string>;
+  status: func(binding: string, id: string) -> result<instance-info, string>;
+  control: func(binding: string, id: string, action: instance-action) -> result<_, string>;
+}
+
+// Workflow events (Cloudflare's `step.waitForEvent` and
+// `instance.sendEvent`).
+interface workflow-events {
+  use workflow-types.{retry-policy, run-outcome};
+
+  // Deliver an event to an instance. Resolves once the event is durable in
+  // the instance's cell (bucket or fleet proof). An event that arrives
+  // before the instance waits for its type is kept, and the first matching
+  // wait consumes it; each wait consumes exactly one event, oldest first.
+  // `event-type` is 1-100 characters of [A-Za-z0-9_-]; `payload` is JSON,
+  // at most 1 MiB.
+  send-event: func(binding: string, id: string, event-type: string, payload: list<u8>) -> result<_, string>;
+
+  // Called by `run` during a replay just before it returns
+  // `sleep((step, deadline))`: that suspension is a wait for an event of
+  // `event-type`, and the deadline is its timeout. When a matching event is
+  // consumed, the step completes with `{"event": {"type", "payload",
+  // "timestamp"}}`; when the deadline passes first, with
+  // `{"timeout": "<message>"}`.
+  wait-for-event: func(step: string, event-type: string);
+
+  // Called by `run` just before a new step's closure runs. If the replay
+  // traps (a panic, the event deadline, the memory limit) before it
+  // suspends, the trap counts as a failed attempt of `step` under
+  // `retries`, as an error the closure returned would.
+  step-started: func(step: string, retries: retry-policy);
+
+  // End this replay with `outcome` (a step that ran, a sleep, a wait). The
+  // guest exits right after the call, so no code after the step runs in
+  // this replay; the host takes `outcome` in place of `run`'s return value.
+  suspend: func(outcome: run-outcome);
+}
+
+interface workflow-runner {
+  use workflow-types.{workflow-event, run-outcome};
+
+  // Names of the workflow classes this component implements.
+  workflow-classes: func() -> list<string>;
+
+  // Replay `class` for one instance. `completed` holds the stored result of
+  // every finished step (an elapsed sleep has an empty result). A result
+  // whose first byte is 0 is a step that failed after its last retry; the
+  // rest is the UTF-8 error. Together the results are at most 16 MiB.
+  run: func(class: string, event: workflow-event, completed: list<tuple<string, list<u8>>>) -> run-outcome;
+}
+
+world app {
+  import storage;
+  import env;
+  import assets;
+  import d1;
+  import streams;
+  import websockets;
+  export handlers;
+
+  import queues;
+  import workflows;
+  export queue-consumer;
+  export workflow-runner;
+
+  import workflow-events;
+  import websocket-client;
+}

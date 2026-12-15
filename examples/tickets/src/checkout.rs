@@ -34,7 +34,7 @@
 //! seats and refunds the key, which undoes a charge that went through
 //! unseen and is a no-op otherwise.
 use crate::protocol::*;
-use rcell_sdk::prelude::*;
+use cytra_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
