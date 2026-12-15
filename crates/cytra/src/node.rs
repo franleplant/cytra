@@ -255,6 +255,7 @@ impl Node {
         });
         // Renew the lease before anything slow (compiling the deployment).
         tokio::spawn(node.clone().lease_loop());
+        tokio::spawn(node.clone().lease_watchdog());
         if let Err(e) = node.poll_deployment().await {
             tracing::warn!("no deployment loaded yet: {e:#}");
         }
@@ -837,10 +838,38 @@ impl Node {
                 capacity: self.cfg.max_resident,
             };
             let mut etag = self.lease_etag.lock().await;
+            // A renewal must land while the lease it extends is still valid:
+            // once that lease expires, peers may take the node's cells over
+            // (a guard band later), and a renewal accepted after that would
+            // let the node go on serving cells it no longer owns. So a
+            // renewal gets at most the time left on the current lease, and
+            // one applied only after the lease expired fences too.
+            let current = self.lease_expires.load(Ordering::SeqCst);
+            let left = current - now_ms();
+            if left <= 0 {
+                drop(etag);
+                self.fence("node_lease_watchdog_fence");
+                return;
+            }
             let t0 = std::time::Instant::now();
-            let res = self.bucket.for_leases().update_json(&lease_key(&self.cfg.node_id), &etag, &lease).await;
+            let (bucket, key) = (self.bucket.for_leases(), lease_key(&self.cfg.node_id));
+            let write = bucket.update_json(&key, &etag, &lease);
+            let res = match tokio::time::timeout(Duration::from_millis(left as u64), write).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tracing::warn!(node = %self.cfg.node_id, ms = t0.elapsed().as_millis() as u64, "lease renewal outlived the lease");
+                    drop(etag);
+                    self.fence("node_lease_watchdog_fence");
+                    return;
+                }
+            };
             tracing::debug!(node = %self.cfg.node_id, ms = t0.elapsed().as_millis() as u64, ok = res.is_ok(), "node_lease_write");
             match res {
+                Ok(Cas::Applied(_)) if now_ms() >= current => {
+                    drop(etag);
+                    self.fence("node_lease_watchdog_fence");
+                    return;
+                }
                 Ok(Cas::Applied(new)) => {
                     *etag = new;
                     self.lease_expires.store(expires, Ordering::SeqCst);
@@ -858,6 +887,27 @@ impl Node {
                         return;
                     }
                 }
+            }
+        }
+    }
+
+    /// Fence when the lease expires unrenewed, whether or not a request
+    /// arrives to notice it: a node that keeps cells resident past its lease
+    /// could serve them after a peer took them over.
+    async fn lease_watchdog(self: Arc<Self>) {
+        let mut shutdown = self.shutdown_rx();
+        loop {
+            if self.is_fenced() {
+                return;
+            }
+            let left = self.lease_expires.load(Ordering::SeqCst) - now_ms();
+            if left <= 0 {
+                self.fence("node_lease_watchdog_fence");
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(left as u64)) => {}
+                _ = shutdown.changed() => return,
             }
         }
     }
