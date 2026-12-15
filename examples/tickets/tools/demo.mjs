@@ -127,14 +127,25 @@ function startNode(n) {
   const p = run(n.id, [
     "node", "--node-id", n.id, "--data-dir", join(STATE, n.id),
     "--listen", `127.0.0.1:${n.port}`, "--internal-listen", `127.0.0.1:${n.port + 1}`,
+    ...(args.followers !== undefined ? ["--followers", String(args.followers)] : []),
   ]);
   n.proc = p;
   n.url = `http://127.0.0.1:${n.port}`;
+  const started = Date.now();
   p.on("exit", (code, signal) => {
     if (n.proc !== p || signal === "SIGKILL" || shuttingDown) return;
-    fences.push({ node: n.id, at: Date.now(), code });
-    event(`node ${n.id} exited on its own (code ${code}: it fenced itself); restarting it`, "bad");
-    state.nodes[n.id].fenced = (state.nodes[n.id].fenced ?? 0) + 1;
+    // A node exits with code 3 when it fences itself (its lease lapsed).
+    // Anything else is a crash or a failed start, told apart by how long
+    // it ran; a failed start is not retried in a loop.
+    const kind = code === 3 ? "fence" : Date.now() - started < 10_000 ? "startup failure" : "crash";
+    fences.push({ node: n.id, at: Date.now(), code, kind });
+    state.nodes[n.id].exits = [...(state.nodes[n.id].exits ?? []), kind];
+    if (kind === "fence") state.nodes[n.id].fenced = (state.nodes[n.id].fenced ?? 0) + 1;
+    if (kind === "startup failure") {
+      event(`node ${n.id} failed to start (exit code ${code}); see ${n.id}.log`, "bad");
+      return;
+    }
+    event(`node ${n.id} exited on its own (${kind === "fence" ? "it fenced itself: lease lapsed" : `crashed, code ${code}`}); restarting it`, "bad");
     setTimeout(() => n.proc === p && startNode(n), 500);
   });
 }
@@ -240,15 +251,20 @@ async function pollSections() {
     await Promise.all(SECTIONS.map(async (id) => {
       try {
         const s = await viaDoor(`/api/sections/${id}/state`, 3000);
-        Object.assign(state.sections[id], { sold: s.sold, held: s.held, revenue: s.revenue, v: s.v });
+        // Sold out counts the seats on sale to everyone: the front row kept
+        // for people does not count either way.
+        const open = s.seats.filter((_, i) => !spare(id, i));
+        Object.assign(state.sections[id], { sold: s.sold, held: s.held, revenue: s.revenue, v: s.v,
+          openSold: open.filter((x) => x[0] === SOLD).length, open: open.length });
       } catch {}
     }));
     const all = Object.values(state.sections);
     state.stats = { sold: all.reduce((n, s) => n + s.sold, 0), held: all.reduce((n, s) => n + s.held, 0), revenue: all.reduce((n, s) => n + s.revenue, 0) };
+    const openSold = all.reduce((n, s) => n + (s.openSold ?? 0), 0);
     if (state.sale.open && !state.sale.firstSaleAt && state.stats.sold > 0) state.sale.firstSaleAt = Date.now();
-    if (state.sale.open && !state.sale.soldOutAt && state.stats.sold >= TOTAL - SPARE) {
+    if (state.sale.open && !state.sale.soldOutAt && openSold >= TOTAL - SPARE) {
       state.sale.soldOutAt = Date.now();
-      event(`sold out: ${state.stats.sold} seats in ${((Date.now() - state.sale.at) / 1000).toFixed(1)} s`, "good");
+      event(`sold out: all ${openSold} seats on general sale, ${((Date.now() - state.sale.at) / 1000).toFixed(1)} s after the doors opened`, "good");
     }
     await sleep(700);
   }
@@ -265,7 +281,9 @@ function liveNodes() {
   return order.map((_, i) => order[(turn + i) % order.length]);
 }
 
-const upstream = new Agent({ keepAlive: true, maxSockets: 256 });
+// No cap on connections: a capped pool queued requests in the harness
+// itself, which counted as checkout latency.
+const upstream = new Agent({ keepAlive: true, maxSockets: Infinity });
 function proxyHttp(req, res, tries = liveNodes(), body = null) {
   const n = tries[0];
   if (!n) return res.writeHead(502).end("no live node");
@@ -320,11 +338,14 @@ door.listen(DOOR_PORT, "127.0.0.1", () => console.log(`front door on ${state.doo
 //     (a 500 that stays a 500 for that key).
 //   - Some requests are refused with a 503 before any processing; nothing
 //     is recorded for those.
-//   - A refund looks up the key: it refunds a charge (once), answers 409
-//     while the key is being processed, and reports refunded: false when
-//     there is no charge. Refunds fault too (503s, slow processing).
+//   - A refund has an idempotency key of its own and names the payment (the
+//     charge's key). It refunds a charge once, answers 409 while the payment
+//     is being processed, and voids a payment that was never charged: a
+//     charge that arrives later gets 409 voided (a tombstone), as does a
+//     charge after a refund (409 refunded). Refunds fault too (503s, slow
+//     processing). People are exempt from injected faults.
 const ledger = new Map();   // key -> entry
-const pay = { requests: 0, repeats: 0, inUse: 0, slow: 0, slowCharged: 0, errors: 0, declines: 0, failures: 0, refundRequests: 0, refundErrors: 0, refunds: 0 };
+const pay = { requests: 0, repeats: 0, inUse: 0, slow: 0, slowCharged: 0, errors: 0, declines: 0, failures: 0, refundRequests: 0, refundErrors: 0, refunds: 0, voids: 0 };
 let chargeSeq = 0;
 const hash = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0; return h; };
 
@@ -345,6 +366,7 @@ async function senderNode(remotePort) {
   return NODES.find((n) => pids.includes(n.proc?.pid))?.id ?? null;
 }
 
+const refundKeys = new Map();   // refund idempotency key -> the payment it refunded
 createServer(async (req, res) => {
   const json = (status, v) => { if (!res.destroyed) { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(v)); } };
   if (req.method === "GET" && req.url === "/ledger") return json(200, { entries: [...ledger.values()], stats: providerStats() });
@@ -355,13 +377,17 @@ createServer(async (req, res) => {
   const body = JSON.parse(raw || "{}");
   const remotePort = req.socket.remotePort;
   const at = Date.now();
-  let e = ledger.get(key);
+  // A charge's idempotency key is its payment's key; a refund has a key of
+  // its own and names the payment in its body.
+  const paymentKey = req.url === "/refunds" ? (refundKeys.get(key) ?? body.payment) : key;
+  if (!paymentKey) return json(400, { reason: "a refund names its payment" });
+  let e = ledger.get(paymentKey);
   const human = e ? !isBot(e.buyer) : !isBot(body.buyer);
   // A person's requests are traced to the node that sent them.
   const log = (op, outcome, extra = {}) => {
     const entry = { at, op, outcome, ...extra };
     e?.log.push(entry);
-    if (human && e) senderNode(remotePort).then((n) => { entry.from = n; });
+    if (human && e && !entry.from) senderNode(remotePort).then((n) => { entry.from ??= n; });
     return entry;
   };
   if (req.url === "/charges") {
@@ -370,23 +396,34 @@ createServer(async (req, res) => {
     if (e.inflight) { pay.inUse++; log("charge", "409 in use"); return json(409, { code: "in_progress", reason: "a request with this key is being processed" }); }
     if (e.state !== "new") {
       // A processed outcome, replayed.
-      if (e.charge_id) {
+      if (e.state === "charged") {
         pay.repeats++;
         log("charge", `200 ${e.charge_id} (repeat)`, { repeat: true, charge_id: e.charge_id });
-        return e.state === "refunded" ? json(409, { code: "refunded", reason: "this charge was refunded" }) : json(200, { charge_id: e.charge_id, amount: e.amount, status: "paid" });
+        return json(200, { charge_id: e.charge_id, amount: e.amount, status: "paid" });
+      }
+      if (e.state === "refunded" || e.state === "voided") {
+        log("charge", `409 ${e.state}`);
+        return json(409, { code: e.state, reason: `this payment was ${e.state}` });
       }
       if (e.state === "declined") { log("charge", "402 (repeat)"); return json(402, { code: "card_declined", reason: "card declined" }); }
       log("charge", "500 (repeat)");
       return json(500, { code: "processing_error", reason: "processing failed" });
     }
-    // Refused before processing: nothing recorded.
+    // Refused before processing: nothing recorded. (People are exempt from
+    // injected faults, so the person's checkout shows the kill alone.)
     if (!human && Math.random() < ERRORS) { pay.errors++; log("charge", "503"); return json(503, { reason: "try again" }); }
     const slow = !human && Math.random() < SLOW;
     const armedKill = human && state.armed;
+    if (armedKill) state.armed = false;
     e.inflight = true;
     const entry = log("charge", "processing");
     await sleep(slow ? rand(2500, 4000) : rand(40, 220));
     e.inflight = false;
+    if (e.state !== "new") {
+      // Voided while this request was processed: refuse it.
+      entry.outcome = `409 ${e.state}`;
+      return json(409, { code: e.state, reason: `this payment was ${e.state}` });
+    }
     if (!human && (hash(body.card ?? key) % 1000) < DECLINE * 1000) {
       e.state = "declined"; pay.declines++; entry.outcome = "402";
       return json(402, { code: "card_declined", reason: "card declined" });
@@ -401,23 +438,37 @@ createServer(async (req, res) => {
     if (slow) { pay.slow++; pay.slowCharged++; }
     if (armedKill) {
       // The armed scenario: the card is charged, the answer is held, and
-      // the node waiting for it is killed.
-      state.armed = false;
+      // the node waiting for it is killed. If the sender cannot be found,
+      // nothing is killed and verify says so.
       const node = await senderNode(remotePort);
       entry.from = node;
       state.midCharge = { key, buyer: e.buyer, charge_id: e.charge_id, node, at: Date.now() };
-      event(`${e.buyer}'s charge ${e.charge_id} reached the provider from node ${node}; the answer is held`, "human");
       const n = NODES.find((x) => x.id === node);
-      if (n) await kill(n, `${e.buyer}'s charge was in flight`);
+      if (!n) {
+        event(`${e.buyer}'s charge ${e.charge_id} arrived, but its sending node could not be found: no kill`, "bad");
+        return json(200, { charge_id: e.charge_id, amount: e.amount, status: "paid" });
+      }
+      event(`${e.buyer}'s charge ${e.charge_id} reached the provider from node ${node}; the answer is held`, "human");
+      state.midCharge.killed = true;
+      await kill(n, `${e.buyer}'s charge was in flight`);
       return; // never answered: the node is gone
     }
     return json(200, { charge_id: e.charge_id, amount: e.amount, status: "paid" });
   }
   if (req.url === "/refunds") {
     pay.refundRequests++;
-    if (!e) { log("refund", "200 no charge"); return json(200, { refunded: false, amount: 0 }); }
+    refundKeys.set(key, paymentKey);
+    if (!e) {
+      // No charge with this payment key: void it, so a charge that arrives
+      // later is refused (409 voided) instead of kept with no saga left.
+      e = { key: paymentKey, buyer: body.buyer ?? null, state: "voided", inflight: false, log: [] };
+      ledger.set(paymentKey, e);
+      pay.voids++;
+      log("refund", "200 voided (no charge)");
+      return json(200, { refunded: false, amount: 0, voided: true });
+    }
     if (!human && Math.random() < REFUND_ERRORS) { pay.refundErrors++; log("refund", "503"); return json(503, { reason: "try again" }); }
-    if (e.inflight) { pay.inUse++; log("refund", "409 in use"); return json(409, { code: "in_progress", reason: "a request with this key is being processed" }); }
+    if (e.inflight) { pay.inUse++; log("refund", "409 in use"); return json(409, { code: "in_progress", reason: "a request for this payment is being processed" }); }
     if (e.state === "charged") {
       e.inflight = true;
       const entry = log("refund", "processing");
@@ -425,7 +476,11 @@ createServer(async (req, res) => {
       e.inflight = false;
       if (e.state === "charged") { e.state = "refunded"; e.refunded_at = Date.now(); pay.refunds++; }
       entry.outcome = "200 refunded";
-    } else log("refund", e.state === "refunded" ? "200 refunded (repeat)" : "200 no charge");
+    } else if (e.state === "new") {
+      // Never processed (a charge refused before processing): void it.
+      e.state = "voided"; pay.voids++;
+      log("refund", "200 voided");
+    } else log("refund", e.state === "refunded" ? "200 refunded (repeat)" : `200 no charge (${e.state})`);
     const refunded = e.state === "refunded";
     return json(200, { refunded, amount: refunded ? e.amount : 0 });
   }
@@ -498,7 +553,7 @@ async function pollHuman() {
 
 // ----- buyers -------------------------------------------------------------------
 
-const http = new Agent({ keepAlive: true, maxSockets: 192 });
+const http = new Agent({ keepAlive: true, maxSockets: Infinity });
 function call(method, path, body, ms = 15_000) {
   return new Promise((ok, fail) => {
     const data = body ? JSON.stringify(body) : null;
@@ -506,7 +561,7 @@ function call(method, path, body, ms = 15_000) {
       headers: data ? { "content-type": "application/json", "content-length": Buffer.byteLength(data) } : {} }, (res) => {
       let raw = "";
       res.on("data", (c) => (raw += c));
-      res.on("end", () => { let json = null; try { json = JSON.parse(raw); } catch {} ok({ status: res.statusCode, json, raw }); });
+      res.on("end", () => { let json = null; try { json = JSON.parse(raw); } catch {} ok({ status: res.statusCode, json, raw, headers: res.headers }); });
       res.on("error", fail);
     });
     r.on("timeout", () => r.destroy(new Error("timeout")));
@@ -584,7 +639,9 @@ async function buyer(b) {
     const order = `o-${b.name}-${++b.n}`;
     const key = keyOf(pick.section, order);
     const o = { key, order, buyer: b.name, section: pick.section, seats: pick.seats, amount: pick.price * pick.seats.length, started: Date.now() };
+    const asked = Date.now();
     const r = await retrying(() => call("POST", "/api/checkout", { order, buyer: b.name, section: pick.section, seats: pick.seats, hold_ms: BOT_HOLD_MS }));
+    timing(r, asked);
     if (r.status === 409) { state.orders.taken++; await sleep(rand(2000, 5000)); continue; }
     if (r.status !== 202 && r.status !== 200) { event(`${b.name}: checkout answered ${r.status} ${r.raw.slice(0, 120)}`, "bad"); await sleep(1000); continue; }
     botOrders.set(key, o);
@@ -732,7 +789,21 @@ async function auditLoop() {
 }
 state.audit = audit;
 
-setInterval(() => { state.provider = providerStats(); }, 500);
+// How long checkouts take, as the bots see them (end to end) and as the
+// worker reports them (Server-Timing: the hold, the workflow create).
+const timings = [];
+function timing(r, asked) {
+  if (r.status !== 202) return;
+  const st = Object.fromEntries((r.headers?.["server-timing"] ?? "").split(",").map((p) => p.trim().match(/^(\w+);dur=(\d+)/)).filter(Boolean).map((m) => [m[1], Number(m[2])]));
+  timings.push({ at: Date.now(), total: Date.now() - asked, hold: st.hold ?? null, create: st.create ?? null });
+}
+const pct = (xs, p) => { const s = xs.filter((x) => x != null).sort((a, b) => a - b); return s.length ? s[Math.min(s.length - 1, Math.floor(p * s.length))] : null; };
+setInterval(() => {
+  state.provider = providerStats();
+  const recent = timings.filter((t) => t.at > Date.now() - 10_000);
+  const all = (k, xs) => ({ p50: pct(xs.map((t) => t[k]), 0.5), p90: pct(xs.map((t) => t[k]), 0.9), max: pct(xs.map((t) => t[k]), 1) });
+  state.checkoutTiming = { n: timings.length, recent: { total: all("total", recent), hold: all("hold", recent), create: all("create", recent) }, overall: { total: all("total", timings), hold: all("hold", timings), create: all("create", timings) } };
+}, 500);
 pollCells();
 pollHealth();
 pollSections();
@@ -762,13 +833,25 @@ async function pool(items, n, fn) {
   return out;
 }
 
+/** A read through the front door, retried (a section's owner may be failing over). */
+async function viaDoorRetried(path, tries = 10) {
+  for (let i = 1; ; i++) {
+    try {
+      return await viaDoor(path);
+    } catch (e) {
+      if (i >= tries) throw e;
+      await sleep(500 * i);
+    }
+  }
+}
+
 async function readSections() {
   const out = {};
   for (const id of SECTIONS) {
-    const st = await viaDoor(`/api/sections/${id}/state`);
+    const st = await viaDoorRetried(`/api/sections/${id}/state`);
     const log = [];
     for (let after = 0; ;) {
-      const page = await viaDoor(`/api/sections/${id}/log?after=${after}&limit=5000`);
+      const page = await viaDoorRetried(`/api/sections/${id}/log?after=${after}&limit=5000`);
       log.push(...page.log);
       if (!page.more) break;
       after = page.log.at(-1)[0];
@@ -781,7 +864,7 @@ async function readSections() {
 /** The person's page view, posted by the page's driver: compared with storage. */
 function humanViewCheck(truth) {
   const view = state.humanView?.view;
-  if (!view) return null;
+  if (!view || (state.humanView.at ?? 0) < (state.humanViewWanted ?? 0)) return null;
   let equal = 0, violations = 0;
   for (const s of view) {
     violations += s.violations;
@@ -807,6 +890,15 @@ async function verify() {
   closeDoors();
   if (!(await until(settled, 180_000))) {
     timeouts.push(`sale settling (${buyers.filter((b) => !b.done).length} buyers busy, ${state.orders.inflight} orders in flight)`);
+  }
+
+  // The person's page reports its view (its driver posts /human-view);
+  // only a report made after the sale settled counts.
+  const settledAt = Date.now();
+  state.humanViewWanted = settledAt;
+  if (state.human) {
+    state.verify.step = "waiting for the person's page to report its view";
+    if (!(await until(() => (state.humanView?.at ?? 0) >= settledAt, 30_000))) timeouts.push("the person's page reporting its view");
   }
 
   state.verify.step = "reading sections, logs, tickets, the ledger and every saga";
@@ -976,8 +1068,14 @@ async function verify() {
   //    same charge.
   r.humanView = humanViewCheck(truth);
   const m = state.midCharge;
-  r.midCharge = m ? { key: m.key, charge: m.charge_id, killed: m.node, repeatFrom: m.repeat?.from ?? null, repeatCharge: m.repeat?.charge_id ?? null } : null;
-  const midChargeOk = !m || (m.repeat && m.repeat.from !== m.node && m.repeat.charge_id === m.charge_id);
+  // An armed kill must have fired: the charge arrived, its sending node was
+  // found and killed, and a repeat with the same key came from another node
+  // and got the same charge. Armed and never fired fails too.
+  r.midCharge = state.armedEver ? {
+    armed: true, fired: !!m, key: m?.key ?? null, charge: m?.charge_id ?? null, node: m?.node ?? null, killed: !!m?.killed,
+    repeatFrom: m?.repeat?.from ?? null, repeatCharge: m?.repeat?.charge_id ?? null,
+  } : null;
+  const midChargeOk = !state.armedEver || !!(m && m.node && m.killed && m.repeat && m.repeat.from && m.repeat.from !== m.node && m.repeat.charge_id === m.charge_id);
   const humanViewOk = !state.human || (r.humanView && r.humanView.equal === r.humanView.sections && !r.humanView.violations);
 
   Object.assign(r, {
@@ -985,7 +1083,7 @@ async function verify() {
     failovers: Object.values(state.sections).reduce((n, t) => n + (t.failovers ?? 0), 0),
     killLog: state.killLog ?? [],
     // Nodes that fenced themselves (their lease lapsed) and were restarted.
-    fences: fences.map((f) => ({ node: f.node, atS: Math.round((f.at - state.sale.at) / 1000) })),
+    fences: fences.map((f) => ({ node: f.node, kind: f.kind, code: f.code, atS: Math.round((f.at - state.sale.at) / 1000) })),
     audit: { ...audit },
     human: state.human ? { buyer: state.human.buyer, key: state.human.key, result: state.human.output?.result ?? state.human.status, charges: state.human.log } : null,
     timeouts,
@@ -1058,6 +1156,7 @@ createServer(async (req, res) => {
     case "/close": closeDoors(); return json({ ok: true });
     case "/arm":
       state.armed = true;
+      state.armedEver = true;
       event("armed: the next charge from a person is held, and its node killed", "info");
       return json({ ok: true });
     case "/kill":
