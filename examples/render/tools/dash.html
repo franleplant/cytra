@@ -49,8 +49,8 @@
   @keyframes hit { 50% { transform: scale(1.04); } }
   .hero { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .hero .card { min-width: 0; overflow: hidden; }
-  body.verified .hero .card:nth-child(n+3) { display: none; }
-  body.stage.verified .caption { min-height: 0; }
+  body.stage.verified .caption { display: none; }
+  body.stage.verified .check { font-size: 17px; gap: 5px; }
   .hero .v { font-size: 40px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; }
   .hero .k { color: var(--soft); font-size: 14px; margin-top: 4px; }
   .clock .v { white-space: nowrap; }
@@ -84,10 +84,12 @@
   body.stage header .sub, body.stage .disclose, body.stage .metrics, body.stage .normalonly { display: none; }
   body.stage .stageonly { display: block; }
   body.stage header h1 { font-size: 30px; }
-  body.stage .grid { gap: 14px; }
-  body.stage .job .head { font-size: 17px; min-height: 28px; }
+  body.stage .grid { gap: 12px 14px; }
+  body.stage .job canvas { width: 452px; }
+  body.stage .job .head { font-size: 18px; min-height: 30px; }
   body.stage .badge { font-size: 13px; }
-  body.stage .own { font-size: 13px; }
+  body.stage .own { font-size: 15px; padding: 2px 7px; }
+  body.stage .low .log { display: none; }
   body.stage #flash { font-size: 96px; }
   body.stage aside { gap: 14px; }
   body.stage .caption { font-size: 26px; font-weight: 750; min-height: 128px; line-height: 1.22; }
@@ -147,7 +149,7 @@ const $ = (id) => document.getElementById(id);
 const STAGE = new URLSearchParams(location.search).has("stage");
 if (STAGE) document.body.classList.add("stage");
 const SLOTS = 4;
-const PANEL = STAGE ? 473 : 314;
+const PANEL = STAGE ? 452 : 314;
 let state = await (await fetch("/state")).json();
 
 // Four panels; a job keeps its panel until it is complete and a newer job
@@ -251,9 +253,17 @@ function draw(slot, now) {
           const pulse = 0.25 + 0.25 * Math.sin(now / 120);
           ctx.fillStyle = col + Math.round(pulse * 255).toString(16).padStart(2, "0");
           ctx.fillRect(x, y + done, T, Math.min(band, T - done));
-          ctx.strokeStyle = col; ctx.lineWidth = 4; ctx.strokeRect(x + 2, y + 2, T - 4, T - 4);
-          ctx.fillStyle = col; ctx.font = `800 ${T * 0.22}px ui-sans-serif, system-ui`;
-          ctx.fillText(f.node, x + 8, y + T * 0.28);
+          if (rq) {
+            // An orphan re-claimed by a live node: a pulsing outline in its
+            // colour, and where it came from.
+            ctx.strokeStyle = col; ctx.lineWidth = 5 + 4 * (0.5 + 0.5 * Math.sin(now / 90)); ctx.strokeRect(x + 4, y + 4, T - 8, T - 8);
+            ctx.fillStyle = "#fff"; ctx.font = `900 ${T * 0.2}px ui-sans-serif, system-ui`;
+            ctx.fillText(`↻ ${rq.from ? `${rq.from} → ` : ""}${f.node}`, x + 10, y + T * 0.3);
+          } else {
+            ctx.strokeStyle = col; ctx.lineWidth = 4; ctx.strokeRect(x + 2, y + 2, T - 4, T - 4);
+            ctx.fillStyle = col; ctx.font = `800 ${T * 0.22}px ui-sans-serif, system-ui`;
+            ctx.fillText(f.node, x + 8, y + T * 0.28);
+          }
         }
       } else if (rq) {
         // Back on the queue, waiting for a consumer.
@@ -263,12 +273,13 @@ function draw(slot, now) {
     }
     const col = NODE[t.node] ?? "#888";
     const age = now - (v.landed.get(i) ?? -1e9);
-    if (rq && age < 3000) {
-      // Re-rendered after its node died: wash in the new node's colour.
-      const a = 1 - age / 3000;
+    if (rq && age < 6000) {
+      // Re-rendered after it was lost: wash in the new node's colour.
+      const a = 1 - age / 6000;
       ctx.fillStyle = col + Math.round(a * 0x90).toString(16).padStart(2, "0"); ctx.fillRect(x, y, T, T);
+      ctx.strokeStyle = col; ctx.lineWidth = 8 * a + 2; ctx.strokeRect(x + 3, y + 3, T - 6, T - 6);
       ctx.fillStyle = `rgba(255,255,255,${a})`; ctx.font = `900 ${T * 0.22}px ui-sans-serif, system-ui`;
-      ctx.fillText(`${rq.from ?? "?"} → ${t.node}`, x + 6, y + T - 10);
+      ctx.fillText(rq.from ? `${rq.from} → ${t.node}` : `↻ ${t.node}`, x + 8, y + T - 12);
     }
     if (age < 1200) {
       ctx.strokeStyle = col; ctx.lineWidth = 7 * (1 - age / 1200) + 2; ctx.strokeRect(x + 2, y + 2, T - 4, T - 4);
@@ -286,7 +297,7 @@ function draw(slot, now) {
 
 function frame(now) {
   for (const s of slots) draw(s, now);
-  const f = state.failover, since = f ? Date.now() - f.at : Infinity;
+  const f = state.failovers.at(-1), since = f ? Date.now() - f.at : Infinity;
   const fl = $("flash");
   if (since < 2000) {
     const a = 1 - since / 2000;
@@ -321,11 +332,11 @@ function heads() {
 
 let lastKilled = new Set(), shown = 0;
 function caption() {
-  const f = state.failover, v = state.verify, st = state.stats ?? {};
+  const f = state.failovers.at(-1), v = state.verify, st = state.stats ?? {};
   if (v?.running) return "Bots stopped. Every job finishes; then each image is checked against a reference rendered in JavaScript.";
-  if (v) return v.ok ? "Verified: every image bit-exact, every tile stored once." : "Verification failed.";
+  if (v) return v.ok ? "Verified: every image identical to the JavaScript reference, every tile stored once." : "Verification failed.";
   if (f && !f.done) return `kill -9 node ${f.node}: ${f.orphans.length} tile${f.orphans.length === 1 ? " was" : "s were"} rendering there. Each workflow notices and re-queues them.`;
-  if (f?.done && Date.now() - f.done < 8000) return `Re-rendered on the live nodes ${((f.done - f.at) / 1000).toFixed(1)} s after the kill. Late duplicates get dropped.`;
+  if (f?.done && f.orphans.length && Date.now() - f.done < 8000) return `Re-rendered on the live nodes ${((f.done - f.at) / 1000).toFixed(1)} s after the kill. Late duplicates get dropped.`;
   if (st.inflight) return `${st.jobs} jobs: each a workflow, its tiles on a queue that every node consumes.`;
   return "Idle: submit a job, or start the bots.";
 }
@@ -350,31 +361,37 @@ function render() {
   $("dupesk").textContent = `duplicates dropped · ${st.requeued ?? 0} tiles re-queued`;
   $("ref").textContent = a.checked ? a.checked.toLocaleString() : "–";
   $("ref").style.color = a.bad ? "var(--bad)" : a.checked ? "var(--good)" : "";
-  $("refk").textContent = a.bad ? `${a.bad} tiles DIFFER from the reference` : `tiles = JS reference, byte for byte · ${a.bad} differ`;
+  $("refk").textContent = a.bad ? `${a.bad} tiles DIFFER from the reference` : `tiles hash-equal to the JS reference · ${a.bad} differ`;
   $("inflight").textContent = st.inflight ?? 0;
   $("requeued").textContent = st.requeued ?? 0;
   $("tput").textContent = st.itersPerSec ? (st.itersPerSec / 1e9).toFixed(2) : "–";
   $("violations").textContent = st.violations ?? 0;
   $("vio-box").className = `metric ${st.violations ? "bad" : "good"}`;
 
-  const f = state.failover;
-  if (!f) $("clock").className = "card clock";
-  else if (!f.done) {
+  // The failover clock: the last two kills that orphaned tiles.
+  const fs = state.failovers.filter((x) => x.orphans.length).slice(-2);
+  const running = fs.find((x) => !x.done);
+  if (!fs.length) {
+    $("clock").className = "card clock";
+    if (state.failovers.length) $("clockk").textContent = `kill -9 ${state.failovers.at(-1).node}: nothing was rendering there`;
+  } else if (running) {
     $("clock").className = "card clock run";
-    $("clockv").textContent = `${((Date.now() - f.at) / 1000).toFixed(1)} s`;
-    $("clockk").textContent = `since kill -9 ${f.node} · ${f.orphans.length} orphaned tile${f.orphans.length === 1 ? "" : "s"} not re-rendered yet`;
+    $("clockv").style.fontSize = "";
+    $("clockv").textContent = `${((Date.now() - running.at) / 1000).toFixed(1)} s`;
+    const left = running.orphans.filter(([j, i]) => !running.by[`${j}/${i}`]).length;
+    $("clockk").textContent = `since kill -9 ${running.node} · ${left} of ${running.orphans.length} orphaned tiles not stored again yet`;
   } else {
     $("clock").className = "card clock done";
-    const log = state.failoverLog.slice(-2);
-    $("clockv").textContent = log.length ? log.map((x) => `${x.s.toFixed(1)} s`).join(" · ") : "0 s";
-    $("clockv").style.fontSize = log.length > 1 ? (STAGE ? "22px" : "20px") : "";
-    $("clockk").textContent = log.length ? log.map((x) => `${x.orphans} tiles of ${x.node}`).join(" · ") + " re-rendered after the kill" : `nothing was rendering on ${f.node}`;
+    $("clockv").textContent = fs.map((x) => `${((x.done - x.at) / 1000).toFixed(1)} s`).join(" · ");
+    $("clockv").style.fontSize = fs.length > 1 ? (STAGE ? "22px" : "20px") : "";
+    $("clockk").textContent = fs.map((x) => `${x.orphans.length} tiles of ${x.node}`).join(" · ") + " stored again by other nodes, after the kill";
   }
   const cap = caption();
   $("caption").textContent = cap; $("caption2").textContent = cap;
 
   const v = state.verify;
   document.body.classList.toggle("verified", !!(v && !v.running));
+  $("low").style.visibility = "";
   if (v && !v.running && v.error) {
     $("low").innerHTML = `<h3>Verification could not finish</h3><div class="check"><div class="x in"><b>✗</b><span>${v.error}</span></div></div>`;
   } else if (v && !v.running) {
@@ -382,19 +399,22 @@ function render() {
     const h = state.human;
     const items = [
       [v.complete === v.jobs && !v.errored && !v.stuck, `${v.complete}/${v.jobs} workflows complete · ${v.errored} errored · ${v.stuck} stuck`, ""],
-      [!v.imageBad && !v.outputBad && v.images === v.jobs, `${v.images - v.imageBad}/${v.jobs} PNGs bit-exact to the reference`, "the reference: every tile rendered again in JavaScript"],
-      [!v.storedTwice && !v.missing && !v.tileBad, `${n(v.tiles)} tiles, each stored once, each equal to its reference`, ""],
+      [!v.imageBad && !v.outputBad && v.images === v.jobs, `${v.images - v.imageBad}/${v.jobs} PNGs identical to the reference, pixel for pixel`, "the reference: every tile rendered again in JavaScript"],
+      [!v.storedTwice && !v.missing && !v.tileHashBad && !v.liveTwice && !v.writerBad, `${n(v.tiles)} tiles, each stored once; ${n(v.seenLive)} seen live by the witness, writer = log`, `${n(v.seenBySyncOnly)} seen only in a sync; tile hashes = reference`],
       [!v.differs, `${n(v.skipped + v.discarded)} duplicate deliveries dropped (${n(v.skipped)} before rendering, ${n(v.discarded)} after)`, `${n(v.requeues)} tiles re-queued by the workflows`],
-      [!v.lostUnexplained, `${n(v.lostWithKilled)} renders lost with killed nodes, ${n(v.lostRetried)} with failed handlers (redelivered), ${n(v.lostUnexplained)} unexplained`, `${n(v.claims)} deliveries claimed, ${n(v.renders)} rendered to the end`],
-      [!v.viewBad && !v.violations, `${v.views - v.viewBad}/${v.views} bot views hold the stored image`, ""],
-      [h ? h.equal === h.views : null, h ? `the browser page: ${h.equal}/${h.views} views equal their images` : "the browser page: not checked", "the page checks its own views"],
+      [!v.lostUnexplained, `${n(v.lostWithKilled)} renders lost with killed nodes${v.lostWithFenced ? `, ${n(v.lostWithFenced)} with self-fenced ones` : ""}, ${n(v.lostRetried)} retried, ${n(v.lostUnexplained)} unexplained`, `${n(v.claims)} deliveries claimed, ${n(v.renders)} rendered to the end`],
+      [!v.viewBad && !v.violations, `${v.views - v.viewBad}/${v.views} bot views identical to the reference image`, ""],
     ];
+    if (h) items.push([h.equal === h.views, `the browser page: ${h.equal}/${h.views} views equal their PNGs`, "the page checks its own views"]);
     if (v.timeouts?.length) items.push([false, `timed out: ${v.timeouts.join(", ")}`, ""]);
     if (shown === 0) shown = performance.now();
-    $("low").innerHTML = `<h3>${v.ok ? "Verified" : "Verification failed"} after ${v.kills} kill${v.kills === 1 ? "" : "s"}</h3><div class="check">` + items.map(([ok, t, sub], i) =>
+    const killWord = `${v.killsThatOrphaned} kill${v.killsThatOrphaned === 1 ? "" : "s"} mid-render` + (v.kills > v.killsThatOrphaned ? ` (+${v.kills - v.killsThatOrphaned} idle)` : "") + (v.selfFences ? `, ${v.selfFences} self-fence${v.selfFences === 1 ? "" : "s"}` : "");
+    $("low").innerHTML = `<h3>${v.ok ? "Verified" : "Verification failed"} after ${killWord}</h3><div class="check">` + items.map(([ok, t, sub], i) =>
       `<div class="${ok === false ? "x" : ""} ${performance.now() - shown > i * 450 ? "in" : ""}"><b>${ok === null ? "…" : ok ? "✓" : "✗"}</b><span>${t}<br><small>${sub}</small></span></div>`).join("") + `</div>`;
   } else if (STAGE) {
+    // The stage shows no event log: too small to read in a recording.
     shown = 0;
+    $("low").style.visibility = "hidden";
     $("low").innerHTML = `<h3>events</h3><div class="log">` + state.events.filter((e) => e.kind !== "info" || /kill|job /.test(e.text)).slice(-5).map((e) =>
       `<div class="${e.kind}"><time>+${Math.round((e.at - state.started) / 1000)} s</time>${e.text}</div>`).join("") + `</div>`;
   } else {

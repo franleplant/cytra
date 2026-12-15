@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // The render farm demo: local S3, three cytra nodes behind a front door,
 // render jobs submitted by bots (and by you, from the app), and nodes you
-// kill with SIGKILL while tiles are rendering. A live audit re-renders every
-// tile that lands with public/fractal.js (JavaScript, not the nodes' wasm)
-// and compares the bytes. At the end, `verify` checks every image, every
+// kill with SIGKILL while tiles are rendering. A live audit renders every
+// tile that lands again with public/fractal.js (JavaScript, not the nodes'
+// wasm) and compares hashes. At the end, `verify` checks every image, every
 // tile, every delivery and every view.
 //
 //   cargo build -p cytra --release
@@ -16,6 +16,7 @@
 //   POST /bots?on=1|0[&max=N]  bots keep three jobs going, up to N in all
 //   POST /kill?node=b          kill -9 a node;  POST /start?node=b  start it again
 //   POST /verify               stop the bots, let every job finish, check
+//   POST /human                a browser page's own check of its views
 //   GET  /state                everything the dashboard shows, as JSON
 import { spawn, execFile } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
@@ -24,6 +25,7 @@ import { mkdirSync, readFileSync, openSync } from "node:fs";
 import { cpus } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { Worker } from "node:worker_threads";
 import { inflateSync } from "node:zlib";
 import { JobView } from "../public/render-client.js";
@@ -44,6 +46,9 @@ const AUDIT_WORKERS = Number(args["audit-workers"] ?? 2);
 // A queue lease lasts the event timeout (30 s) plus 2 s: a batch whose node
 // died is redelivered that long after. verify waits it out.
 const LEASE_MS = 32_000;
+// A render lost with a dying node was claimed at most this long before the
+// node died: the event deadline (30 s) plus slack.
+const RENDER_MAX_MS = 35_000;
 const STATE = join(ROOT, `.cytra/render-demo-${Date.now().toString(36)}`);
 const NODES = [
   { id: "a", port: 8611 },
@@ -96,6 +101,31 @@ for (const sig of ["SIGINT", "SIGTERM", "exit"]) {
   });
 }
 
+// ----- state the dashboard shows --------------------------------------------
+
+const state = {
+  started: Date.now(),
+  door: `http://127.0.0.1:${DOOR_PORT}`,
+  nodes: Object.fromEntries(NODES.map((n) => [n.id, { up: false, url: `http://127.0.0.1:${n.port}` }])),
+  jobs: [],          // in submission order; see jobState()
+  cells: {},         // "queue:tiles", "Farm:main", "Job:<id>", "workflow:render/<id>" -> { owner, epoch, move }
+  events: [],
+  rate: [],          // tiles stored per second
+  stats: {},
+  failovers: [],     // one per kill: { node, at, orphans: [[job, i]], done, by: { "job/i": node } }
+  kills: [],         // { node, at, orphans }
+  fences: [],        // nodes that exited without being killed: { node, at }
+  bots: { on: false, max: 6, submitted: 0 },
+  audit: { checked: 0, bad: 0, queued: 0 },
+  verify: null,
+  human: null,
+};
+const event = (text, kind = "info") => {
+  state.events.push({ at: Date.now(), text, kind });
+  if (state.events.length > 80) state.events.shift();
+  console.log(text);
+};
+
 // ----- the fleet ------------------------------------------------------------
 
 mkdirSync(STATE, { recursive: true });
@@ -112,11 +142,10 @@ function startNode(n) {
   n.url = `http://127.0.0.1:${n.port}`;
   const proc = n.proc;
   // A node that exits without being killed fenced itself: it could not
-  // renew its lease in time (a 3 s lease on a loaded machine). Say so, and
-  // start it again.
+  // renew its lease in time. Say so, count it, and start it again.
   proc.on("exit", (code) => {
-    if (n.proc !== proc || state.nodes[n.id]?.killed) return;
-    state.selfFences = (state.selfFences ?? 0) + 1;
+    if (n.proc !== proc || state.nodes[n.id].killed) return;
+    state.fences.push({ node: n.id, at: Date.now() });
     event(`node ${n.id} exited by itself (code ${code}): it fenced itself, its lease was not renewed in time; starting it again`, "bad");
     setTimeout(() => !state.nodes[n.id].killed && n.proc === proc && startNode(n), 1000);
   });
@@ -124,31 +153,6 @@ function startNode(n) {
 for (const n of NODES) startNode(n);
 await Promise.all(NODES.map((n) => waitHttp(`http://127.0.0.1:${n.port + 1}/healthz`)));
 console.log(`fleet up: ${NODES.map((n) => `${n.id}=${n.url}`).join(" ")}`);
-
-// ----- state the dashboard shows --------------------------------------------
-
-const state = {
-  started: Date.now(),
-  door: `http://127.0.0.1:${DOOR_PORT}`,
-  nodes: Object.fromEntries(NODES.map((n) => [n.id, { up: true, url: n.url }])),
-  jobs: [],          // in submission order; see jobState()
-  cells: {},         // "queue:tiles", "Farm:main", "Job:<id>", "workflow:render/<id>" -> { owner, epoch, move }
-  events: [],
-  rate: [],          // tiles stored per second
-  stats: {},
-  failover: null,    // { node, at, orphans: [[job, i]], done }
-  failoverLog: [],
-  kills: [],         // { node, at }
-  bots: { on: false, max: 6, submitted: 0 },
-  audit: { checked: 0, bad: 0, queued: 0 },
-  verify: null,
-  human: null,
-};
-const event = (text, kind = "info") => {
-  state.events.push({ at: Date.now(), text, kind });
-  if (state.events.length > 80) state.events.shift();
-  console.log(text);
-};
 
 // ----- front door -----------------------------------------------------------
 
@@ -204,7 +208,7 @@ async function viaDoor(path, ms = 10_000) {
 
 // Every tile that lands is rendered again here, in JavaScript, and its hash
 // compared with the one the job stored. The reference tiles also make the
-// reference image verify compares each PNG with.
+// reference image verify compares each PNG with, byte for byte.
 const refQueue = [];
 const idle = [];
 function addWorker() {
@@ -243,17 +247,33 @@ function checkTile(job, i) {
 // ----- jobs -------------------------------------------------------------------
 
 const jobs = new Map(); // id -> job
+const submitted = new Map(); // id -> the spec a bot submitted
 const nodeUrls = NODES.map((n) => n.url);
 let tilesThisSecond = 0, itersThisSecond = 0;
+
+function landed(job, t) {
+  // A failover's orphans are done when every one is stored, by a node other
+  // than the one that died.
+  for (const f of state.failovers) {
+    if (f.done || !f.orphans.some(([j, i]) => j === job.id && i === t.i)) continue;
+    f.by[`${job.id}/${t.i}`] = t.node;
+    if (f.orphans.every(([j, i]) => jobs.get(j).witness.tiles.has(i))) {
+      f.done = Date.now();
+      const elsewhere = f.orphans.every(([j, i]) => jobs.get(j).witness.tiles.get(i).node !== f.node);
+      f.elsewhere = elsewhere;
+      event(`all ${f.orphans.length} tiles node ${f.node} was rendering are stored again ${elsewhere ? "by other nodes" : "(one by the restarted node itself)"}, ${((f.done - f.at) / 1000).toFixed(1)} s after the kill`, "good");
+    }
+  }
+}
 
 function track(id, listing) {
   if (jobs.has(id)) return jobs.get(id);
   const job = {
     id, title: listing.title, by: listing.by, at: Date.now(), spec: null,
-    wf: "queued", wfError: null, output: null, doneAt: null,
+    wf: "queued", wfError: null, output: null, doneAt: null, summary: null,
     ref: new Map(), checked: new Set(), refBad: 0, refQueued: false,
-    // Two viewers per job: one through the front door, one straight to the
-    // nodes, each reconnecting through the next on a drop.
+    // Two viewers per job: one through the front door (the witness), one
+    // straight to the nodes, each reconnecting through the next on a drop.
     witness: new JobView({ bases: [state.door], id }),
     direct: new JobView({ bases: nodeUrls.slice(jobs.size % 3).concat(nodeUrls.slice(0, jobs.size % 3)), id }),
   };
@@ -267,14 +287,9 @@ function track(id, listing) {
     if (!job.refQueued) refQueue.push({ job, i: t.i });
     pump();
     checkTile(job, t.i);
-    const f = state.failover;
-    if (f && !f.done && f.orphans.every(([j, i]) => jobs.get(j).witness.tiles.has(i))) {
-      f.done = Date.now();
-      state.failoverLog.push({ node: f.node, orphans: f.orphans.length, s: (f.done - f.at) / 1000 });
-      event(`all ${f.orphans.length} tiles node ${f.node} was rendering are re-rendered elsewhere, ${((f.done - f.at) / 1000).toFixed(1)} s after the kill`, "good");
-    }
+    landed(job, t);
   });
-  w.addEventListener("requeue", (e) => event(`${id}: tile ${e.detail.i} back on the queue (claimed by ${e.detail.from}, no result)`, "move"));
+  w.addEventListener("requeue", (e) => event(`${id}: tile ${e.detail.i} back on the queue (${e.detail.from ? `claimed by ${e.detail.from}, silent` : "never claimed"})`, "move"));
   for (const v of [w, job.direct]) {
     v.addEventListener("violation", (e) => event(`violation in a view of ${id}: ${JSON.stringify(e.detail)}`, "bad"));
     v.connect();
@@ -284,13 +299,14 @@ function track(id, listing) {
 }
 
 function jobState(job) {
-  const w = job.witness;
+  const w = job.witness, s = job.summary;
   return {
     id: job.id, title: job.title, by: job.by, at: job.at, doneAt: job.doneAt,
     total: job.spec ? tileCount(job.spec) : 0, stored: w.tiles.size,
     inflight: [...w.inflight].map(([i, f]) => [i, f.node]),
     requeued: [...w.requeued.keys()],
-    skipped: w.dupes.skipped ?? 0, discarded: w.dupes.discarded ?? 0,
+    requeues: Math.max(s?.requeues ?? 0, w.requeues),
+    skipped: Math.max(s?.skipped ?? 0, w.dupes.skipped ?? 0), discarded: Math.max(s?.discarded ?? 0, w.dupes.discarded ?? 0),
     wf: job.wf, wfError: job.wfError, checked: job.checked.size, refBad: job.refBad,
     cell: state.cells[`Job:${job.id}`] ?? null, wfCell: state.cells[`workflow:render/${job.id}`] ?? null,
   };
@@ -302,15 +318,18 @@ async function pollJobs() {
       const { jobs: list } = await (await viaDoor("/api/jobs", 4000)).json();
       for (const l of [...list].reverse()) track(l.id, l);
     } catch {}
-    await Promise.all([...jobs.values()].filter((j) => !["complete", "errored", "terminated"].includes(j.wf)).map(async (job) => {
+    // Every job, finished or not: duplicates keep arriving after a job is
+    // done (redeliveries of batches whose node died).
+    await Promise.all([...jobs.values()].map(async (job) => {
       try {
         const s = await (await viaDoor(`/api/jobs/${job.id}`, 4000)).json();
+        if (s.job) job.summary = s.job;
         if (s.workflow.status !== job.wf) {
           job.wf = s.workflow.status;
           if (job.wf === "complete") {
             job.doneAt = Date.now();
             job.output = s.workflow.output;
-            event(`job ${job.id} complete: ${s.workflow.output?.bytes?.toLocaleString()} byte PNG after ${s.workflow.output?.checks} checks, ${((job.doneAt - job.at) / 1000).toFixed(0)} s`, "good");
+            event(`job ${job.id} complete: ${s.workflow.output?.bytes?.toLocaleString()} byte PNG after ${s.workflow.output?.rounds} rounds, ${((job.doneAt - job.at) / 1000).toFixed(0)} s`, "good");
           }
           if (job.wf === "errored") {
             job.wfError = s.workflow.error;
@@ -363,7 +382,7 @@ async function pollHealth() {
 
 let nextView = 0;
 async function submit(spec, id) {
-  const res = await fetch(`${state.door}/api/jobs${id ? `?id=${id}` : ""}`, {
+  const res = await fetch(`${state.door}/api/jobs?id=${id}`, {
     method: "POST", body: JSON.stringify(spec), headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`submit: ${res.status} ${await res.text()}`);
@@ -376,16 +395,28 @@ async function botLoop() {
     if (!state.bots.on || state.verify?.running) continue;
     const active = [...jobs.values()].filter((j) => /^bot\d$/.test(j.by) && j.wf !== "complete" && j.wf !== "errored").length;
     if (active >= BOT_ACTIVE || state.bots.submitted >= state.bots.max) continue;
-    const view = VIEWS[nextView++ % VIEWS.length];
-    const n = ++state.bots.submitted;
+    const view = VIEWS[nextView % VIEWS.length];
+    const n = state.bots.submitted + 1;
+    const by = `bot${((n - 1) % 3) + 1}`;
+    const id = `bot-${n}-${Date.now().toString(36)}`;
+    const spec = specOf(view, by);
+    submitted.set(id, spec);
     try {
-      const id = await submit(specOf(view, `bot${((n - 1) % 3) + 1}`), `bot-${n}-${Date.now().toString(36)}`);
-      track(id, { title: view.name, by: `bot${((n - 1) % 3) + 1}` });
+      await submit(spec, id);
     } catch (e) {
-      state.bots.submitted--;
-      event(`bot submit failed: ${e.message}`, "bad");
-      await sleep(1000);
+      // The submit may have created the workflow before its answer was
+      // lost: count it if it exists.
+      const exists = await viaDoor(`/api/jobs/${id}`, 4000).then(() => true, () => false);
+      if (!exists) {
+        submitted.delete(id);
+        event(`bot submit failed: ${e.message}`, "bad");
+        await sleep(1000);
+        continue;
+      }
     }
+    state.bots.submitted = n;
+    nextView++;
+    track(id, { title: view.name, by });
   }
 }
 
@@ -400,24 +431,22 @@ setInterval(() => {
     for (const f of j.witness.inflight.values()) if (perNode[f.node]) perNode[f.node].inflight++;
   }
   for (const n of NODES) Object.assign(state.nodes[n.id], perNode[n.id]);
+  state.jobStates = all.map(jobState);
+  const js = state.jobStates;
   const last5 = state.rate.slice(-5);
   state.stats = {
     jobs: all.length,
     complete: all.filter((j) => j.wf === "complete").length,
-    tiles: all.reduce((n, j) => n + j.witness.tiles.size, 0),
-    total: all.reduce((n, j) => n + (j.spec ? tileCount(j.spec) : 0), 0),
-    inflight: all.reduce((n, j) => n + j.witness.inflight.size, 0),
-    requeued: all.reduce((n, j) => n + (j.witness.state?.requeues ?? 0), 0),
-    skipped: all.reduce((n, j) => n + (j.witness.dupes.skipped ?? 0), 0),
-    discarded: all.reduce((n, j) => n + (j.witness.dupes.discarded ?? 0), 0),
+    tiles: js.reduce((n, j) => n + j.stored, 0),
+    total: js.reduce((n, j) => n + j.total, 0),
+    inflight: js.reduce((n, j) => n + j.inflight.length, 0),
+    requeued: js.reduce((n, j) => n + j.requeues, 0),
+    skipped: js.reduce((n, j) => n + j.skipped, 0),
+    discarded: js.reduce((n, j) => n + j.discarded, 0),
     tilesPerSec: last5.reduce((n, r) => n + r.tiles, 0) / Math.max(1, last5.length),
     itersPerSec: last5.reduce((n, r) => n + r.iters, 0) / Math.max(1, last5.length),
     violations: all.reduce((n, j) => n + j.witness.violations.length + j.direct.violations.length, 0),
   };
-  state.jobStates = all.map(jobState);
-  // Tiles rendering per node, once a second, for the record.
-  (state.busy ??= []).push([Math.round((Date.now() - state.started) / 1000), ...NODES.map((n) => perNode[n.id].inflight)]);
-  if (state.busy.length > 600) state.busy.shift();
 }, 1000);
 
 pollHealth();
@@ -473,24 +502,36 @@ async function verify() {
   state.verify = { running: true, step: "bots stopped; every job finishing" };
   state.bots.on = false;
   event("verify: bots stopped, waiting for every job to finish", "info");
+
+  // Every workflow instance the platform has, not only the jobs the demo
+  // learned about.
+  const instances = async () => (await cytra(["workflows", "list", "RENDER"])).trim().split("\n").filter(Boolean).map((l) => l.split("\t")[0]);
+  for (const id of await instances()) track(id, { title: id, by: "?" });
   const finished = () => [...jobs.values()].every((j) => ["complete", "errored", "terminated"].includes(j.wf));
   await wait("jobs finishing", finished, 300_000);
 
   // Redeliveries of batches whose node died come a lease after the kill.
-  // Wait them out, then for the deliveries to stop.
+  // Wait them out; then for every view to show nothing in flight and the
+  // delivery counts to stay the same for 5 s.
   state.verify.step = "waiting out queue leases of killed nodes, then for deliveries to stop";
-  const lastKill = state.kills.at(-1)?.at ?? 0;
-  while (Date.now() < lastKill + LEASE_MS + 3000) await sleep(500);
+  const lastLoss = Math.max(state.kills.at(-1)?.at ?? 0, state.fences.at(-1)?.at ?? 0);
+  while (Date.now() < lastLoss + LEASE_MS + 3000) await sleep(500);
   const deliveries = async () => {
     let n = 0;
     for (const j of jobs.values()) {
       const s = (await (await viaDoor(`/api/jobs/${j.id}`)).json()).job;
-      n += s.claims + s.skipped + s.discarded;
+      n += s.claims + s.skipped + s.discarded + s.sent + s.requeues;
+      if (s.inflight.length) return -1;
     }
     return n;
   };
-  let before = -1;
-  await wait("deliveries stopping", async () => { const now = await deliveries(); const quiet = now === before; before = now; return quiet; }, 60_000);
+  let samples = [];
+  await wait("deliveries stopping", async () => {
+    samples.push(await deliveries());
+    samples = samples.slice(-6);
+    await sleep(1000);
+    return samples.length === 6 && samples[0] >= 0 && samples.every((n) => n === samples[0]);
+  }, 90_000);
 
   // The rest of the reference, on every core.
   state.verify.step = "rendering the rest of the reference in JavaScript";
@@ -510,11 +551,16 @@ async function verify() {
   await wait("views catching up", () => views.every((v) => v.complete && v.done), 30_000);
 
   state.verify.step = "checking images, tiles, deliveries and views";
+  const losses = [...state.kills.map((k) => ({ ...k, kind: "kill" })), ...state.fences.map((f) => ({ ...f, kind: "fence" }))];
   const r = {
-    jobs: jobs.size, complete: 0, errored: 0, stuck: 0, tiles: 0, images: 0, imageBad: 0, outputBad: 0,
-    storedTwice: 0, tileBad: 0, missing: 0, claims: 0, renders: 0, skipped: 0, discarded: 0, differs: 0,
-    requeues: 0, lostWithKilled: 0, lostRetried: 0, lostUnexplained: 0, views: views.length, viewBad: 0, violations: 0,
-    audit: { ...state.audit }, kills: state.kills.length, selfFences: state.selfFences ?? 0, timeouts, perJob: [],
+    jobs: jobs.size, instances: (await instances()).length, complete: 0, errored: 0, stuck: 0, specsChecked: 0, specBad: 0,
+    tiles: 0, images: 0, imageBad: 0, outputBad: 0, storedTwice: 0, tileHashBad: 0, missing: 0,
+    seenLive: 0, seenBySyncOnly: 0, writerBad: 0, liveTwice: 0,
+    claims: 0, renders: 0, skipped: 0, discarded: 0, differs: 0, sent: 0, requeues: 0,
+    lostWithKilled: 0, lostWithFenced: 0, lostRetried: 0, lostUnexplained: 0,
+    views: views.length, viewBad: 0, violations: 0,
+    audit: { ...state.audit }, kills: state.kills.length, killsThatOrphaned: state.kills.filter((k) => k.orphans > 0).length,
+    selfFences: state.fences.length, timeouts, perJob: [],
   };
   for (const job of jobs.values()) {
     const pj = { id: job.id, title: job.title, wf: job.wf, ok: true };
@@ -524,41 +570,55 @@ async function verify() {
     else { r.stuck++; pj.ok = false; }
     const log = await (await viaDoor(`/api/jobs/${job.id}/log`, 20_000)).json();
     const total = tileCount(job.spec);
+    // The reference is rendered from the spec the job stored; for a bot's
+    // job, that is the spec the bot submitted.
+    if (submitted.has(job.id)) {
+      r.specsChecked++;
+      if (!isDeepStrictEqual(submitted.get(job.id), log.state.spec)) { r.specBad++; pj.ok = false; }
+    }
     const ref = refImage(job);
     const refHash = fnv64fast(ref);
-    // Each tile stored once, with the reference's bytes.
-    const seen = new Map();
-    for (const t of log.tiles) seen.set(t.i, (seen.get(t.i) ?? 0) + 1);
-    const storedEvents = log.events.filter((e) => e[2] === "stored");
+    // Each tile stored once: one row, one `stored` event, one live frame
+    // at the witness, written by the delivery the log names, with the
+    // reference's hash.
+    const rows = new Map(log.tiles.map((t) => [t.i, t]));
     const storedPer = new Map();
-    for (const e of storedEvents) storedPer.set(e[3], (storedPer.get(e[3]) ?? 0) + 1);
+    for (const e of log.events) if (e[2] === "stored") storedPer.set(e[3], (storedPer.get(e[3]) ?? 0) + 1);
     r.tiles += log.tiles.length;
-    r.missing += total - seen.size;
-    r.storedTwice += [...storedPer.values()].filter((n) => n > 1).length + [...seen.values()].filter((n) => n > 1).length;
-    for (const t of log.tiles) if (job.ref.get(t.i)?.hash !== t.hash) r.tileBad++;
-    // Deliveries: every claim ends in a stored or discarded result, or its
-    // node was killed after it claimed and before any result.
+    r.missing += total - rows.size;
+    r.storedTwice += [...storedPer.values()].filter((n) => n > 1).length;
+    for (const t of log.tiles) {
+      if (job.ref.get(t.i)?.hash !== t.hash) r.tileHashBad++;
+      const live = job.witness.live.get(t.i) ?? [];
+      if (live.length > 1) r.liveTwice++;
+      if (!live.length) { r.seenBySyncOnly++; continue; }
+      r.seenLive++;
+      const w = live[0];
+      if (w.node !== t.node || w.msg !== t.msg || w.attempt !== t.attempt || w.hash !== t.hash) r.writerBad++;
+    }
+    // Deliveries: every claim ends in a stored or discarded result; or its
+    // node was killed (or fenced itself) within a render's time after the
+    // claim; or its handler failed and the same message came again.
     const results = new Set(log.events.filter((e) => e[2] === "stored" || e[2] === "discarded").map((e) => `${e[5]}#${e[6]}`));
     for (const e of log.events) {
       const [, at, kind, , node, msg, attempt, info] = e;
       if (kind === "claim") {
         r.claims++;
         if (results.has(`${msg}#${attempt}`)) continue;
-        const killed = state.kills.some((k) => k.node === node && k.at >= at);
-        // A handler that failed (a call to a cell that was failing over, or
-        // the 30 s event deadline on a loaded machine) leaves its message
-        // to the queue, which delivers it again with the next attempt.
+        const lost = losses.find((l) => l.node === node && l.at >= at && l.at - at <= RENDER_MAX_MS);
         const retried = log.events.some((x) => x[5] === msg && x[6] > attempt);
-        if (killed) r.lostWithKilled++;
+        if (lost?.kind === "kill") r.lostWithKilled++;
+        else if (lost) r.lostWithFenced++;
         else if (retried) r.lostRetried++;
         else r.lostUnexplained++;
       }
       if (kind === "stored" || kind === "discarded") r.renders++;
       if (kind === "skipped") r.skipped++;
       if (kind === "discarded") { r.discarded++; if (info !== "same") r.differs++; }
+      if (kind === "sent") r.sent++;
       if (kind === "requeue") r.requeues++;
     }
-    // The image in the bucket, through the front door.
+    // The image in the bucket, through the front door, byte for byte.
     if (job.wf === "complete") {
       const png = Buffer.from(await (await viaDoor(`/api/jobs/${job.id}/image.png`, 20_000)).arrayBuffer());
       const img = decodePng(png);
@@ -566,18 +626,19 @@ async function verify() {
       if (img.w !== job.spec.width || img.h !== job.spec.height || !equal(img.px, ref)) { r.imageBad++; pj.ok = false; }
       if (job.output?.hash !== refHash || log.state.assembled?.hash !== refHash) { r.outputBad++; pj.ok = false; }
     }
-    // Every view holds the reference image.
+    // Every view holds the reference image, byte for byte.
     for (const v of [job.witness, job.direct]) {
       r.violations += v.violations.length;
       if (!v.complete || !equal(v.img, ref)) { r.viewBad++; pj.ok = false; }
     }
     Object.assign(pj, { tiles: log.tiles.length, total, skipped: log.state.skipped, discarded: log.state.discarded, requeues: log.state.requeues });
   }
-  r.ok = r.complete === r.jobs && !r.errored && !r.stuck && !r.missing && !r.storedTwice && !r.tileBad && r.images === r.jobs &&
-    !r.imageBad && !r.outputBad && !r.differs && !r.lostUnexplained && !r.viewBad && !r.violations && !state.audit.bad && !timeouts.length;
+  r.ok = r.complete === r.jobs && r.instances === r.jobs && !r.errored && !r.stuck && !r.specBad && !r.missing && !r.storedTwice &&
+    !r.tileHashBad && !r.liveTwice && !r.writerBad && r.images === r.jobs && !r.imageBad && !r.outputBad && !r.differs &&
+    !r.lostUnexplained && !r.viewBad && !r.violations && !state.audit.bad && !timeouts.length;
   state.verify = r;
   event(r.ok
-    ? `verified: ${r.jobs} jobs, ${r.tiles} tiles each stored once and equal to the reference, ${r.skipped + r.discarded} duplicates dropped, ${r.views} views agree`
+    ? `verified: ${r.jobs} jobs, ${r.tiles} tiles stored once each, ${r.skipped + r.discarded} duplicates dropped, ${r.views} views hold the reference image`
     : `verification FAILED: ${JSON.stringify({ ...r, perJob: undefined })}`, r.ok ? "good" : "bad");
   return r;
 }
@@ -607,11 +668,11 @@ createServer(async (req, res) => {
       const at = Date.now();
       state.nodes[node.id].killed = true;
       state.nodes[node.id].started = false;
-      state.kills.push({ node: node.id, at });
       const orphans = [];
       for (const j of jobs.values()) for (const [i, f] of j.witness.inflight) if (f.node === node.id) orphans.push([j.id, i]);
       const cells = Object.entries(state.cells).filter(([, c]) => c.owner === node.id).map(([k]) => k);
-      state.failover = { node: node.id, at, orphans, cells, done: orphans.length ? null : at };
+      state.kills.push({ node: node.id, at, orphans: orphans.length });
+      state.failovers.push({ node: node.id, at, orphans, cells: cells.length, done: orphans.length ? null : at, by: {} });
       event(`kill -9 node ${node.id}: ${orphans.length} tiles were rendering there; it owned ${cells.length} cells`, "bad");
       return json({ ok: true, orphans: orphans.length, cells: cells.length });
     }
@@ -631,7 +692,6 @@ createServer(async (req, res) => {
         return json(state.verify);
       }
     case "/human": {
-      // A browser's own check of its views, posted by the page.
       let body = "";
       for await (const chunk of req) body += chunk;
       try {

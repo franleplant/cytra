@@ -11,8 +11,15 @@
 // has; the job answers with the tiles it lacks and its state.
 //
 // Invariants checked on what arrives:
-//   - intact:   a tile's bytes hash to the hash in its header;
-//   - immutable: a tile that arrives again has the same hash.
+//   - intact:    a tile's bytes hash to the hash in its header;
+//   - immutable: a tile that arrives again (in a sync) has the same hash
+//                and the same writer (node, queue message, attempt);
+//   - once:      a tile is announced live once. The job broadcasts a tile
+//                only after its write is durable, so a second live frame
+//                for the same tile means it was stored twice (say, a write
+//                rolled back by a failover and stored again).
+// `live` keeps every live tile frame per tile, with its writer, so the
+// demo can check the writer against the job's log.
 
 import { fnv64fast, tileCount, cols } from "./fractal.js";
 
@@ -35,6 +42,8 @@ export class JobView extends EventTarget {
     this.tiles = new Map();   // i -> { node, attempt, hash, ms, iters, at }
     this.inflight = new Map(); // i -> { node, attempt, at }
     this.requeued = new Map(); // i -> { from, round }
+    this.live = new Map();     // i -> [{ node, msg, attempt, hash }], every live tile frame
+    this.requeues = 0;         // live requeue frames
     this.dupes = { skipped: 0, discarded: 0 };
     this.img = null;          // RGB of the whole image
     this.violations = [];
@@ -143,7 +152,7 @@ export class JobView extends EventTarget {
         this.setSpec(f.spec);
         this.state = f;
         this.inflight = new Map(f.inflight.map(([i, node, attempt, at]) => [i, { node, attempt, at }]));
-        for (const i of f.requeued) if (!this.requeued.has(i)) this.requeued.set(i, { from: null, round: null });
+        for (const [i, from] of f.requeued) if (!this.requeued.get(i)?.from) this.requeued.set(i, { from: from || null, round: null });
         this.dupes = { skipped: f.skipped, discarded: f.discarded };
         if (f.assembled && !this.done) this.done = { hash: f.assembled.hash, bytes: f.assembled.bytes };
         this.emit("state", f);
@@ -160,7 +169,8 @@ export class JobView extends EventTarget {
       }
       case "requeue":
         this.inflight.delete(f.i);
-        this.requeued.set(f.i, { from: f.from, round: f.round });
+        this.requeued.set(f.i, { from: f.from || null, round: f.round });
+        this.requeues++;
         this.emit("requeue", f);
         break;
       case "dupe":
@@ -191,9 +201,17 @@ export class JobView extends EventTarget {
       return;
     }
     if (fnv64fast(px) !== head.hash) this.violation("intact", { i: head.i, want: head.hash });
+    const writer = { node: head.node, msg: head.msg, attempt: head.attempt, hash: head.hash };
+    if (!head.sync) {
+      const seen = this.live.get(head.i) ?? [];
+      seen.push(writer);
+      this.live.set(head.i, seen);
+      if (seen.length > 1) this.violation("once", { i: head.i, frames: seen });
+    }
     const had = this.tiles.get(head.i);
     if (had) {
-      if (had.hash !== head.hash) this.violation("immutable", { i: head.i, had: had.hash, got: head.hash });
+      if (had.hash !== head.hash || had.msg !== head.msg || had.attempt !== head.attempt)
+        this.violation("immutable", { i: head.i, had, got: writer });
       return;
     }
     const s = this.spec, T = s.tile, c = cols(s);
@@ -202,7 +220,7 @@ export class JobView extends EventTarget {
       const dst = ((ty * T + y) * s.width + tx * T) * 3;
       this.img.set(px.subarray(y * T * 3, (y + 1) * T * 3), dst);
     }
-    this.tiles.set(head.i, { node: head.node, attempt: head.attempt, hash: head.hash, ms: head.ms, iters: head.iters, at: Date.now(), sync: !!head.sync });
+    this.tiles.set(head.i, { node: head.node, msg: head.msg, attempt: head.attempt, hash: head.hash, ms: head.ms, iters: head.iters, at: Date.now(), sync: !!head.sync });
     this.inflight.delete(head.i);
     this.emit("tile", { ...head, px });
   }
