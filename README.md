@@ -526,6 +526,7 @@ and refuses a store that ignores conditions.
 | `examples/chat` | WebSocket chat rooms and streamed bodies (test fixture) |
 | `examples/chat-app` | a complete chat app with a web UI, plus a correctness and latency harness |
 | `examples/canvas` | a shared pixel canvas in 16 tile cells, with a fleet demo that kills nodes and proves the picture, logs, views and leaderboard agree |
+| `examples/render` | Tessera, a render farm: each job a workflow that fans tiles out on a queue rendered in wasm on every node, with a fleet demo that kills nodes mid-render and checks every image bit-exact against a JavaScript reference |
 | `examples/queues-workflows` | a queue consumer and a workflow |
 
 ## License
