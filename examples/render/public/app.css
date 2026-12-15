@@ -1,0 +1,23 @@
+:root { --bg: #06070d; --panel: #10131f; --line: #232a40; --text: #eef2ff; --soft: #a5aec8; --accent: #7cf0ff; --good: #33e0a1; --bad: #ff4d6d; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.4 ui-sans-serif, system-ui, -apple-system, sans-serif; }
+header { display: flex; align-items: baseline; gap: 12px; padding: 14px 20px; flex-wrap: wrap; }
+header h1 { margin: 0; font-size: 24px; background: linear-gradient(90deg, var(--accent), #c08bff); -webkit-background-clip: text; color: transparent; }
+header .sub { color: var(--soft); }
+header .who { margin-left: auto; color: var(--soft); }
+main { display: grid; grid-template-columns: minmax(0, 768px) minmax(260px, 1fr); gap: 20px; padding: 0 20px 20px; }
+.view .title { display: flex; gap: 10px; align-items: baseline; margin-bottom: 8px; }
+.view .title span { color: var(--soft); font-variant-numeric: tabular-nums; }
+#pic { width: 100%; aspect-ratio: 1; background: #0b0e18; border-radius: 8px; box-shadow: 0 0 0 1px var(--line); cursor: zoom-in; display: block; }
+.legend { color: var(--soft); font-size: 13px; margin-top: 8px; display: flex; gap: 14px; flex-wrap: wrap; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; }
+aside h2 { font-size: 14px; color: var(--soft); font-weight: 600; margin: 4px 0 8px; }
+.places { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 18px; }
+.places button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; font: inherit; text-align: left; cursor: pointer; }
+.places button:hover { border-color: var(--accent); }
+.jobs { display: flex; flex-direction: column; gap: 6px; }
+.jobs a { display: flex; gap: 10px; align-items: center; background: var(--panel); border-radius: 8px; padding: 6px 8px; color: var(--text); text-decoration: none; border: 1px solid transparent; }
+.jobs a.on { border-color: var(--accent); }
+.jobs img { width: 44px; height: 44px; border-radius: 5px; background: #0b0e18; object-fit: cover; }
+.jobs small { color: var(--soft); display: block; }
+@media (max-width: 800px) { main { grid-template-columns: 1fr; } }

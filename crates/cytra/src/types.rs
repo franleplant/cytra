@@ -448,6 +448,10 @@ pub struct NodeLease {
     /// The node's resident limit (0: unlimited), for placement.
     #[serde(default)]
     pub capacity: usize,
+    /// The node has not finished starting (it is compiling the deployment):
+    /// peers hand it no queue batches yet.
+    #[serde(default)]
+    pub starting: bool,
 }
 
 /// Between nodes: dispatch an event to a cell the receiver owns.

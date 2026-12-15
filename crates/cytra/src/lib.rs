@@ -64,13 +64,18 @@ pub async fn start_node(
     if cfg.advertise.is_empty() {
         cfg.advertise = internal_addr.to_string();
     }
-    let node = Node::start(cfg, bucket, engine).await?;
-    let (p, i) = (server::public_router(node.clone()), server::internal_router(node.clone()));
+    // Peers can reach the internal listener as soon as the lease names it:
+    // serve it before the deployment compiles, so a starting node answers
+    // (refusing queue batches) instead of leaving requests in the backlog.
+    let node = Node::join(cfg, bucket, engine).await?;
+    let i = server::internal_router(node.clone());
     tokio::spawn(async move {
         if let Err(e) = axum::serve(internal, i).await {
             tracing::error!("internal listener stopped: {e}");
         }
     });
+    node.finish_start().await;
+    let p = server::public_router(node.clone());
     tokio::spawn(async move {
         if let Err(e) = axum::serve(public, p).await {
             tracing::error!("public listener stopped: {e}");

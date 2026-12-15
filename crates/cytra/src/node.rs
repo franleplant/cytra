@@ -137,6 +137,25 @@ pub struct Node {
     owner_hints: Mutex<HashMap<Scope, String>>,
     /// Queue group-commit counters (observability and tests).
     pub group_commit: GroupCommitStats,
+    /// Queue batches this node handed out and has not seen finish, per
+    /// node that runs them (see `queue::spawn_delivery`).
+    deliveries: Arc<Mutex<HashMap<String, usize>>>,
+    /// Rotates ties between equally loaded delivery targets.
+    delivery_turn: AtomicU64,
+    /// Peers that refused or failed a hand-over recently, and until when
+    /// they get no batches (ms).
+    delivery_backoff: Mutex<HashMap<String, i64>>,
+    /// Live peers whose lease says they are still starting.
+    starting_peers: RwLock<HashSet<String>>,
+    /// For queue hand-overs (`queue::spawn_delivery`): a short connect
+    /// timeout, TCP keepalive, and no read timeout, since the answer comes
+    /// when the batch has run.
+    pub http_deliver: reqwest::Client,
+    /// Set once `start` has loaded the deployment (or found none): until
+    /// then the lease says `starting` and `/peer/deliver` refuses.
+    serving: AtomicBool,
+    /// Wakes the lease loop for a renewal now (to publish `serving`).
+    lease_now: tokio::sync::Notify,
     next_gen: AtomicU64,
     fenced: AtomicBool,
     /// The published lease's expiry (wall clock, Unix ms) as peers judge it.
@@ -152,6 +171,24 @@ pub struct Node {
     /// The runtime the node was started on: background work spawned from
     /// cell threads (deliveries, alarm kicks) runs here.
     pub rt: tokio::runtime::Handle,
+}
+
+/// Counts one queue batch in [`Node::delivery_started`] while alive.
+pub struct DeliveryGuard {
+    map: Arc<Mutex<HashMap<String, usize>>>,
+    node: String,
+}
+
+impl Drop for DeliveryGuard {
+    fn drop(&mut self) {
+        let mut m = self.map.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.node) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.node);
+            }
+        }
+    }
 }
 
 /// `fleet/peer-auth.json`: the HMAC secret for peer and operator requests.
@@ -189,6 +226,16 @@ impl Node {
     /// Run the storage self-test, join the fleet (peer secret + lease), and
     /// start the background loops. `cfg.advertise` must already be set.
     pub async fn start(cfg: NodeConfig, bucket: Bucket, engine: Arc<Engine>) -> Result<Arc<Node>> {
+        let node = Node::join(cfg, bucket, engine).await?;
+        node.finish_start().await;
+        Ok(node)
+    }
+
+    /// The first half of [`Node::start`]: the storage self-test, the peer
+    /// secret, and a lease that says `starting`, renewed from here on. The
+    /// node can answer peers now (refusing queue batches); call
+    /// [`Node::finish_start`] to load the deployment and serve.
+    pub async fn join(cfg: NodeConfig, bucket: Bucket, engine: Arc<Engine>) -> Result<Arc<Node>> {
         if cfg.advertise.is_empty() {
             bail!("advertise address is not set");
         }
@@ -220,6 +267,7 @@ impl Node {
             started_ms,
             resident_cells: 0,
             capacity: cfg.max_resident,
+            starting: true,
         };
         // The new session replaces the previous one conditionally: if the
         // previous process is somehow still renewing, one of the two loses
@@ -257,6 +305,16 @@ impl Node {
             cells: Mutex::new(HashMap::new()),
             owner_hints: Mutex::new(HashMap::new()),
             group_commit: GroupCommitStats::default(),
+            deliveries: Default::default(),
+            delivery_turn: AtomicU64::new(0),
+            delivery_backoff: Mutex::new(HashMap::new()),
+            starting_peers: RwLock::new(HashSet::new()),
+            http_deliver: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .tcp_keepalive(Duration::from_secs(10))
+                .build()?,
+            serving: AtomicBool::new(false),
+            lease_now: tokio::sync::Notify::new(),
             next_gen: AtomicU64::new(1),
             fenced: AtomicBool::new(false),
             lease_expires: AtomicI64::new(lease.expires_ms),
@@ -272,16 +330,35 @@ impl Node {
         // Renew the lease before anything slow (compiling the deployment).
         tokio::spawn(node.clone().lease_loop());
         tokio::spawn(node.clone().lease_watchdog());
+        Ok(node)
+    }
+
+    /// The second half of [`Node::start`]: load the deployment (compiling
+    /// it can take seconds), then say so in the lease and start the tick.
+    pub async fn finish_start(self: &Arc<Self>) {
+        let node = self;
+        // A node that finds no deployment (none published yet, or the
+        // bucket failed) serves anyway, so a fleet can start before its
+        // first deploy; the tick keeps polling. Until one loads, peers'
+        // batches are refused (no deployment) and cells it is asked to run
+        // answer "no deployment loaded".
         if let Err(e) = node.poll_deployment().await {
             tracing::warn!("no deployment loaded yet: {e:#}");
         }
+        // From the next lease renewal, peers may hand this node batches.
+        node.serving.store(true, Ordering::SeqCst);
+        node.lease_now.notify_one();
         tokio::spawn(node.clone().tick_loop());
         tracing::info!(node = %node.cfg.node_id, session = %node.session, advertise = %node.cfg.advertise, "node started");
-        Ok(node)
     }
 
     pub fn app(&self) -> Option<Arc<LoadedApp>> {
         self.app.read().unwrap().clone()
+    }
+
+    /// `start` has loaded the deployment (or found none).
+    pub fn is_serving(&self) -> bool {
+        self.serving.load(Ordering::SeqCst)
     }
 
     pub fn is_fenced(&self) -> bool {
@@ -405,6 +482,7 @@ impl Node {
             started_ms: self.started_ms,
             resident_cells: 0,
             capacity: self.cfg.max_resident,
+            starting: false,
         };
         let (bucket, key) = (self.bucket.for_leases(), lease_key(&self.cfg.node_id));
         match tokio::time::timeout(Duration::from_secs(2), bucket.update_json(&key, &etag, &tombstone)).await {
@@ -767,12 +845,16 @@ impl Node {
 
     async fn refresh_peers(&self) -> Result<()> {
         let mut peers = Vec::new();
+        let mut starting = HashSet::new();
         for (k, _) in self.bucket.list("nodes/").await? {
             // The clock before the read, as in `Replica::owner_live`.
             let asked = now_ms();
             let Some((l, _)) = self.bucket.get_json::<NodeLease>(&k).await? else { continue };
             if l.expires_ms <= asked {
                 continue;
+            }
+            if l.starting {
+                starting.insert(l.node.clone());
             }
             let resident = if l.node == self.cfg.node_id {
                 self.cells.lock().unwrap().len()
@@ -789,7 +871,59 @@ impl Node {
             ));
         }
         *self.peers.write().unwrap() = peers;
+        *self.starting_peers.write().unwrap() = starting;
         Ok(())
+    }
+
+    /// Where to run the next queue batch: the live node with the fewest
+    /// batches this node has handed out and not seen finish, ties rotated.
+    /// Peers still starting, and peers backed off after a failed hand-over,
+    /// are skipped. `None` for the address means this node.
+    pub fn delivery_target(&self) -> (String, Option<String>) {
+        let me = self.cfg.node_id.clone();
+        let now = now_ms();
+        let starting = self.starting_peers.read().unwrap().clone();
+        let backoff = {
+            let mut b = self.delivery_backoff.lock().unwrap();
+            b.retain(|_, until| *until > now);
+            b.clone()
+        };
+        let mut live: Vec<(String, String)> = self
+            .peers
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(l, _)| l.node == me || (!starting.contains(&l.node) && !backoff.contains_key(&l.node)))
+            .map(|(l, a)| (l.node.clone(), a.clone()))
+            .collect();
+        if !live.iter().any(|(n, _)| *n == me) {
+            live.push((me.clone(), String::new()));
+        }
+        live.sort();
+        let turn = self.delivery_turn.fetch_add(1, Ordering::Relaxed) as usize;
+        let running = self.deliveries.lock().unwrap();
+        let load = |n: &str| running.get(n).copied().unwrap_or(0);
+        let least = live.iter().map(|(n, _)| load(n)).min().unwrap_or(0);
+        let ties: Vec<&(String, String)> = live.iter().filter(|(n, _)| load(n) == least).collect();
+        let (node, addr) = ties[turn % ties.len()].clone();
+        let addr = (node != me).then_some(addr);
+        (node, addr)
+    }
+
+    /// Hand `peer` no batches for `for_ms` (after it refused or failed one).
+    pub fn back_off_delivery(&self, peer: &str, for_ms: i64) {
+        self.delivery_backoff.lock().unwrap().insert(peer.to_string(), now_ms() + for_ms);
+    }
+
+    /// Count a batch running on `target` until the guard drops.
+    pub fn delivery_started(&self, target: &str) -> DeliveryGuard {
+        *self.deliveries.lock().unwrap().entry(target.to_string()).or_insert(0) += 1;
+        DeliveryGuard { map: self.deliveries.clone(), node: target.to_string() }
+    }
+
+    /// Queue batches this node handed out and has not seen finish, per node.
+    pub fn deliveries_running(&self) -> HashMap<String, usize> {
+        self.deliveries.lock().unwrap().clone()
     }
 
     /// A live peer's internal address, from the view refreshed every tick
@@ -826,7 +960,9 @@ impl Node {
         if self.cells.lock().unwrap().contains_key(scope) {
             return None;
         }
-        let peers = self.peers.read().unwrap().clone();
+        // A peer still starting cannot run a cell yet.
+        let starting = self.starting_peers.read().unwrap().clone();
+        let peers: Vec<_> = self.peers.read().unwrap().iter().filter(|(l, _)| !starting.contains(&l.node)).cloned().collect();
         if peers.len() < 2 {
             return None;
         }
@@ -882,7 +1018,10 @@ impl Node {
     /// Hand idle cells whose placement target is another node back to the
     /// fleet when this node holds more than its share.
     fn rebalance(&self) {
-        let loads: Vec<_> = self.peers.read().unwrap().iter().map(|(l, _)| l.clone()).collect();
+        // A peer still starting cannot run a cell yet: hand it none.
+        let starting = self.starting_peers.read().unwrap().clone();
+        let loads: Vec<_> =
+            self.peers.read().unwrap().iter().filter(|(l, _)| !starting.contains(&l.node)).map(|(l, _)| l.clone()).collect();
         let cells: Vec<cytra_logic::placement::Resident<String>> = self
             .residents()
             .into_iter()
@@ -921,6 +1060,7 @@ impl Node {
         loop {
             tokio::select! {
                 _ = ticks.tick() => {}
+                _ = self.lease_now.notified() => {}
                 _ = shutdown.changed() => return,
             }
             if self.is_fenced() {
@@ -936,6 +1076,7 @@ impl Node {
                 started_ms: self.started_ms,
                 resident_cells: self.cells.lock().unwrap().len(),
                 capacity: self.cfg.max_resident,
+                starting: !self.is_serving(),
             };
             let mut etag = self.lease_etag.lock().await;
             // A renewal must land while the lease it extends is still valid:
