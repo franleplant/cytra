@@ -49,7 +49,9 @@ fn start_checkout(req: &Request) -> Result<Response> {
     }
     let key = order_key(&p.section, &p.order);
     let hold = HoldReq { order: p.order.clone(), buyer: p.buyer.clone(), seats: p.seats.clone(), ttl_ms: checkout::hold_ms(&p) };
+    let t0 = now_ms();
     let held: HoldResult = actor("Section", p.section.clone()).call_json("hold", &hold)?;
+    let t_hold = now_ms() - t0;
     let (expires_ms, amount) = match held {
         HoldResult::Held { expires_ms, amount } => (expires_ms, amount),
         HoldResult::Taken { seats } => {
@@ -60,25 +62,24 @@ fn start_checkout(req: &Request) -> Result<Response> {
     };
     // The hold commits before this call leaves (an output point). If the
     // worker dies here, nobody starts the saga and the alarm frees the seats.
+    let t1 = now_ms();
     let flow = Workflow::new("CHECKOUT");
     if let Err(e) = flow.create(Some(&key), &p) {
         if instance(&key)?.is_none() {
             return Err(e);
         }
     }
-    let pay_by = expires_ms - checkout::PAY_MARGIN_MS;
+    let t_create = now_ms() - t1;
+    let pay_by = expires_ms - checkout::pay_margin_ms(checkout::hold_ms(&p));
     Ok(Response::json(&json!({ "order": p.order, "key": key, "expires_ms": expires_ms, "pay_by_ms": pay_by, "amount": amount }))?
-        .with_status(202))
+        .with_status(202)
+        .with_header("server-timing", &format!("hold;dur={t_hold}, create;dur={t_create}")))
 }
 
 /// The saga of `key`: None when it does not exist. Any other error (an
 /// owner failing over, say) is an error, answered 5xx, so clients retry.
 fn instance(key: &str) -> Result<Option<WorkflowInstance>> {
-    match Workflow::new("CHECKOUT").get(key) {
-        Ok(i) => Ok(Some(i)),
-        Err(e) if e.0.contains("not found") => Ok(None),
-        Err(e) => Err(e),
-    }
+    Workflow::new("CHECKOUT").find(key)
 }
 
 fn order_path(section_id: &str, order: &str) -> Option<String> {

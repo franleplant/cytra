@@ -24,10 +24,15 @@
 //!
 //! - `hold`, `confirm` and `release` are calls to the order's `Section`,
 //!   which keeps one row per order and answers a repeat with its state;
-//! - `charge` and `refund` send the order key as the payment provider's
+//! - `charge` sends the order key as the payment provider's
 //!   `Idempotency-Key`: the provider charges a key at most once, answers a
 //!   repeat with the first outcome, and answers 409 while a request with
 //!   that key is still being processed (retried, never taken as a no);
+//! - `refund` names the payment (the order key) and has an idempotency key
+//!   of its own (`<order key>-refund`). The provider refunds a payment at
+//!   most once and voids a payment it never charged, so a charge that
+//!   arrives after the refund is refused (409 voided, final). This
+//!   assumes the provider keeps that tombstone, as the demo's mock does;
 //! - `ticket` inserts with the primary key (order, section, seat).
 //!
 //! `charge` is retried with back-off (`do_with`) on errors, 409s and
@@ -38,10 +43,11 @@
 //! through unseen and does nothing otherwise.
 //!
 //! Compensation and everything after a charge (release, confirm, ticket,
-//! refund) must not give up: each runs in rounds of retried steps with a
-//! durable sleep between rounds, until it succeeds. A saga that cannot
-//! reach the provider or a section stays `running` (visible), never
-//! finished with money kept.
+//! refund) must not give up quietly: each runs in rounds of retried steps
+//! with a durable sleep between rounds (doubling to 5 min), for up to 200
+//! rounds, about 16 hours. A saga that cannot reach the provider or a
+//! section stays unfinished meanwhile (`running` during a round, `waiting`
+//! between rounds), then errors; it never finishes with money kept.
 //!
 //! Section calls retry from 500 ms (exponential), so a failover of the
 //! section's owner (3-5 s) costs seconds, not the hold.
@@ -80,9 +86,12 @@ pub fn hold_ms(p: &CheckoutParams) -> i64 {
     p.hold_ms.unwrap_or(default).clamp(5_000, 90_000)
 }
 
-/// Payment details arriving in the hold's last seconds are refused: the
-/// charge and the confirm need that time.
-pub const PAY_MARGIN_MS: i64 = 8_000;
+/// Payment details arriving in the hold's last stretch are refused: the
+/// charge and the confirm need that time. A quarter of the hold, at most
+/// 8 s (a 10 s hold takes payment for 7.5 s; a 30 s hold for 22.5 s).
+pub fn pay_margin_ms(hold_ms: i64) -> i64 {
+    (hold_ms / 4).min(8_000)
+}
 
 /// The `charge` step's result. Errors (5xx, 409 in progress, timeouts,
 /// refused connections) are not results: they fail the attempt and
@@ -124,6 +133,8 @@ fn charge(key: &str, p: &CheckoutParams, card: &str, amount: i64) -> Result<Char
             amount: body["amount"].as_i64().unwrap_or(amount),
         }),
         (402, _) => Ok(Charge::Declined { reason: body["reason"].as_str().unwrap_or("declined").to_string() }),
+        // The payment was refunded or voided before this charge: final.
+        (409, Some(code @ ("refunded" | "voided"))) => Ok(Charge::Declined { reason: code.to_string() }),
         // The first request with this key is still being processed: no
         // answer yet, so try again.
         (409, code) => Err(err!("payment provider: key in use ({})", code.unwrap_or("conflict"))),
@@ -131,8 +142,10 @@ fn charge(key: &str, p: &CheckoutParams, card: &str, amount: i64) -> Result<Char
     }
 }
 
+/// Refund the payment made with key `key`. The refund has an idempotency
+/// key of its own; the payment is named in the body.
 fn refund(key: &str) -> Result<Refund> {
-    let r = post_payments("/refunds", key, &json!({ "order": key }))?;
+    let r = post_payments("/refunds", &format!("{key}-refund"), &json!({ "payment": key }))?;
     if r.status != 200 {
         return Err(err!("refund: provider answered {}", r.status));
     }
@@ -145,22 +158,34 @@ fn section_policy() -> StepConfig {
     StepConfig { retries: RetryPolicy { limit: 6, delay: Duration::from_millis(500), backoff: Backoff::Exponential } }
 }
 
+/// Rounds [`until_done`] runs before it gives up loudly. With pauses
+/// doubling from 5 s to 5 min, that is about 16 hours; each round stores
+/// two small results (the failure and the sleep), so the instance's history
+/// stays well under its limit.
+const MAX_ROUNDS: u32 = 200;
+const MAX_PAUSE: Duration = Duration::from_secs(300);
+
 /// A step that must succeed: rounds of `do_with` under `policy`, with a
-/// durable sleep of `pause` between rounds, for as long as it takes.
+/// durable sleep between rounds (from `pause`, doubling, at most 5 min).
+/// After [`MAX_ROUNDS`] it returns the error, and the instance errors:
+/// stuck in view, never finished quietly with money kept.
 fn until_done<T>(step: &mut WorkflowStep, name: &str, policy: StepConfig, pause: Duration, f: impl Fn() -> Result<T>) -> Result<T>
 where
     T: Serialize + serde::de::DeserializeOwned,
 {
-    loop {
+    let mut wait = pause;
+    for round in 1..=MAX_ROUNDS {
         match step.do_with(name, policy.clone(), &f) {
             Ok(v) => return Ok(v),
-            Err(e) if e.is_step_failure() => {
-                log::warn(format!("{name} failed after retries, trying again in {pause:?}: {}", e.0));
-                step.sleep(&format!("{name}-pause"), pause)?;
+            Err(e) if e.is_step_failure() && round < MAX_ROUNDS => {
+                log::warn(format!("{name} failed after retries (round {round}), trying again in {wait:?}: {}", e.0));
+                step.sleep(&format!("{name}-pause"), wait)?;
+                wait = (wait * 2).min(MAX_PAUSE);
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(err!("{name} still failing after {round} rounds: {}", e.0)),
         }
     }
+    unreachable!("the last round returns")
 }
 
 pub struct Checkout;
@@ -206,7 +231,7 @@ impl WorkflowEntrypoint for Checkout {
 
         // 2. The buyer's payment details, until the hold's last seconds.
         //    The deadline is fixed the first time this runs.
-        let left = Duration::from_millis((expires_ms - PAY_MARGIN_MS - now_ms()).max(0) as u64);
+        let left = Duration::from_millis((expires_ms - pay_margin_ms(hold_ms(&p)) - now_ms()).max(0) as u64);
         let card = match step.wait_for_event("payment", "pay", left) {
             Ok(ev) => ev.payload_json::<Pay>()?.card,
             Err(e) if e.is_timeout() => {
@@ -267,5 +292,21 @@ impl WorkflowEntrypoint for Checkout {
             Ok(seats.iter().map(|s| format!("{}-{}", p.section, s)).collect())
         })?;
         Ok(json!({ "result": "confirmed", "charge_id": charge_id, "amount": paid, "tickets": tickets }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_payment_window_is_most_of_the_hold() {
+        assert_eq!(pay_margin_ms(10_000), 2_500);
+        assert_eq!(pay_margin_ms(5_000), 1_250);
+        assert_eq!(pay_margin_ms(30_000), 7_500);
+        assert_eq!(pay_margin_ms(90_000), 8_000);
+        for hold in [5_000, 10_000, 30_000, 90_000] {
+            assert!(hold - pay_margin_ms(hold) >= hold * 3 / 4, "{hold}");
+        }
     }
 }
