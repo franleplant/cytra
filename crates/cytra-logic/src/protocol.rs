@@ -121,6 +121,18 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
     let mut acquired = None;
     for _ in 0..10 {
         let current = env.own_get().await?;
+        // Our own record, still owing recoveries: an earlier activation of
+        // this incarnation acquired it and could not finish recovering
+        // (a follower did not answer). Resume it rather than acquiring
+        // again: nothing is ever written in an unsettled epoch, and a new
+        // epoch per retry only advanced the counter (the spec keeps the
+        // node `recovering` until its owed epochs are in the bucket).
+        if let Some((o, etag)) = &current {
+            if o.node == me.node && o.session == me.session && !o.recs.is_empty() && o.fol.is_empty() {
+                acquired = Some((o.clone(), etag.clone()));
+                break;
+            }
+        }
         let any = if current.is_none() { env.any_data().await? } else { false };
         let live = match &current {
             Some((o, _)) if !o.released() && !(o.node == me.node && o.session == me.session) => env.owner_live(o).await?,
