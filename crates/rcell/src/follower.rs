@@ -25,6 +25,8 @@ pub struct FollowerStore {
     // other's fsyncs.)
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     flusher: Flusher,
+    /// Cells whose directory entry this process has made durable.
+    ready: Mutex<std::collections::HashSet<String>>,
 }
 
 /// `POST /peer/frame`: hold one frame.
@@ -81,13 +83,43 @@ fn fsync(f: &std::fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        retry_eintr(|| unsafe { libc::fsync(f.as_raw_fd()) })
     }
     #[cfg(not(target_os = "macos"))]
     f.sync_all()
+}
+
+/// Run a libc call until it is not interrupted; -1 becomes the OS error.
+#[cfg(target_os = "macos")]
+fn retry_eintr(mut call: impl FnMut() -> libc::c_int) -> std::io::Result<()> {
+    loop {
+        if call() != -1 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Order a file's data before anything written after it (macOS
+/// `F_BARRIERFSYNC`, much cheaper than a full flush), so a rename that
+/// publishes the file can never reach stable storage ahead of its contents.
+/// Falls back to `F_FULLFSYNC` where barriers are unsupported. Elsewhere
+/// `fsync` is already stable, so ordering holds.
+fn barrier(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = f.as_raw_fd();
+        if retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) }).is_ok() {
+            return Ok(());
+        }
+        retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })
+    }
+    #[cfg(not(target_os = "macos"))]
+    fsync(f)
 }
 
 fn fsync_dir(dir: &Path) -> std::io::Result<()> {
@@ -101,6 +133,8 @@ fn fsync_dir(dir: &Path) -> std::io::Result<()> {
 struct Flusher {
     state: Mutex<FlushState>,
     done: std::sync::Condvar,
+    /// The data directory, held open so a flush needs no new descriptor.
+    root: std::fs::File,
 }
 
 #[derive(Default)]
@@ -111,11 +145,15 @@ struct FlushState {
 }
 
 impl Flusher {
-    fn new() -> Self {
-        Flusher { state: Mutex::new(FlushState::default()), done: std::sync::Condvar::new() }
+    fn new(root: &Path) -> std::io::Result<Self> {
+        Ok(Flusher {
+            state: Mutex::new(FlushState::default()),
+            done: std::sync::Condvar::new(),
+            root: std::fs::File::open(root)?,
+        })
     }
 
-    fn flush(&self, root: &Path) -> std::io::Result<()> {
+    fn flush(&self) -> std::io::Result<()> {
         let mut g = self.state.lock().unwrap();
         g.asked += 1;
         let ticket = g.asked;
@@ -127,7 +165,7 @@ impl Flusher {
                 g.running = true;
                 let covers = g.asked;
                 drop(g);
-                let r = device_flush(root);
+                let r = device_flush(&self.root);
                 g = self.state.lock().unwrap();
                 g.running = false;
                 if r.is_ok() {
@@ -144,14 +182,12 @@ impl Flusher {
 
 /// Empty the drive's cache to stable storage (macOS `F_FULLFSYNC`). Elsewhere
 /// `fsync` already reached stable storage.
-fn device_flush(root: &Path) -> std::io::Result<()> {
+fn device_flush(root: &std::fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        let f = std::fs::File::open(root)?;
-        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
+        let fd = root.as_raw_fd();
+        retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })?;
     }
     let _ = root;
     Ok(())
@@ -162,6 +198,8 @@ fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = std::fs::File::create(&tmp)?;
     f.write_all(bytes)?;
     fsync(&f)?;
+    // The contents are stable before the rename that publishes them.
+    barrier(&f)?;
     std::fs::rename(&tmp, path)?;
     fsync_dir(path.parent().unwrap_or(Path::new(".")))
 }
@@ -169,7 +207,8 @@ fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 impl FollowerStore {
     pub fn new(root: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&root)?;
-        Ok(FollowerStore { root, locks: Mutex::new(HashMap::new()), flusher: Flusher::new() })
+        let flusher = Flusher::new(&root)?;
+        Ok(FollowerStore { root, locks: Mutex::new(HashMap::new()), flusher, ready: Mutex::new(Default::default()) })
     }
 
     /// The lock that serializes changes to `cell`.
@@ -193,18 +232,21 @@ impl FollowerStore {
         self.ensure_dir(cell)?;
         let dir = self.dir(cell);
         write_durable(&dir.join("state.json"), &serde_json::to_vec(st)?)?;
-        self.flusher.flush(&self.root)?;
+        self.flusher.flush()?;
         Ok(())
     }
 
     /// The cell's directory, its entry in the root durable before use (a
     /// power cut must not lose a directory whose files were fsynced).
     fn ensure_dir(&self, cell: &str) -> Result<()> {
-        let dir = self.dir(cell);
-        if !dir.exists() {
-            std::fs::create_dir_all(&dir)?;
-            fsync_dir(&self.root)?;
+        if self.ready.lock().unwrap().contains(cell) {
+            return Ok(());
         }
+        std::fs::create_dir_all(self.dir(cell))?;
+        // Every time, not only on creation: a crash after an earlier run's
+        // mkdir and before its root fsync leaves the entry unsynced.
+        fsync_dir(&self.root)?;
+        self.ready.lock().unwrap().insert(cell.to_string());
         Ok(())
     }
 
@@ -225,11 +267,15 @@ impl FollowerStore {
                 self.ensure_dir(&r.cell)?;
                 write_durable(&self.frame_path(&r.cell, r.epoch, r.txid), &r.data).context("writing frame")?;
                 // The frame is stable before the state that claims it.
-                self.flusher.flush(&self.root)?;
+                self.flusher.flush()?;
                 st = probe;
                 self.save(&r.cell, &st)?;
             }
         }
+        // Every answer reports the state on disk, which may be ahead of
+        // stable storage (a resend after a failed flush, or after a crash
+        // between the rename and the flush): flush before answering.
+        self.flusher.flush()?;
         Ok(res)
     }
 
@@ -239,6 +285,7 @@ impl FollowerStore {
         let _g = lock.lock().unwrap();
         let mut st = self.load(&r.cell)?;
         if !r.seal {
+            self.flusher.flush()?;
             return Ok(st.fragments.get(&r.epoch).copied());
         }
         let frag = st.seal(r.epoch);
@@ -287,6 +334,23 @@ impl FollowerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_flushes_all_answer_and_share_device_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Arc::new(Flusher::new(dir.path()).unwrap());
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let f = f.clone();
+                std::thread::spawn(move || (0..20).for_each(|_| f.flush().unwrap()))
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let g = f.state.lock().unwrap();
+        assert_eq!(g.asked, 320);
+        assert_eq!(g.flushed, 320, "every ticket is covered");
+        assert!(!g.running);
+    }
 
     #[test]
     fn frames_and_seals_survive_a_restart() {
