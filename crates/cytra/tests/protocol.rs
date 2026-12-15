@@ -223,14 +223,25 @@ fn which(bin: &str) -> Result<std::path::PathBuf, ()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn placement_spreads_unowned_cells() {
     let fleet = Fleet::new(&[]).await;
-    let a = fleet.node("a", |_| {}).await;
-    let b = fleet.node("b", |_| {}).await;
+    // Placement only: rebalancing would release idle cells while the 30
+    // requests run (on a loaded machine they take long enough for the first
+    // cells to count as idle), and a released cell is resident nowhere.
+    let a = fleet.node("a", |c| c.rebalance = false).await;
+    let b = fleet.node("b", |c| c.rebalance = false).await;
     // Both nodes see each other's leases.
     tokio::time::sleep(Duration::from_millis(500)).await;
     for i in 0..30 {
         assert_eq!(post(&a, &format!("/counter/p{i}/inc")).await.1, "1");
     }
-    let (on_a, on_b) = (a.node.resident().len(), b.node.resident().len());
+    // Count by ownership record, which is what placement decided.
+    let (mut on_a, mut on_b) = (0, 0);
+    for i in 0..30 {
+        match fleet.owner(&Scope::actor("Counter", &format!("p{i}"))).await.map(|o| o.node) {
+            Some(n) if n == "a" => on_a += 1,
+            Some(n) if n == "b" => on_b += 1,
+            _ => {}
+        }
+    }
     assert!(on_a >= 5 && on_b >= 5, "unbalanced placement: a={on_a} b={on_b}");
     for i in 0..30 {
         assert_eq!(value(&get(&b, &format!("/counter/p{i}")).await.1), 1);
