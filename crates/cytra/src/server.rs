@@ -286,8 +286,10 @@ async fn peer_forget(State(node): State<Arc<Node>>, req: Request<Body>) -> Respo
 }
 
 /// Run a queue batch another node leased (see `queue::spawn_delivery`).
-/// Answers once the batch has run and been settled; every refusal comes
-/// before the batch starts, so the sender may run a refused batch itself.
+/// Answers once the batch has run and been settled (or skipped, its lease
+/// having expired); every refusal (still starting, another deployment
+/// version, no consumer) comes before the batch starts, so the sender may
+/// run a refused batch itself.
 /// The batch runs in its own task: if the sender goes away, it still
 /// finishes and settles.
 async fn peer_deliver(State(node): State<Arc<Node>>, req: Request<Body>) -> Response {
@@ -295,8 +297,8 @@ async fn peer_deliver(State(node): State<Arc<Node>>, req: Request<Body>) -> Resp
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    if node.app().is_none() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "no deployment loaded").into_response();
+    if let Some(why) = crate::queue::refuse_delivery(&node, &d) {
+        return (StatusCode::SERVICE_UNAVAILABLE, why).into_response();
     }
     let _ = tokio::spawn(crate::queue::run_delivery(node.clone(), d)).await;
     axum::Json(()).into_response()

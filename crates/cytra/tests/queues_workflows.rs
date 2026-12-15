@@ -1155,3 +1155,251 @@ async fn workflow_events_survive_owner_failover() {
     }
     alive.node.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Queue batches handed to peers
+// ---------------------------------------------------------------------------
+
+/// A short event timeout (leases of 5 s) and no rebalancing.
+fn short_leases(c: &mut cytra::NodeConfig) {
+    c.limits.event_timeout = Duration::from_secs(3);
+    c.rebalance = false;
+}
+
+/// Publish a lease for a node `id` that is not a real node: its internal
+/// address is `addr`. It is full, so placement puts no cell on it, but it
+/// is live, so queue owners may hand it batches (unless `starting`).
+async fn fake_peer(fleet: &Fleet, id: &str, addr: std::net::SocketAddr, starting: bool) {
+    let lease = cytra::types::NodeLease {
+        node: id.into(),
+        session: "fake".into(),
+        advertise: addr.to_string(),
+        expires_ms: cytra::types::now_ms() + 600_000,
+        started_ms: cytra::types::now_ms(),
+        resident_cells: 1_000_000,
+        capacity: 1,
+        starting,
+    };
+    fleet.bucket.put_json(&cytra::node::lease_key(id), &lease).await.unwrap();
+    // Every node refreshes its peer view each tick.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+}
+
+/// A peer that answers every request with 503 at once, counting the
+/// batches handed to it (other peer traffic, such as follower frames, is
+/// refused too but not counted).
+async fn refusing_peer() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let h = h.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if buf[..n].starts_with(b"POST /peer/deliver ") {
+                    h.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+            });
+        }
+    });
+    (addr, hits)
+}
+
+/// Each body in `queue` delivered exactly once, at attempt 1.
+async fn delivered_once(n: &Running, queue: &str, bodies: &[String]) {
+    eventually(&format!("{queue}: every message delivered and settled"), Duration::from_secs(30), async || {
+        attempts_by_body(n, queue).await.len() >= bodies.len() && queue_stats(n, queue).await["messages"] == 0
+    })
+    .await;
+    let got = attempts_by_body(n, queue).await;
+    for b in bodies {
+        assert_eq!(got.get(b), Some(&vec![1]), "{b}: {got:?}");
+    }
+}
+
+/// A peer that refuses before starting (here: answers 503) leaves the batch
+/// to the owner, which runs it at once, and gets no batches for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_refuses_leaves_its_batches_to_the_owner() {
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", short_leases).await;
+    let (addr, hits) = refusing_peer().await;
+    fake_peer(&fleet, "0", addr, false).await;
+
+    let bodies: Vec<String> = (0..12).map(|i| format!("r{i}")).collect();
+    assert_eq!(req("POST", &a, "/send-batch/SPREAD", &serde_json::to_string(&bodies).unwrap()).await.0, 202);
+    delivered_once(&a, "spread", &bodies).await;
+    // The owner ran every batch: none waited for a lease to expire.
+    for d in deliveries(&a, "spread").await {
+        assert_eq!(d["node"], "a", "{d}");
+    }
+    // After the first refusal the peer is backed off: it was asked once,
+    // not once per batch.
+    let asked = hits.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&asked), "the refusing peer was asked {asked} times");
+    a.node.shutdown().await;
+}
+
+/// A peer whose lease says it is still starting (compiling the deployment)
+/// is never handed a batch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starting_peer_is_handed_no_batches() {
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", short_leases).await;
+    let (addr, hits) = refusing_peer().await;
+    fake_peer(&fleet, "0", addr, true).await;
+
+    let bodies: Vec<String> = (0..6).map(|i| format!("s{i}")).collect();
+    assert_eq!(req("POST", &a, "/send-batch/SPREAD", &serde_json::to_string(&bodies).unwrap()).await.0, 202);
+    delivered_once(&a, "spread", &bodies).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a starting peer was handed a batch");
+    // A real node publishes `starting` until it has loaded the deployment,
+    // then clears it.
+    let (lease, _) = fleet.bucket.get_json::<cytra::types::NodeLease>(&cytra::node::lease_key("a")).await.unwrap().unwrap();
+    assert!(!lease.starting, "a serving node still says it is starting");
+    assert!(a.node.is_serving());
+    a.node.shutdown().await;
+}
+
+/// A peer that accepts the connection but answers late, after the batch's
+/// lease expired and the batch was redelivered (a joining node that is
+/// still compiling the deployment): whether its answer is a late refusal
+/// (the owner runs the batch itself) or a late run, the expired lease is
+/// renewed first, refused, and the batch is not run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_refusal_never_runs_an_expired_lease() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", short_leases).await;
+    assert_eq!(req("POST", &a, "/send/SPREAD", "warm").await.0, 202);
+    eventually("warm delivered", Duration::from_secs(10), async || {
+        deliveries(&a, "spread").await.len() == 1 && queue_stats(&a, "spread").await["messages"] == 0
+    })
+    .await;
+
+    // A "live" node that accepts connections (kernel backlog) but does not
+    // answer yet, and does not say it is starting (an older node, or one
+    // stalled after starting).
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fake_peer(&fleet, "0", stalled.local_addr().unwrap(), false).await;
+
+    let bodies: Vec<String> = (0..4).map(|i| format!("x{i}")).collect();
+    assert_eq!(req("POST", &a, "/send-batch/SPREAD", &serde_json::to_string(&bodies).unwrap()).await.0, 202);
+    // Batches handed to the stalled node wait out their lease (5 s) and are
+    // redelivered (attempt 2) on the owner; then the queue is empty.
+    eventually("all delivered and settled", Duration::from_secs(30), async || {
+        attempts_by_body(&a, "spread").await.len() == 5 && queue_stats(&a, "spread").await["messages"] == 0
+    })
+    .await;
+    let before = attempts_by_body(&a, "spread").await;
+    assert!(before.values().any(|v| v.contains(&2)), "no batch was handed to the stalled peer: {before:?}");
+
+    // Now the stalled node answers every pending hand-over with a refusal.
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = stalled.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = attempts_by_body(&a, "spread").await;
+    assert_eq!(before, after, "a batch ran again under its expired lease");
+    a.node.shutdown().await;
+}
+
+/// A peer running another deployment version, or one with no consumer for
+/// the queue, refuses a batch before starting it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_on_another_deployment_refuses_batches() {
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", short_leases).await;
+    let b = fleet.node("b", short_leases).await;
+    let version = b.node.app().unwrap().version;
+    let batch = |queue: &str, version: u64| cytra::queue::Delivery {
+        queue: queue.into(),
+        lease: "not-a-lease".into(),
+        messages: vec![cytra::queue::Delivered {
+            id: format!("skew-{queue}-{version}"),
+            body: b"skewed".to_vec(),
+            content_type: "text".into(),
+            timestamp_ms: cytra::types::now_ms(),
+            attempts: 1,
+        }],
+        version,
+        visibility_ms: 5_000,
+        expires_ms: cytra::types::now_ms() + 5_000,
+    };
+    let to = b.node.cfg.advertise.clone();
+    match cytra::queue::hand_over(&a.node, &to, &batch("spread", version + 1)).await {
+        cytra::queue::HandOver::NotStarted(e) => assert!(e.to_string().contains("deployment"), "{e:#}"),
+        other => panic!("a version-skewed peer took the batch: {other:?}"),
+    }
+    match cytra::queue::hand_over(&a.node, &to, &batch("no-such-queue", version)).await {
+        cytra::queue::HandOver::NotStarted(e) => assert!(e.to_string().contains("no consumer"), "{e:#}"),
+        other => panic!("a peer with no consumer took the batch: {other:?}"),
+    }
+    // The same version and a consumed queue: the peer takes it, finds the
+    // lease does not exist, and skips it without running the handler.
+    match cytra::queue::hand_over(&a.node, &to, &batch("spread", version)).await {
+        cytra::queue::HandOver::Done => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(deliveries(&a, "spread").await.is_empty(), "a refused or unleased batch ran");
+    a.node.shutdown().await;
+    b.node.shutdown().await;
+}
+
+/// The peer the owner handed a batch to crashes while running it: the
+/// owner redelivers it when its lease expires and runs it itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_redelivers_a_batch_whose_peer_crashed() {
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", short_leases).await;
+    let b = fleet.node("b", short_leases).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // Two slow batches at once: the owner runs one and hands the other to
+    // the peer (the fewest batches in flight), so a peer runs one for sure.
+    let bodies = vec!["slow-1".to_string(), "slow-2".to_string()];
+    assert_eq!(req("POST", &a, "/send-batch/SPREAD", &serde_json::to_string(&bodies).unwrap()).await.0, 202);
+    let mut ran: HashMap<String, String> = HashMap::new();
+    eventually("both batches started", Duration::from_secs(10), async || {
+        ran = deliveries(&a, "spread")
+            .await
+            .iter()
+            .map(|d| (d["body"].as_str().unwrap().to_string(), d["node"].as_str().unwrap().to_string()))
+            .collect();
+        ran.len() == 2
+    })
+    .await;
+    let owner = fleet.owner(&Scope::Queue { name: "spread".into() }).await.unwrap().node;
+    let (peer, survivor) = if owner == "a" { (&b, &a) } else { (&a, &b) };
+    let peer_id = if owner == "a" { "b" } else { "a" };
+    let on_peer: Vec<&String> = ran.iter().filter(|(_, n)| n.as_str() == peer_id).map(|(body, _)| body).collect();
+    assert_eq!(on_peer.len(), 1, "the owner kept both batches: {ran:?}");
+    let on_peer = on_peer[0].clone();
+    peer.node.fence("test crash");
+
+    eventually("the peer's batch redelivered", Duration::from_secs(30), async || {
+        attempts_by_body(survivor, "spread").await.get(&on_peer) == Some(&vec![1, 2])
+    })
+    .await;
+    let other = bodies.iter().find(|b| **b != on_peer).unwrap();
+    assert_eq!(attempts_by_body(survivor, "spread").await.get(other), Some(&vec![1]));
+    let again = deliveries(survivor, "spread").await.into_iter().filter(|d| d["body"] == on_peer.as_str()).last().unwrap();
+    assert_eq!(again["node"], owner.as_str());
+    eventually("spread drained", Duration::from_secs(10), async || {
+        queue_stats(survivor, "spread").await["messages"] == 0
+    })
+    .await;
+    survivor.node.shutdown().await;
+}

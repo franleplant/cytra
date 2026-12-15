@@ -142,6 +142,20 @@ pub struct Node {
     deliveries: Arc<Mutex<HashMap<String, usize>>>,
     /// Rotates ties between equally loaded delivery targets.
     delivery_turn: AtomicU64,
+    /// Peers that refused or failed a hand-over recently, and until when
+    /// they get no batches (ms).
+    delivery_backoff: Mutex<HashMap<String, i64>>,
+    /// Live peers whose lease says they are still starting.
+    starting_peers: RwLock<HashSet<String>>,
+    /// For queue hand-overs (`queue::spawn_delivery`): a short connect
+    /// timeout, TCP keepalive, and no read timeout, since the answer comes
+    /// when the batch has run.
+    pub http_deliver: reqwest::Client,
+    /// Set once `start` has loaded the deployment (or found none): until
+    /// then the lease says `starting` and `/peer/deliver` refuses.
+    serving: AtomicBool,
+    /// Wakes the lease loop for a renewal now (to publish `serving`).
+    lease_now: tokio::sync::Notify,
     next_gen: AtomicU64,
     fenced: AtomicBool,
     lease_expires: AtomicI64,
@@ -236,6 +250,7 @@ impl Node {
             started_ms,
             resident_cells: 0,
             capacity: cfg.max_resident,
+            starting: true,
         };
         // A new session overwrites this node id's previous lease. Cells the
         // previous session owned are then taken over (their records name the
@@ -267,6 +282,14 @@ impl Node {
             group_commit: GroupCommitStats::default(),
             deliveries: Default::default(),
             delivery_turn: AtomicU64::new(0),
+            delivery_backoff: Mutex::new(HashMap::new()),
+            starting_peers: RwLock::new(HashSet::new()),
+            http_deliver: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .tcp_keepalive(Duration::from_secs(10))
+                .build()?,
+            serving: AtomicBool::new(false),
+            lease_now: tokio::sync::Notify::new(),
             next_gen: AtomicU64::new(1),
             fenced: AtomicBool::new(false),
             lease_expires: AtomicI64::new(lease.expires_ms),
@@ -283,6 +306,9 @@ impl Node {
         if let Err(e) = node.poll_deployment().await {
             tracing::warn!("no deployment loaded yet: {e:#}");
         }
+        // From the next lease renewal, peers may hand this node batches.
+        node.serving.store(true, Ordering::SeqCst);
+        node.lease_now.notify_one();
         tokio::spawn(node.clone().tick_loop());
         tracing::info!(node = %node.cfg.node_id, session = %node.session, advertise = %node.cfg.advertise, "node started");
         Ok(node)
@@ -290,6 +316,11 @@ impl Node {
 
     pub fn app(&self) -> Option<Arc<LoadedApp>> {
         self.app.read().unwrap().clone()
+    }
+
+    /// `start` has loaded the deployment (or found none).
+    pub fn is_serving(&self) -> bool {
+        self.serving.load(Ordering::SeqCst)
     }
 
     pub fn is_fenced(&self) -> bool {
@@ -699,10 +730,14 @@ impl Node {
 
     async fn refresh_peers(&self) -> Result<()> {
         let mut peers = Vec::new();
+        let mut starting = HashSet::new();
         for (k, _) in self.bucket.list("nodes/").await? {
             let Some((l, _)) = self.bucket.get_json::<NodeLease>(&k).await? else { continue };
             if l.expires_ms <= now_ms() {
                 continue;
+            }
+            if l.starting {
+                starting.insert(l.node.clone());
             }
             let resident = if l.node == self.cfg.node_id {
                 self.cells.lock().unwrap().len()
@@ -719,16 +754,31 @@ impl Node {
             ));
         }
         *self.peers.write().unwrap() = peers;
+        *self.starting_peers.write().unwrap() = starting;
         Ok(())
     }
 
     /// Where to run the next queue batch: the live node with the fewest
     /// batches this node has handed out and not seen finish, ties rotated.
-    /// `None` for the address means this node.
+    /// Peers still starting, and peers backed off after a failed hand-over,
+    /// are skipped. `None` for the address means this node.
     pub fn delivery_target(&self) -> (String, Option<String>) {
         let me = self.cfg.node_id.clone();
-        let mut live: Vec<(String, String)> =
-            self.peers.read().unwrap().iter().map(|(l, a)| (l.node.clone(), a.clone())).collect();
+        let now = now_ms();
+        let starting = self.starting_peers.read().unwrap().clone();
+        let backoff = {
+            let mut b = self.delivery_backoff.lock().unwrap();
+            b.retain(|_, until| *until > now);
+            b.clone()
+        };
+        let mut live: Vec<(String, String)> = self
+            .peers
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(l, _)| l.node == me || (!starting.contains(&l.node) && !backoff.contains_key(&l.node)))
+            .map(|(l, a)| (l.node.clone(), a.clone()))
+            .collect();
         if !live.iter().any(|(n, _)| *n == me) {
             live.push((me.clone(), String::new()));
         }
@@ -741,6 +791,11 @@ impl Node {
         let (node, addr) = ties[turn % ties.len()].clone();
         let addr = (node != me).then_some(addr);
         (node, addr)
+    }
+
+    /// Hand `peer` no batches for `for_ms` (after it refused or failed one).
+    pub fn back_off_delivery(&self, peer: &str, for_ms: i64) {
+        self.delivery_backoff.lock().unwrap().insert(peer.to_string(), now_ms() + for_ms);
     }
 
     /// Count a batch running on `target` until the guard drops.
@@ -871,6 +926,7 @@ impl Node {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(period) => {}
+                _ = self.lease_now.notified() => {}
                 _ = shutdown.changed() => return,
             }
             if self.is_fenced() {
@@ -885,6 +941,7 @@ impl Node {
                 started_ms: self.started_ms,
                 resident_cells: self.cells.lock().unwrap().len(),
                 capacity: self.cfg.max_resident,
+                starting: !self.is_serving(),
             };
             let mut etag = self.lease_etag.lock().await;
             let t0 = std::time::Instant::now();

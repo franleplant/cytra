@@ -242,10 +242,14 @@ The queue's owner node leases a batch (bumping each message's `attempts` and
 hiding it until the lease expires), makes the lease durable, has the
 handler run, and settles the batch. The handler runs on the live node with
 the fewest batches the owner has handed out and not seen finish (the owner
-included), so one queue's consumers spread over the fleet; a peer that
-cannot be reached or refuses before starting (no deployment loaded) leaves
-the batch to the owner, and a peer that dies while running it leaves it to
-its lease. A batch is due when `max_batch_size`
+included), so one queue's consumers spread over the fleet. A node still
+starting (compiling the deployment) gets no batches. A peer that cannot be
+reached, or refuses before starting (another deployment version, no
+consumer for the queue), leaves the batch to the owner and gets none for
+5 s; a peer that dies while running it leaves it to its lease. Whoever runs
+a batch renews its lease first and skips the batch if the lease expired, so
+a hand-over that stalls past the lease never runs a batch that has been
+redelivered. A batch is due when `max_batch_size`
 messages are visible or `max_batch_timeout` seconds after the oldest one
 became visible; delayed and retried messages wake the queue through the same
 alarm and `wake/` hints actors use. A message that fails `max_retries + 1`

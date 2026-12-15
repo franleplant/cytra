@@ -92,6 +92,17 @@ pub struct Delivery {
     pub queue: String,
     pub lease: String,
     pub messages: Vec<Delivered>,
+    /// The deployment version that leased the batch: a peer running another
+    /// version refuses it (before starting), so the owner runs it.
+    #[serde(default)]
+    pub version: u64,
+    /// The lease's visibility at the queue's owner, which every renewal
+    /// extends it by: the runner renews every third of it.
+    #[serde(default)]
+    pub visibility_ms: u64,
+    /// When the lease expires unless renewed (the owner's clock).
+    #[serde(default)]
+    pub expires_ms: i64,
 }
 
 /// Run `f` in one write transaction.
@@ -402,6 +413,9 @@ pub async fn event(
                         queue: name.to_string(),
                         lease,
                         messages,
+                        version: app.version,
+                        visibility_ms: visibility.as_millis() as u64,
+                        expires_ms: until,
                     });
                 }
                 set_alarm(c, next_wake(c, &cons, now)?)?;
@@ -499,17 +513,31 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// How long a peer that refused or failed a hand-over gets no batches.
+const DELIVERY_BACKOFF_MS: i64 = 5_000;
+
 /// Hand a leased batch to a consumer, then settle it with the queue cell,
 /// wherever that cell lives by then.
 ///
 /// The batch runs on the live node (this one included) with the fewest
 /// batches this node has handed out and not seen finish, so one queue's
 /// consumers spread over the fleet instead of all running on the queue's
-/// owner. A peer that cannot be reached, or that refuses before starting
-/// (no deployment loaded, fenced), leaves the batch to this node. When the
-/// outcome is unknown (the connection broke while the peer ran it), the
-/// batch is left alone: the peer may still be running it, and if it is not,
-/// its lease expires and the batch is redelivered.
+/// owner. Peers whose lease says they are still starting get none. A peer
+/// that cannot be reached, or that refuses before starting (still
+/// starting, fenced, another deployment version, no consumer for the
+/// queue), leaves the batch to this node and gets no batches for a few
+/// seconds. When the outcome is unknown (the connection broke while the
+/// peer ran it), the batch is left alone: the peer may still be running
+/// it, and if it is not, its lease expires and the batch is redelivered.
+///
+/// Whoever runs a batch first renews its lease ([`run_delivery`]), so a
+/// batch whose lease expired while a hand-over was stuck is never run: it
+/// has been, or will be, redelivered under a new lease.
+///
+/// A batch handed to a peer counts against that peer until the peer
+/// answers, which it does when the batch has run (the hand-over has no
+/// read timeout); a peer that dies mid-batch is noticed when its
+/// connection resets, or by TCP keepalive when it vanishes without one.
 pub fn spawn_delivery(node: &Arc<Node>, d: Delivery) {
     let node = node.clone();
     node.rt.clone().spawn(async move {
@@ -522,19 +550,24 @@ pub fn spawn_delivery(node: &Arc<Node>, d: Delivery) {
             HandOver::Done => {}
             HandOver::NotStarted(e) => {
                 tracing::debug!(queue = %d.queue, peer = %target, "peer did not take the batch, running it here: {e:#}");
+                node.back_off_delivery(&target, DELIVERY_BACKOFF_MS);
                 drop(_running);
                 let _here = node.delivery_started(&node.cfg.node_id);
                 run_delivery(node.clone(), d).await;
             }
             HandOver::Unknown(e) => {
                 tracing::warn!(queue = %d.queue, peer = %target, "batch handed over, outcome unknown (its lease decides): {e:#}");
+                node.back_off_delivery(&target, DELIVERY_BACKOFF_MS);
             }
         }
     });
 }
 
-enum HandOver {
-    /// The peer ran the batch and settled it (or tried to).
+/// How a hand-over to a peer ended.
+#[derive(Debug)]
+pub enum HandOver {
+    /// The peer ran the batch and settled it (or tried to), or skipped it
+    /// because its lease had expired.
     Done,
     /// The peer never started it.
     NotStarted(anyhow::Error),
@@ -544,13 +577,13 @@ enum HandOver {
 
 /// `POST /peer/deliver`: the peer answers once the batch has run. Every
 /// refusal it sends comes before it starts the batch.
-async fn hand_over(node: &Node, addr: &str, d: &Delivery) -> HandOver {
+pub async fn hand_over(node: &Node, addr: &str, d: &Delivery) -> HandOver {
     const PATH: &str = "/peer/deliver";
     let body = match serde_json::to_vec(d) {
         Ok(b) => b,
         Err(e) => return HandOver::NotStarted(e.into()),
     };
-    let mut rb = node.http_stream.post(format!("http://{addr}{PATH}"));
+    let mut rb = node.http_deliver.post(format!("http://{addr}{PATH}"));
     for (k, v) in node.signed(addr, PATH, &body) {
         rb = rb.header(k, v);
     }
@@ -565,15 +598,62 @@ async fn hand_over(node: &Node, addr: &str, d: &Delivery) -> HandOver {
     }
 }
 
-/// Run a leased batch on this node and settle it with the queue cell. While
-/// the handler runs, the lease is renewed every third of its visibility.
+/// Why this node will not run a batch handed to it, if it will not: it is
+/// still starting, or runs another deployment version, or that version has
+/// no consumer for the queue. Checked before starting, so the sender may
+/// run the batch itself.
+pub fn refuse_delivery(node: &Node, d: &Delivery) -> Option<String> {
+    if !node.is_serving() {
+        return Some("still starting".into());
+    }
+    let Some(app) = node.app() else { return Some("no deployment loaded".into()) };
+    if app.version != d.version {
+        return Some(format!("runs deployment {}, the batch was leased under {}", app.version, d.version));
+    }
+    if !app.config.queues.consumers.iter().any(|c| c.queue == d.queue) {
+        return Some(format!("deployment {} has no consumer for {}", app.version, d.queue));
+    }
+    None
+}
+
+/// Renew the batch's lease before running it. False when the queue refuses
+/// (the lease expired, so the batch has been or will be redelivered), or
+/// when the queue cannot be reached before the lease would expire.
+async fn lease_alive(node: &Arc<Node>, d: &Delivery) -> bool {
+    loop {
+        let op = QueueOp::Renew { lease: d.lease.clone() };
+        match node.dispatch(Scope::Queue { name: d.queue.clone() }, Event::Queue { op }, vec![]).await {
+            Ok(Reply::Unit) => return true,
+            Ok(Reply::Error { message }) if message.ends_with("is settled or expired") => return false,
+            other => {
+                if now_ms() >= d.expires_ms {
+                    tracing::warn!(queue = %d.queue, "lease not confirmed before it expired, not running the batch: {other:?}");
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    }
+}
+
+/// Run a leased batch on this node and settle it with the queue cell. The
+/// lease is renewed first, and the batch skipped if it expired; while the
+/// handler runs, the lease is renewed every third of its visibility at the
+/// queue's owner.
 pub async fn run_delivery(node: Arc<Node>, d: Delivery) {
+    if !lease_alive(&node, &d).await {
+        tracing::warn!(queue = %d.queue, lease = %d.lease, "lease expired before the batch started; it is redelivered instead");
+        return;
+    }
     let outcome = match node.app() {
         Some(app) => {
-            let every = lease_visibility(&app.limits) / 3;
+            let visibility = match d.visibility_ms {
+                0 => lease_visibility(&app.limits),
+                ms => Duration::from_millis(ms),
+            };
             // Aborted when dropped, so a delivery task that panics or is
             // cancelled never leaves the lease renewed forever.
-            let renewal = AbortOnDrop(node.rt.spawn(renew_lease(node.clone(), d.queue.clone(), d.lease.clone(), every)));
+            let renewal = AbortOnDrop(node.rt.spawn(renew_lease(node.clone(), d.queue.clone(), d.lease.clone(), visibility / 3)));
             let outcome = app.queue_batch(&node, &d.queue, &d.messages).await;
             drop(renewal);
             outcome
