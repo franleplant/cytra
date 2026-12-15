@@ -448,6 +448,9 @@ pub(crate) struct ActiveCell {
     /// A wake hint that failed to publish: the alarm to publish (retried in
     /// `background`; activation sets it to reconcile the hints).
     wake_dirty: Option<Option<i64>>,
+    /// The alarm could not be read after a durable write: re-read it and
+    /// reconcile the hints in `background`.
+    wake_recheck: bool,
     /// Writes in a row the fleet could not prove (a follower stopped
     /// answering): past a few, the cell replaces dead followers.
     fleet_misses: u32,
@@ -595,6 +598,7 @@ async fn activate(node: &Arc<Node>, scope: &Scope) -> Result<Activation> {
         untiered: false,
         fleet_misses: 0,
         wake_dirty,
+        wake_recheck: false,
         frames_since_snapshot: 0,
         last_gc_ms: now_ms(),
         hydrated,
@@ -754,6 +758,15 @@ impl ActiveCell {
             }
             _ => {}
         }
+        if self.wake_recheck {
+            match engine::read_alarm(self.conn()) {
+                Ok(a) => {
+                    self.wake_dirty = Some(a.map(|a| a.0));
+                    self.wake_recheck = false;
+                }
+                Err(e) => tracing::debug!(scope = %self.scope.display(), "alarm still unreadable: {e:#}"),
+            }
+        }
         if let Some(alarm) = self.wake_dirty {
             // A hint that still cannot be published must not hold up the
             // compaction and GC below; it is tried again next time.
@@ -878,8 +891,22 @@ impl ActiveCell {
             // survive.
             return Ok(Some(format!("write not acknowledged: {e:#}")));
         }
-        if has_alarm {
-            let alarm_after = engine::read_alarm(self.conn())?.map(|a| a.0);
+        // The writes are durable from here on: whatever fails below is a
+        // wake-hint problem, never a reason to fail (and have the caller
+        // retry) an event whose writes stand.
+        let alarm_after = if has_alarm {
+            match engine::read_alarm(self.conn()) {
+                Ok(a) => Some(a.map(|a| a.0)),
+                Err(e) => {
+                    tracing::warn!(scope = %self.scope.display(), "reading the alarm after a durable write failed, will retry: {e:#}");
+                    self.wake_recheck = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(alarm_after) = alarm_after {
             let changed = alarm_after != alarm_before;
             // Service cells reconcile their hints on every alarm event, as an
             // actor does for a stale one.
