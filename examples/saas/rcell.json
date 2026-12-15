@@ -1,0 +1,29 @@
+{
+  "name": "saas",
+  "main": "target/wasm32-wasip2/release/saas.wasm",
+  "build": "cargo build --release --target wasm32-wasip2",
+  "vars": {
+    "PAYMENTS_URL": "http://127.0.0.1:9401",
+    "EMAIL_URL": "http://127.0.0.1:9402",
+    "TRIAL_MS": "6000",
+    "CARD_TIMEOUT_MS": "10000",
+    "PERIOD_MS": "10000",
+    "CYCLES": "3"
+  },
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": false
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "directory", "migrations_dir": "migrations" }
+  ],
+  "queues": {
+    "producers": [{ "binding": "DIRECTORY", "queue": "directory-updates" }],
+    "consumers": [{ "queue": "directory-updates", "max_batch_size": 100, "max_batch_timeout": 1, "max_retries": 100, "retry_delay": 1 }]
+  },
+  "workflows": [
+    { "binding": "BILLING", "name": "billing", "class_name": "BillingFlow" }
+  ]
+}
