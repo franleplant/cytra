@@ -16,7 +16,7 @@
     ],
     "consumers": [
       { "queue": "tiles", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 20, "retry_delay": 1, "max_concurrency": 9 },
-      { "queue": "tiles-retry", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 20, "retry_delay": 1, "max_concurrency": 3 }
+      { "queue": "tiles-retry", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 20, "retry_delay": 1, "max_concurrency": 6 }
     ]
   },
   "workflows": [{ "binding": "RENDER", "name": "render", "class_name": "RenderJob" }]

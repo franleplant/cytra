@@ -1,7 +1,10 @@
 //! `Job:<id>`: one cell per render job. It is the one place a tile is
 //! stored, so it is where at-least-once delivery becomes exactly-once
 //! storage: the first result for a tile is kept, and every later one is a
-//! duplicate, recorded and dropped. It also decides, for the workflow, which
+//! duplicate, recorded and dropped. Every claim ends in one outcome in the
+//! log: `stored`, `discarded` (a second result), `aborted` (stopped because
+//! another delivery stored the tile), or none when the consumer died or
+//! failed (then the queue delivers the message again). It also decides, for the workflow, which
 //! tiles to send next and which are lost, holds the job's viewers'
 //! WebSockets, and keeps the log the demo audits.
 //!
@@ -135,6 +138,7 @@ impl Job {
             "sent": count("sent")?,
             "claims": count("claim")?,
             "skipped": count("skipped")?,
+            "aborted": count("aborted")?,
             "discarded": count("discarded")?,
             "differs": storage::sql("SELECT count(*) FROM events WHERE kind = 'discarded' AND info = 'differs'", &[])?.scalar_i64(),
             "nodes": nodes,
@@ -156,12 +160,50 @@ impl Job {
         let stored: HashSet<u32> =
             storage::sql("SELECT i FROM tiles", &[])?.rows.iter().filter_map(|r| r[0].as_i64()).map(|i| i as u32).collect();
         let latest = latest()?;
+        // How long since each node last beat; asked only when a tile has
+        // been silent long enough to matter.
+        let mut ages: Option<(HashMap<String, i64>, i64)> = None;
         let mut lost = Vec::new();
         let mut outstanding = 0u32;
+        // When this job last heard from each node (a claim, a progress
+        // report, a result). If it hears from other nodes but not from X,
+        // X is the problem, not this cell (which, on a loaded machine or
+        // while it fails over, can miss every consumer for a few seconds).
+        let heard: HashMap<String, i64> = storage::sql(
+            "SELECT node, max(at) FROM (SELECT node, at FROM progress UNION ALL
+                SELECT node, at FROM events WHERE kind IN ('claim', 'stored', 'discarded', 'aborted', 'skipped'))
+             GROUP BY node",
+            &[],
+        )?
+        .rows
+        .iter()
+        .filter_map(|r| Some((r[0].as_str()?.to_string(), r[1].as_i64()?)))
+        .collect();
+        let quiet_here = |node: &str| -> bool {
+            let others = heard.iter().any(|(n, at)| n != node && !n.is_empty() && now - at < r.dead_ms / 2);
+            // Longer than the beat threshold: a loaded node's consumers can
+            // be slow to reach this cell while it still beats elsewhere.
+            others && heard.get(node).is_none_or(|at| now - at > r.dead_ms * 8 / 5)
+        };
         for (&i, (kind, node, _, _, at)) in &latest {
             let age = now - at;
+            let node_silent = |ages: &mut Option<(HashMap<String, i64>, i64)>| -> bool {
+                let (ages, up) = ages.get_or_insert_with(|| {
+                    let v: Value = actor("Beats", "main").call_json("ages", &()).unwrap_or(Value::Null);
+                    (serde_json::from_value(v["ages"].clone()).unwrap_or_default(), v["up_ms"].as_i64().unwrap_or(0))
+                });
+                // A node never heard from is silent only if `Beats` has
+                // been listening longer than the threshold (it forgets its
+                // beats when it fails over, say with the node that died).
+                match ages.get(node) {
+                    Some(a) => *a > r.dead_ms,
+                    None => *up > r.dead_ms,
+                }
+            };
             if kind == "claim" && age > r.silent_ms {
                 lost.push((i, node.clone(), "silent".to_string()));
+            } else if kind == "claim" && age > r.dead_ms && (quiet_here(node) || node_silent(&mut ages)) {
+                lost.push((i, node.clone(), "node-silent".to_string()));
             } else if kind != "claim" && age > r.unclaimed_ms {
                 lost.push((i, String::new(), "unclaimed".to_string()));
             } else {
@@ -275,7 +317,7 @@ impl Actor for Job {
         .expect("events schema");
         storage::sql(
             "CREATE TABLE IF NOT EXISTS progress(i INTEGER NOT NULL, msg TEXT NOT NULL, attempt INTEGER NOT NULL,
-                rows INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (i, msg, attempt))",
+                node TEXT NOT NULL, rows INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (i, msg, attempt))",
             &[],
         )
         .expect("progress schema");
@@ -310,12 +352,16 @@ impl Actor for Job {
                 // A sign of life from a consumer rendering a tile.
                 let p: Progress = serde_json::from_slice(&payload)?;
                 if is_stored(p.i)? {
+                    // Another delivery stored it: this one stops, and that
+                    // is its outcome.
+                    event("aborted", p.i, &p.node, &p.msg, p.attempt, "")?;
+                    broadcast(json!({ "t": "dupe", "i": p.i, "node": p.node, "kind": "aborted" }))?;
                     return Ok(serde_json::to_vec(&json!({ "done": true }))?);
                 }
                 storage::sql(
-                    "INSERT INTO progress(i, msg, attempt, rows, at) VALUES (?, ?, ?, ?, ?)
+                    "INSERT INTO progress(i, msg, attempt, node, rows, at) VALUES (?, ?, ?, ?, ?, ?)
                      ON CONFLICT(i, msg, attempt) DO UPDATE SET rows = excluded.rows, at = excluded.at",
-                    params![p.i as i64, p.msg.as_str(), p.attempt as i64, p.rows as i64, now_ms()],
+                    params![p.i as i64, p.msg.as_str(), p.attempt as i64, p.node.as_str(), p.rows as i64, now_ms()],
                 )?;
                 broadcast(json!({ "t": "progress", "i": p.i, "node": p.node, "rows": p.rows }))?;
                 json!({ "done": false })

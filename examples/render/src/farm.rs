@@ -55,3 +55,56 @@ impl Actor for Farm {
         Response::json(&json!({ "jobs": jobs }))
     }
 }
+
+/// `Beats:main`: when each node last showed it is alive, for the workflows'
+/// watchdogs. Consumers beat about once a second while they render. The
+/// beats are stored, so they survive a failover of this cell (it may die
+/// with the node that was killed, and must still know that node went
+/// quiet). `up_ms` says how long this cell has existed: a node it has never
+/// heard from counts as silent only once that is longer than the threshold.
+///
+/// While this cell fails over, nobody's beats get through, so a live node
+/// would look silent for as long as the outage lasted. Ages are therefore
+/// capped by the time since this instance activated: after a failover, every
+/// node gets a fresh threshold to beat again.
+///
+/// Calls: `beat` node, `ages` -> {ages: {node: ms since its last beat}, up_ms}.
+pub struct Beats {
+    activated: i64,
+}
+
+impl Actor for Beats {
+    fn new(_id: ActorId) -> Self {
+        storage::sql("CREATE TABLE IF NOT EXISTS beats(node TEXT PRIMARY KEY, at INTEGER NOT NULL)", &[]).expect("beats schema");
+        Beats { activated: now_ms() }
+    }
+
+    fn call(&mut self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
+        match method {
+            "beat" => {
+                let node: String = serde_json::from_slice(&payload)?;
+                if storage::get("since")?.is_none() {
+                    storage::put_json("since", &now_ms())?;
+                }
+                storage::sql(
+                    "INSERT INTO beats(node, at) VALUES (?, ?) ON CONFLICT(node) DO UPDATE SET at = excluded.at",
+                    params![node, now_ms()],
+                )?;
+                Ok(b"null".to_vec())
+            }
+            "ages" => {
+                let now = now_ms();
+                let listening = now - self.activated;
+                let mut ages = serde_json::Map::new();
+                for r in storage::sql("SELECT node, at FROM beats", &[])?.rows {
+                    if let (Some(n), Some(at)) = (r[0].as_str(), r[1].as_i64()) {
+                        ages.insert(n.to_string(), json!((now - at).min(listening)));
+                    }
+                }
+                let since = storage::get_json::<i64>("since")?.unwrap_or(now);
+                Ok(serde_json::to_vec(&json!({ "ages": ages, "up_ms": (now - since).min(listening) }))?)
+            }
+            _ => Err(err!("no method {method}")),
+        }
+    }
+}
