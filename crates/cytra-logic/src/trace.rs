@@ -32,6 +32,9 @@ pub struct Prefix {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Acquire,
+    /// An activation continues an unsettled record this incarnation
+    /// acquired earlier (an attempt whose recovery could not finish).
+    Resume,
     Restore,
     Upload,
     ProveOpen,
@@ -61,6 +64,7 @@ impl Action {
     fn name(&self) -> &'static str {
         match self {
             Action::Acquire => "Acquire",
+            Action::Resume => "Resume",
             Action::Restore => "Restore",
             Action::Upload => "Upload",
             Action::ProveOpen => "ProveOpen",

@@ -1159,37 +1159,42 @@ impl cytra::app::env::Host for HostState {
     }
 
     async fn http_fetch(&mut self, req: HttpRequest) -> Result<HttpResponse, String> {
-        self.output_point().await?;
-        let node = self.node()?;
-        let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
-        crate::egress::check(&node, &req.url).await?;
-        let mut rb = node.app_http.request(method, &req.url);
-        for (k, v) in &req.headers {
-            rb = rb.header(k, v);
-        }
-        let resp = rb.body(req.body).send().await.map_err(|e| e.to_string())?;
-        let status = resp.status().as_u16();
-        let headers = resp
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect();
-        // Buffered responses are bounded (stream::fetch streams larger ones).
-        let mut body = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-            let chunk = chunk.map_err(|e| e.to_string())?;
-            if body.len() + chunk.len() > body::MAX_BUFFERED {
-                return Err(format!(
-                    "the response is larger than {} bytes; use stream::fetch for large bodies",
-                    body::MAX_BUFFERED
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(HttpResponse { status, headers, body })
+        self.fetch_buffered(req).await
     }
 
+    async fn http_fetch_with(
+        &mut self,
+        req: HttpRequest,
+        options: cytra::app::env::FetchOptions,
+    ) -> Result<HttpResponse, cytra::app::env::FetchError> {
+        use cytra::app::env::FetchError;
+        // The output point and the egress check come first; the timeout
+        // counts from after them.
+        let rb = self.fetch_prepare(req).await.map_err(FetchError::Failed)?;
+        // Never past the event deadline, which counts from the last
+        // progress: the host would cut the call off there and trap the
+        // event instead of returning an error the guest can act on. The
+        // margin leaves it time to do so.
+        // The same clock as the deadline's enforcement (`with_deadline`):
+        // milliseconds since the last progress.
+        let since = now_ms() - self.progress_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let left_ms = self.event_timeout.as_millis() as i64 - since - FETCH_DEADLINE_MARGIN.as_millis() as i64;
+        if left_ms <= 0 {
+            // Not even the margin is left: refuse before sending anything.
+            return Err(FetchError::Timeout("the event's deadline leaves no time for this request; nothing was sent".into()));
+        }
+        let left = Duration::from_millis(left_ms as u64);
+        let wanted = options.timeout_ms.map(|ms| Duration::from_millis(ms.into()));
+        let timeout = wanted.map_or(left, |t| t.min(left));
+        match tokio::time::timeout(timeout, fetch_exchange(rb)).await {
+            Ok(r) => r.map_err(FetchError::Failed),
+            Err(_) => Err(FetchError::Timeout(format!(
+                "no complete response within {} ms{}",
+                timeout.as_millis(),
+                if wanted.is_some_and(|w| w <= timeout) { "" } else { " (the rest of the event's deadline)" }
+            ))),
+        }
+    }
     async fn now_ms(&mut self) -> i64 {
         now_ms()
     }
@@ -1291,6 +1296,60 @@ impl cytra::app::d1::Host for HostState {
 }
 
 impl HostState {
+    /// Outbound HTTP with a buffered response: `http-fetch` and
+    /// `http-fetch-with`. `timeout` bounds the whole exchange, body included.
+    /// The output point and the egress check of an outbound request, and the
+    /// request ready to send.
+    async fn fetch_prepare(&mut self, req: HttpRequest) -> Result<reqwest::RequestBuilder, String> {
+        self.output_point().await?;
+        let node = self.node()?;
+        let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
+        crate::egress::check(&node, &req.url).await?;
+        let mut rb = node.app_http.request(method, &req.url);
+        for (k, v) in &req.headers {
+            rb = rb.header(k, v);
+        }
+        Ok(rb.body(req.body))
+    }
+
+    /// Outbound HTTP with a buffered response (`http-fetch`).
+    async fn fetch_buffered(&mut self, req: HttpRequest) -> Result<HttpResponse, String> {
+        let rb = self.fetch_prepare(req).await?;
+        fetch_exchange(rb).await
+    }
+}
+
+/// Send a prepared request and buffer its response (bounded; stream::fetch
+/// streams larger ones).
+async fn fetch_exchange(rb: reqwest::RequestBuilder) -> Result<HttpResponse, String> {
+    let resp = rb.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    // Buffered responses are bounded (stream::fetch streams larger ones).
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if body.len() + chunk.len() > body::MAX_BUFFERED {
+            return Err(format!(
+                "the response is larger than {} bytes; use stream::fetch for large bodies",
+                body::MAX_BUFFERED
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(HttpResponse { status, headers, body })
+}
+
+/// What `http-fetch-with` keeps of the event deadline for the guest to act
+/// on a timeout.
+const FETCH_DEADLINE_MARGIN: Duration = Duration::from_millis(500);
+
+impl HostState {
     fn d1(&self, binding: &str, op: types::D1Op) -> impl std::future::Future<Output = Result<Reply, String>> + Send + 'static {
         let db = self.node().and_then(|node| {
             let app = node.app().ok_or("no deployment")?;
@@ -1361,18 +1420,25 @@ impl HostState {
     /// Resolve a workflow instance that must already exist. Checking the
     /// ownership record first keeps unknown ids from creating cells.
     fn existing_instance(&self, binding: &str, id: &str) -> impl std::future::Future<Output = Result<Scope, String>> + Send + 'static {
+        let found = self.find_instance(binding, id);
+        async move { found.await?.ok_or_else(|| "workflow instance not found".into()) }
+    }
+
+    /// The cell of a workflow instance, or None when there is no such
+    /// instance (no ownership record, or not a valid id).
+    fn find_instance(&self, binding: &str, id: &str) -> impl std::future::Future<Output = Result<Option<Scope>, String>> + Send + 'static {
         let resolved = self.workflow_name(binding);
         let id = id.to_string();
         async move {
             let (node, name) = resolved?;
             if !crate::workflow::valid_id(&id) {
-                return Err("workflow instance not found".into());
+                return Ok(None);
             }
             let scope = Scope::Workflow { name, id };
             let key = format!("cells/{}/own.json", scope.key());
             match node.bucket.get(&key).await {
-                Ok(Some(_)) => Ok(scope),
-                Ok(None) => Err("workflow instance not found".into()),
+                Ok(Some(_)) => Ok(Some(scope)),
+                Ok(None) => Ok(None),
                 Err(e) => Err(format!("{e:#}")),
             }
         }
@@ -1457,18 +1523,27 @@ impl cytra::app::workflows::Host for HostState {
     }
 
     async fn status(&mut self, binding: String, id: String) -> Result<InstanceInfo, String> {
+        self.status_of(binding, id).await?.ok_or_else(|| "workflow instance not found".into())
+    }
+
+    async fn status_of(&mut self, binding: String, id: String) -> Result<Option<InstanceInfo>, String> {
         self.output_point().await?;
-        let scope = self.existing_instance(&binding, &id).await?;
-        match self.service(scope, Event::Workflow { op: types::WorkflowOp::Status }).await? {
-            Reply::Bytes { data } => {
+        let Some(scope) = self.find_instance(&binding, &id).await? else { return Ok(None) };
+        // The cell answers an absent instance with workflow::NOT_FOUND (the
+        // wire shape older nodes also use and expect); only that exact error
+        // is absence, any other is a failure to find out.
+        match self.service(scope, Event::Workflow { op: types::WorkflowOp::Status }).await {
+            Ok(Reply::Bytes { data }) => {
                 let info: crate::workflow::Info = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-                Ok(InstanceInfo {
+                Ok(Some(InstanceInfo {
                     status: instance_status(&info.status),
                     output: info.output.map(|v| serde_json::to_vec(&v).unwrap_or_default()),
                     error: info.error,
-                })
+                }))
             }
-            other => Err(format!("unexpected reply {other:?}")),
+            Err(e) if e == crate::workflow::NOT_FOUND => Ok(None),
+            Err(e) => Err(e),
+            Ok(other) => Err(format!("unexpected reply {other:?}")),
         }
     }
 

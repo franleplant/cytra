@@ -23,8 +23,11 @@ pub enum Acquire {
 
 /// Decide the acquire step.
 ///
-/// Every activation advances the epoch, so an epoch never has two writers
-/// (the CAS makes the advance exclusive). The new record carries every
+/// Every acquire advances the epoch, so an epoch never has two writers (the
+/// CAS makes the advance exclusive). An activation does not acquire when the
+/// record is already its own and unsettled (an earlier attempt of the same
+/// incarnation acquired it): [`crate::protocol::activate`] resumes it
+/// instead (`Resume`), since nothing is written in an unsettled epoch. The new record carries every
 /// recovery the previous record still owed, plus the previous epoch itself
 /// when it named followers: until those fragments are in the bucket, a later
 /// takeover must still find them (the recovery gate). Followers for the new
@@ -134,7 +137,9 @@ mod tests {
     }
 
     #[test]
-    fn own_record_is_always_reacquired_with_a_new_epoch() {
+    fn acquiring_an_own_record_still_advances_the_epoch() {
+        // acquire() always advances; resuming an unsettled own record is
+        // activate()'s decision, before it asks.
         let cur = Own {
             node: "a".into(),
             session: "a-s".into(),

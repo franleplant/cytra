@@ -13,6 +13,7 @@ pub mod assets;
 pub mod body;
 pub mod bucket;
 pub mod cell;
+pub mod cells;
 pub mod config;
 pub mod d1;
 pub mod deploy;

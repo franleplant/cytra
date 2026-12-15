@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orbit Hall drop</title>
+<style>
+  :root {
+    --bg: #07050f; --panel: #130f24; --line: #2a2345; --text: #f6f2ff; --soft: #aca3c8; --dim: #6f6790;
+    --a: #5b8cff; --b: #2fe0a0; --c: #ff7ac6;
+    --amber: #ffb020; --bad: #ff4d6d; --good: #2fe0a0; --pink: #ff2bd6; --violet: #6c3cff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 15px/1.35 ui-sans-serif, system-ui, -apple-system, sans-serif; overflow: hidden; }
+  body { transition: box-shadow .15s; }
+  body.hit { box-shadow: inset 0 0 0 5px var(--bad); }
+  .wrap { display: grid; grid-template-columns: 640px 1fr; gap: 18px; padding: 12px 16px 10px; height: 100%; }
+  .stage { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+  header { display: flex; align-items: baseline; gap: 10px; }
+  header h1 { margin: 0; font-size: 22px; letter-spacing: -0.5px; background: linear-gradient(90deg, #b48cff, var(--pink)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  header .sub { color: var(--soft); font-size: 14px; }
+  .caption { font-size: 18px; font-weight: 650; min-height: 46px; line-height: 1.25; }
+  .art { position: relative; width: 620px; height: 620px; border-radius: 14px; background: radial-gradient(circle at 50% 40%, #1a1233 0%, #0b0817 60%, #07050f 100%); box-shadow: 0 0 0 1px var(--line); transition: box-shadow .4s; }
+  .art.ok { box-shadow: 0 0 0 3px var(--good), 0 0 90px rgba(47,224,160,.3); }
+  .art canvas { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 14px; }
+  .disclose { color: var(--dim); font-size: 12px; }
+  aside { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .card { background: var(--panel); border-radius: 12px; padding: 10px 14px; }
+  .nodes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .node { background: var(--panel); border-radius: 12px; padding: 9px 12px; display: flex; align-items: center; gap: 10px; border: 2px solid transparent; }
+  .node .sw { width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; font-weight: 800; font-size: 18px; color: var(--bg); }
+  .node .meta { color: var(--soft); font-size: 13px; }
+  .node .owned { margin-left: auto; font-size: 26px; font-weight: 800; font-variant-numeric: tabular-nums; text-align: right; line-height: 1; }
+  .node .owned small { display: block; font-size: 11px; font-weight: 600; color: var(--soft); }
+  .node.down { background: #2a0a18; border-color: var(--bad); box-shadow: 0 0 24px rgba(255,77,109,.45); }
+  .node.down .meta { color: var(--bad); font-size: 14px; font-weight: 800; }
+  .node.fresh { animation: hit .5s 3; }
+  @keyframes hit { 50% { transform: scale(1.04); } }
+  .hero { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .hero .v { font-size: 40px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; }
+  .hero .k { color: var(--soft); font-size: 14px; margin-top: 4px; }
+  .bar { height: 8px; border-radius: 99px; background: var(--line); overflow: hidden; margin-top: 8px; display: flex; }
+  .bar i { display: block; height: 100%; transition: width .4s; }
+  .minis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .mini .v { font-size: 26px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.05; }
+  .mini .k { color: var(--soft); font-size: 13px; }
+  .amber { color: var(--amber); }
+  .clock.run .v { color: var(--bad); }
+  .clock.done .v { color: var(--good); }
+  .human { border: 2px solid var(--pink); display: none; }
+  .human.on { display: block; }
+  .human .who { font-weight: 800; font-size: 16px; }
+  .human .st { color: var(--soft); font-size: 14px; margin-top: 2px; }
+  .human .st b { color: var(--text); }
+  .low { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; overflow: hidden; }
+  .low h3 { margin: 0; font-size: 13px; color: var(--soft); font-weight: 600; }
+  .log { display: flex; flex-direction: column; gap: 4px; font-size: 13.5px; }
+  .log div { color: var(--soft); }
+  .log .bad { color: var(--bad); font-weight: 700; }
+  .log .good { color: var(--good); font-weight: 700; }
+  .log .move, .log .human { color: var(--text); }
+  .log time { color: var(--dim); margin-right: 6px; font-variant-numeric: tabular-nums; }
+  .check { display: flex; flex-direction: column; gap: 4px; font-size: 15px; line-height: 1.2; }
+  .check div { display: flex; gap: 10px; align-items: baseline; opacity: 0; transform: translateX(-6px); transition: opacity .3s, transform .3s; }
+  .check div.in { opacity: 1; transform: none; }
+  .check b { width: 18px; color: var(--good); flex: none; }
+  .check .x b { color: var(--bad); }
+  .check small { color: var(--soft); font-size: 12px; }
+  /* ?stage: a layout for recording at 1400x1080. The seat map is the
+     picture; the side column keeps node cards, a few big numbers and one
+     caption. */
+  body.stage { font-size: 18px; }
+  body.stage .wrap { grid-template-columns: 960px 1fr; gap: 26px; padding: 22px 26px; }
+  body.stage header .sub, body.stage .events { display: none; }
+  body.stage .disclose { font-size: 12px; line-height: 1.3; margin-top: auto; }
+  body.stage header h1 { font-size: 30px; }
+  body.stage .art { width: 960px; height: 960px; }
+  body.stage aside { gap: 14px; }
+  body.stage .caption { font-size: 22px; font-weight: 750; min-height: 108px; line-height: 1.2; flex: none; }
+  body.stage .nodes { grid-template-columns: 1fr; gap: 7px; }
+  body.stage .node { padding: 7px 14px; font-size: 19px; font-weight: 700; }
+  body.stage .node .sw { width: 38px; height: 38px; font-size: 22px; border-radius: 9px; }
+  body.stage .node .meta { font-size: 15px; }
+  body.stage .node.down .meta { font-size: 19px; }
+  body.stage .node .owned { font-size: 32px; }
+  body.stage .hero { grid-template-columns: 1fr; gap: 12px; }
+  body.stage .card { padding: 12px 16px; }
+  body.stage .hero .v { font-size: 60px; }
+  body.stage .hero .k { font-size: 16px; }
+  body.stage .mini .v { font-size: 32px; }
+  body.stage .mini .k { font-size: 14px; }
+  body.stage .human .who { font-size: 20px; }
+  body.stage .human .st { font-size: 15px; line-height: 1.3; }
+  body.stage .low h3 { font-size: 17px; }
+  body.stage .check { font-size: 19px; gap: 7px; }
+  body.stage .check small, body.stage .check br { display: none; }
+  /* Once verified, the checklist takes the room of the live numbers. */
+  body.stage.verified .minis, body.stage.verified #clock, body.stage.verified .human { display: none; }
+  body.stage.verified .caption { min-height: 0; }
+  body.stage.verified .low { flex: none; }
+  body.stage.verified .hero { grid-template-columns: 1fr 1fr; }
+  body.stage.verified .hero .v { font-size: 40px; }
+  body.stage.verified .check { font-size: 17px; gap: 5px; }
+  body.stage.verified .low h3 { font-size: 15px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="stage">
+    <header>
+      <h1>Orbit Hall · ticket drop</h1>
+      <span class="sub">12 sections · each one a cell, owned by one node at a time</span>
+    </header>
+    <div class="caption" id="caption"></div>
+    <div class="art" id="art"><canvas id="map"></canvas></div>
+    <div class="disclose">3 cytra processes + local S3 on one machine · <span id="leasetxt">3 s leases</span> · real SIGKILL · mock payment provider: declines, 503s, failed charges, charges that land after the client gave up · bots go through a front-door proxy</div>
+  </section>
+  <aside>
+    <div class="nodes" id="nodes"></div>
+    <div class="hero">
+      <div class="card"><div class="v" id="sold">0</div><div class="k" id="soldk">seats sold</div><div class="bar"><i id="barSold" style="background:var(--good)"></i><i id="barHeld" style="background:var(--amber)"></i></div></div>
+      <div class="card"><div class="v" id="rev">$0</div><div class="k" id="revk">revenue</div></div>
+    </div>
+    <div class="card minis">
+      <div class="mini"><div class="v amber" id="held">0</div><div class="k">seats held</div></div>
+      <div class="mini"><div class="v" id="retries">0</div><div class="k" id="retriesk">repeat charges</div></div>
+      <div class="mini"><div class="v" id="refunds">0</div><div class="k" id="refundsk">refunds</div></div>
+    </div>
+    <div class="card clock" id="clock"><div class="mini"><div class="v" id="clockv">–</div><div class="k" id="clockk">no node killed yet</div></div></div>
+    <div class="card human" id="human"><div class="who" id="hwho"></div><div class="st" id="hst"></div></div>
+    <div class="card low" id="low"></div>
+  </aside>
+</div>
+<script type="module">
+import { venueClients, FREE, HELD, SOLD } from "/seatmap-client.js";
+import { layout, drawStage, drawSeat, sectionPath, buyerColor, COLORS } from "/venue.js";
+
+const NODE = { a: "#5b8cff", b: "#2fe0a0", c: "#ff7ac6" };
+const $ = (id) => document.getElementById(id);
+const STAGE = new URLSearchParams(location.search).has("stage");
+if (STAGE) { document.body.classList.add("stage"); document.querySelector("aside").insertBefore($("caption"), $("nodes").nextSibling); document.querySelector("aside").appendChild(document.querySelector(".disclose")); }
+const PX = STAGE ? 960 : 620;
+const DPR = Math.max(1, Math.min(2, devicePixelRatio || 1));
+const canvas = $("map");
+canvas.width = canvas.height = PX * DPR;
+const ctx = canvas.getContext("2d");
+ctx.scale(DPR, DPR);
+const K = PX;
+const isBot = (b) => /^fan\d+$/.test(b ?? "");
+const money = (n) => `$${Math.round(n).toLocaleString()}`;
+
+let state = await (await fetch("/state")).json();
+const venue = await (await fetch("/venue")).json();
+const geo = layout(venue);
+geo.seatR = 0.0064;
+
+// The screen is a client too: every section, through the front door.
+const clients = venueClients(venue, [state.door]);
+const fx = [];   // seat effects: { si, seat, kind, at }
+// Sold seats are coloured by the node that owned their section when this
+// screen saw the sale (polled every 0.3 s; seats sold before the screen
+// opened are grey).
+const soldBy = clients.map((c) => new Array(c.n).fill(null));
+clients.forEach((c, si) => {
+  c.addEventListener("change", (e) => {
+    const owner = state.sections[c.section]?.owner ?? null;
+    for (const [seat, st] of e.detail.seats) if (st === SOLD && !soldBy[si][seat]) soldBy[si][seat] = e.detail.snap ? "?" : owner;
+    if (e.detail.snap) return;
+    const now = performance.now();
+    for (const [seat, st, , , was] of e.detail.seats) {
+      const kind = st === HELD ? "held" : st === SOLD ? "sold" : was === HELD ? "released" : null;
+      if (kind) fx.push({ si, seat, kind, at: now });
+    }
+    if (fx.length > 2000) fx.splice(0, fx.length - 2000);
+  });
+  c.connect();
+});
+
+const down = (t) => t?.owner && !state.nodes[t.owner]?.up;
+const rad = (d) => (d * Math.PI) / 180;
+
+function badge(x, y, r, color, text, dead) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = dead ? "#ff4d6d" : color;
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "rgba(7,5,15,.9)";
+  ctx.stroke();
+  ctx.fillStyle = "#07050f";
+  ctx.font = `800 ${Math.round(r * 1.25)}px ui-sans-serif, system-ui`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, x, y + 0.5);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+}
+
+function frame(now) {
+  ctx.clearRect(0, 0, PX, PX);
+  drawStage(ctx, K, "THE VELVET SATELLITES");
+  const pulse = 0.82 + 0.18 * Math.sin(now / 170);
+  geo.sections.forEach((s, si) => {
+    const t = state.sections[s.id] ?? {};
+    const col = NODE[t.owner] ?? "#555";
+    const dead = down(t);
+    // The section, tinted by its owner.
+    sectionPath(ctx, s, K);
+    ctx.fillStyle = dead ? "rgba(60,10,25,.55)" : col + "14";
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = dead ? "rgba(255,77,109,.8)" : col + "66";
+    ctx.stroke();
+    if (dead) {
+      // The owner is dead: the section waits for a new one.
+      ctx.save();
+      sectionPath(ctx, s, K);
+      ctx.clip();
+      ctx.strokeStyle = "rgba(255,77,109,.55)";
+      ctx.lineWidth = 3;
+      const off = (now / 30) % 18;
+      for (let k = -PX; k < PX * 2; k += 18) { ctx.beginPath(); ctx.moveTo(k + off, 0); ctx.lineTo(k + off - PX, PX); ctx.stroke(); }
+      ctx.restore();
+    }
+    // A section that just changed owner: wash it in the new owner's colour.
+    const age = t.move && !t.move.rebalance ? state.now - t.move.at + (performance.now() - fetchedAt) : Infinity;
+    if (age < 3000) {
+      const a = 1 - age / 3000;
+      sectionPath(ctx, s, K);
+      ctx.fillStyle = NODE[t.move.to] + Math.round(a * 0x70).toString(16).padStart(2, "0");
+      ctx.fill();
+    }
+    // Seats.
+    const c = clients[si];
+    s.seats.forEach((p, i) => {
+      const human = c.by[i] && !isBot(c.by[i]);
+      if (human) {
+        // A person's seat: larger, with a glow.
+        ctx.save();
+        ctx.shadowColor = "#ff2bd6";
+        ctx.shadowBlur = 18;
+        drawSeat(ctx, p, K, geo.seatR * 1.45, c.st[i], c.by[i], { mine: true, pulse: 1 });
+        ctx.restore();
+      } else {
+        drawSeat(ctx, p, K, geo.seatR, c.st[i], c.by[i], { pulse: c.st[i] === HELD ? pulse : 1, color: NODE[soldBy[si][i]] ?? "#8a84b8" });
+      }
+    });
+    // Owner badge and name.
+    const lx = s.label.x * K, ly = s.label.y * K;
+    ctx.font = `700 ${Math.round(K * 0.016)}px ui-sans-serif, system-ui`;
+    ctx.fillStyle = dead ? "#ff8098" : "#b8afd6";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const name = s.ring === 0 ? s.name.toUpperCase() : s.name;
+    const w = ctx.measureText(name).width;
+    ctx.fillText(name, lx + K * 0.012, ly);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    badge(lx - w / 2 - K * 0.004, ly, K * 0.011, col, t.owner ?? "·", dead);
+    if (age < 3000) {
+      const a = 1 - age / 3000;
+      ctx.font = `800 ${Math.round(K * 0.026)}px ui-sans-serif, system-ui`;
+      ctx.textAlign = "center";
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = `rgba(7,5,15,${a})`;
+      ctx.fillStyle = `rgba(255,255,255,${a})`;
+      const ty = ly + (s.ring === 1 ? -K * 0.04 : K * 0.04);
+      ctx.strokeText(`${t.move.from} → ${t.move.to}`, lx, ty);
+      ctx.fillText(`${t.move.from} → ${t.move.to}`, lx, ty);
+      ctx.textAlign = "left";
+    }
+  });
+  // Seat effects: a ring that grows and fades.
+  for (let i = fx.length - 1; i >= 0; i--) {
+    const f = fx[i], age = now - f.at, life = f.kind === "released" ? 1400 : 900;
+    if (age > life) { fx.splice(i, 1); continue; }
+    const p = geo.sections[f.si].seats[f.seat], a = 1 - age / life;
+    ctx.beginPath();
+    ctx.arc(p.x * K, p.y * K, geo.seatR * K * (1 + (age / life) * (f.kind === "released" ? 2.6 : 1.8)), 0, Math.PI * 2);
+    ctx.lineWidth = f.kind === "released" ? 3 : 2;
+    ctx.strokeStyle = f.kind === "released" ? `rgba(255,77,109,${a})` : f.kind === "held" ? `rgba(255,176,32,${a})` : `rgba(255,255,255,${a})`;
+    ctx.stroke();
+  }
+  // The person's seats get a name tag.
+  const h = state.human;
+  if (h && h.seats?.length) {
+    const si = geo.sections.findIndex((s) => s.id === h.section);
+    const p = geo.sections[si]?.seats[h.seats[0]];
+    if (p && clients[si]?.by[h.seats[0]] === h.buyer) {
+      const x = p.x * K, y = p.y * K - geo.seatR * K * 2.2;
+      ctx.font = `800 ${Math.round(K * 0.02)}px ui-sans-serif, system-ui`;
+      const w = ctx.measureText(h.buyer).width + 16;
+      ctx.fillStyle = "#ff2bd6";
+      ctx.beginPath();
+      ctx.roundRect(x - w / 2, y - K * 0.032, w, K * 0.028, 6);
+      ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.textAlign = "center";
+      ctx.fillText(h.buyer, x, y - K * 0.011);
+      ctx.textAlign = "left";
+    }
+  }
+  // A kill: flash the map and stamp the command over it.
+  const f = state.failover, since = f ? state.now - f.at + (performance.now() - fetchedAt) : Infinity;
+  if (since < 1800) {
+    const a = 1 - since / 1800;
+    ctx.fillStyle = `rgba(255,30,70,${0.35 * a})`;
+    ctx.fillRect(0, 0, PX, PX);
+    ctx.font = `900 ${Math.round(K * 0.07)}px ui-sans-serif, system-ui`;
+    ctx.textAlign = "center";
+    ctx.lineWidth = K * 0.009;
+    ctx.strokeStyle = `rgba(7,5,15,${a})`;
+    ctx.fillStyle = `rgba(255,255,255,${a})`;
+    ctx.strokeText(`kill -9 node ${f.node}`, PX / 2, PX * 0.105);
+    ctx.fillText(`kill -9 node ${f.node}`, PX / 2, PX * 0.105);
+    ctx.textAlign = "left";
+  }
+  // Legend.
+  const ly = PX - K * 0.03;
+  let lx = K * 0.03;
+  ctx.font = `600 ${Math.round(K * 0.015)}px ui-sans-serif, system-ui`;
+  for (const [label, color] of [["available", COLORS.free], ["held", COLORS.held], ["sold: colour of the owner node", NODE.a], ["sold while this screen reconnected", "#8a84b8"], ["released", COLORS.released]]) {
+    ctx.beginPath();
+    ctx.arc(lx + 6, ly - 5, 6, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.fillStyle = "#aca3c8";
+    ctx.fillText(label, lx + 18, ly);
+    lx += ctx.measureText(label).width + 40;
+  }
+  requestAnimationFrame(frame);
+}
+let fetchedAt = performance.now();
+requestAnimationFrame(frame);
+
+let lastKilled = new Set(), shown = 0;
+
+function caption() {
+  const f = state.failover, v = state.verify, s = state.stats, sale = state.sale, m = state.midCharge;
+  const left = state.total - state.spare;
+  if (v?.running) return "Doors closed: no new orders. Every saga finishes, then every seat, ticket, charge and view is checked.";
+  if (v) return v.ok ? "Verified." : "Verification failed.";
+  if (m && Date.now() - m.at < 9000 && !m.repeat) return `${m.buyer}'s card was charged, and node ${m.node}, which sent the charge, was killed before the answer came back.`;
+  if (m?.repeat && Date.now() - m.repeat.at < 12000) return `Node ${m.repeat.from} replayed ${m.buyer}'s checkout and sent the charge again with the same key: same charge, ${m.charge_id}. Charged once.`;
+  if (f && !f.done) return `kill -9 node ${f.node}: ${f.sections.length} sections and ${f.sagas ?? "their"} running checkouts lose their owner. Their buyers wait.`;
+  if (f?.done && Date.now() - f.done < 7000) return `${((f.done - f.at) / 1000).toFixed(1)} s later (${state.config.lease / 1000} s lease + takeover), live nodes own them. Sagas resume from their last durable step.`;
+  if (!sale.open) return `${state.total} seats in 12 sections, each a cell owned by one of 3 nodes. ${state.buyers.total.toLocaleString()} buyers wait for the doors.`;
+  if (sale.soldOutAt) return `Sold out: ${s.sold} seats, ${money(s.revenue)}.`;
+  if (sale.closed) return "Doors closed: no new orders. The sagas in flight finish.";
+  const t = (Date.now() - sale.at) / 1000;
+  if (t < 10) return `Doors open: ${state.buyers.total.toLocaleString()} buyers rush ${left} seats. Each hold is a write to its section's cell.`;
+  return "Held seats (amber) wait for payment. A declined card, a failed payment or an expired hold releases them (red) back on sale.";
+}
+
+function render() {
+  const owned = {};
+  for (const t of Object.values(state.sections)) if (t.owner) owned[t.owner] = (owned[t.owner] ?? 0) + 1;
+  const killedNow = new Set(Object.entries(state.nodes).filter(([, n]) => n.killed).map(([id]) => id));
+  const fresh = [...killedNow].filter((id) => !lastKilled.has(id));
+  if (fresh.length) { document.body.classList.add("hit"); setTimeout(() => document.body.classList.remove("hit"), 600); }
+  lastKilled = killedNow;
+  $("nodes").innerHTML = Object.entries(state.nodes).map(([id, n]) => `
+    <div class="node ${n.up ? "" : "down"} ${fresh.includes(id) ? "fresh" : ""}">
+      <div class="sw" style="background:${NODE[id]}">${id}</div>
+      <div><div>node ${id}</div><div class="meta">${n.up ? (n.fenced ? `up · fenced ${n.fenced}× (lease lapsed), restarted` : n.started ? "restarted" : "up") : n.killed ? "KILLED" : n.started ? "starting…" : "down (lease lapsed)"}</div></div>
+      <div class="owned">${owned[id] ?? 0}<small>sections</small></div>
+    </div>`).join("");
+
+  const s = state.stats, p = state.provider ?? {}, left = state.total;
+  $("sold").textContent = s.sold.toLocaleString();
+  $("soldk").textContent = state.verify && !state.verify.running ? `of ${left} · ${state.spare} kept for people` : `of ${left} seats sold · ${state.spare} front-row seats kept for people`;
+  $("barSold").style.width = `${(100 * s.sold) / left}%`;
+  $("barHeld").style.width = `${(100 * s.held) / left}%`;
+  $("rev").textContent = money(s.revenue);
+  $("revk").textContent = "revenue, from the sections";
+  $("held").textContent = s.held;
+  $("retries").textContent = (p.repeats ?? 0).toLocaleString();
+  $("retriesk").textContent = "repeat charges, answered with the first";
+  $("refunds").textContent = (p.refunds ?? 0).toLocaleString();
+  $("refundsk").textContent = p.refundedAmount ? `refunds · ${money(p.refundedAmount)}` : "refunds";
+
+  const f = state.failover;
+  if (!f) { $("clock").className = "card clock"; }
+  else if (!f.done) {
+    $("clock").className = "card clock run";
+    $("clockv").textContent = `${((Date.now() - f.at) / 1000).toFixed(1)} s`;
+    $("clockk").textContent = `${f.sections.length} sections of node ${f.node} without an owner`;
+  } else {
+    $("clock").className = "card clock done";
+    const log = state.failoverLog ?? [];
+    $("clockv").textContent = log.map((x) => `≈${x.s.toFixed(1)} s`).join(" · ");
+    $("clockk").textContent = log.map((x) => `${x.sections} sections of ${x.node}`).join(" · ") + " re-homed";
+  }
+
+  const h = state.human, m = state.midCharge;
+  $("human").className = `card human ${h ? "on" : ""}`;
+  if (h) {
+    const res = h.output?.result;
+    const charges = h.log ?? [];
+    const trail = m && m.key === h.key
+      ? `charge ${m.charge_id} from node ${m.node} · kill -9 ${m.node}${m.repeat ? ` · repeat from node ${m.repeat.from} → ${m.repeat.charge_id}${m.repeat.charge_id === m.charge_id ? " (same)" : ""}` : " · waiting for a repeat"}`
+      : charges.length ? `${charges.length} charge request${charges.length === 1 ? "" : "s"}` : "";
+    const step = res === "confirmed" ? `<b>tickets issued</b> · charged once (${h.charge_id})` :
+      res ? `<b>${res}</b>${h.ledgerState === "refunded" ? " · refunded" : ""}` :
+      charges.length ? "<b>charging the card</b>" :
+      h.status === "running" ? "<b>payment sent</b> · the saga is processing it" :
+      h.status === "waiting" || h.seatState === HELD ? "<b>seats held</b> · entering card details" : "<b>holding seats</b>";
+    $("hwho").textContent = `${h.buyer} · ${h.seats.length} seat${h.seats.length === 1 ? "" : "s"} in ${h.section}`;
+    $("hst").innerHTML = step + (trail ? `<br>${trail}` : "");
+  }
+  $("caption").textContent = caption();
+  $("leasetxt").textContent = `${state.config.lease / 1000} s leases`;
+
+  const v = state.verify;
+  $("art").className = `art ${v?.ok ? "ok" : ""}`;
+  document.body.classList.toggle("verified", !!(v && !v.running));
+  if (v && !v.running && v.error) {
+    $("low").style.display = "";
+    $("low").innerHTML = `<h3>Verification could not finish</h3><div class="check"><div class="x in"><b>✗</b><span>${v.error}</span></div></div>`;
+  } else if (v && !v.running) {
+    const n = (x) => (x ?? 0).toLocaleString(), c = v.checks;
+    // Each line: [ok, what passing means, the numbers that failed, detail].
+    // A failing line shows its failing numbers, never the passing wording.
+    const a = v.audit ?? {}, mc = v.midCharge;
+    const items = [
+      [c.neverOversold, `${n(v.sold)} seats sold, none twice`,
+        `oversold: ${n(v.soldTwice)} seats sold twice in the logs, ${n(a.soldTwice)} in the live audit, ${n(v.ticketDup)} seats with two tickets, ${n(v.ticketMismatch)} tickets not matching seats, ${n(v.replay)} logs not replaying, ${n(a.rolledBack)} rollbacks`,
+        `in every section log, the ticket table and the live audit`],
+      [c.chargesAccounted, `${n(v.charges)} charges = ${n(v.chargeToTicket)} paid orders + ${n(v.chargeRefunded)} refunds`,
+        `${n(v.charges)} charges ≠ ${n(v.chargeToTicket)} paid + ${n(v.chargeRefunded)} refunded: ${n(v.chargeUnmatched)} unmatched, ${n(v.refundedButSold)} refunded but sold, ${n(v.soldUnpaid)} sold unpaid, ${n(v.amountMismatch)} amounts off, ${n(a.unpaid)} unpaid in the audit`,
+        `every charge in the provider's ledger; ${n(v.tickets)} tickets = the sold seats`],
+      [c.noDoubleCharge, `0 double charges; ${n(v.repeats)} repeat charge requests got the first charge`,
+        `double charges: ${n(v.seatPaidTwice)} seats paid twice, ${n(v.botPaidTwice)} bots charged for two orders`, `one idempotency key per order`],
+      [c.noHoldLeaked, `0 holds leaked: ${n(v.orderStates?.sold)} sold, ${n(v.orderStates?.released)} released`,
+        `holds leaked: ${n(v.held)} seats and ${n(v.heldOrders)} orders still held`, ""],
+      [c.sagasFinished, `${n(v.sagas - v.sagaMissing)} sagas finished, each matching its order${v.sagaMissing ? ` (+${v.sagaMissing} holds with no saga, released)` : ""}`,
+        `sagas: ${n(v.unfinished)} unfinished, ${n(v.resultMismatch)} results not matching their order, ${n(v.sagaMissingBad)} missing sagas with seats held or money taken`,
+        Object.entries(v.results ?? {}).map(([k, x]) => `${x} ${k}`).join(" · ")],
+      [c.viewsAgree, `${v.views} seat-map views and ${n(v.buyersHolding)} buyers with tickets agree with storage`,
+        `views: ${n(v.divergent)} differ from storage, ${n(v.stuck)} never caught up, ${n(v.violations)} protocol violations, ${n(v.buyerMismatch)} buyers told other seats`, ""],
+      [c.revenue, `revenue ${money(v.dashboardRevenue)} = ledger net of refunds`,
+        `revenue: dashboard ${money(v.dashboardRevenue)}, storage ${money(v.storageRevenue)}, tickets ${money(v.ticketRevenue)}, ledger net ${money(v.net)}`,
+        `${money(v.gross)} charged − ${money(v.refundedAmount)} refunded`],
+    ];
+    if (mc) items.push([c.midCharge,
+      `${mc.node} killed mid-charge; ${mc.repeatFrom} repeated it: same charge`,
+      !mc.fired ? "armed, but no charge from a person arrived: nothing was killed" :
+        !mc.killed ? `the charge ${mc.charge} arrived, but its node was not found: nothing was killed` :
+        !mc.repeatFrom ? `${mc.node} killed mid-charge; no repeat from another node arrived` :
+        `${mc.node} killed mid-charge; ${mc.repeatFrom} repeated it and got ${mc.repeatCharge}, not ${mc.charge}`,
+      mc.key ?? ""]);
+    if (v.humanView || state.human) items.push([c.humanView,
+      `${state.human?.buyer ?? "the person"}'s page: ${v.humanView?.equal}/${v.humanView?.sections} sections match storage`,
+      v.humanView ? `${state.human?.buyer ?? "the person"}'s page: ${v.humanView.equal}/${v.humanView.sections} sections match storage, ${v.humanView.violations} violations` : "the person's page did not report its view after the sale settled",
+      "the browser reports its own view"]);
+    if (v.timeouts?.length) items.push([false, "", `timed out: ${v.timeouts.join(", ")}`, ""]);
+    const head = `<h3>${v.ok ? "Verified" : "Verification failed"} after ${v.kills} kill${v.kills === 1 ? "" : "s"}${v.fences?.length ? ` and ${v.fences.length} unprompted exit${v.fences.length === 1 ? "" : "s"}` : ""}: ${v.failovers} section failovers</h3>`;
+    if (shown === 0) shown = performance.now();
+    $("low").style.display = "";
+    $("low").innerHTML = head + `<div class="check">` + items.map(([ok, pass, fail, sub], i) =>
+      `<div class="${ok ? "" : "x"} ${performance.now() - shown > i * 400 ? "in" : ""}"><b>${ok ? "✓" : "✗"}</b><span>${ok ? pass : fail}<br><small>${sub}</small></span></div>`).join("") + `</div>`;
+
+  } else if (STAGE) {
+    shown = 0;
+    $("low").style.display = "none";
+  } else {
+    shown = 0;
+    $("low").style.display = "";
+    const o = state.orders, a = state.audit;
+    $("low").innerHTML = `<h3>orders</h3><div class="log"><div>${o.started} started · ${o.inflight} in flight · ${o.confirmed} confirmed · ${o.declined} declined · ${o.expired} expired · ${o.failed} payment failed · ${o.abandoned} abandoned · ${o.taken.toLocaleString()} lost the race</div>
+      <div>audit: ${a?.seats ?? 0} sold seats, ${a?.soldTwice ?? 0} sold twice, ${a?.unpaid ?? 0} unpaid, ${a?.rolledBack ?? 0} rolled back</div>
+      <div>provider: ${p.requests ?? 0} charge requests, ${p.slowCharged ?? 0} charged after the client gave up, ${p.inUse ?? 0} answered 409 in use, ${p.errors ?? 0} 503s, ${p.failures ?? 0} processing failures, ${p.declines ?? 0} declines, ${p.repeats ?? 0} repeats; ${p.refundErrors ?? 0} refund 503s</div></div>
+      <h3 class="events" style="margin-top:6px">events</h3><div class="log events">` +
+      state.events.slice(-9).map((e) => `<div class="${e.kind}"><time>+${Math.round((e.at - state.started) / 1000)} s</time>${e.text}</div>`).join("") + `</div>`;
+  }
+}
+
+async function tick() {
+  try { state = await (await fetch("/state")).json(); fetchedAt = performance.now(); render(); } catch {}
+  setTimeout(tick, 300);
+}
+tick();
+</script>
+</body>
+</html>

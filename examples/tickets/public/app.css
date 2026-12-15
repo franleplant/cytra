@@ -1,0 +1,57 @@
+:root {
+  --bg: #080612; --panel: #130f24; --line: #2a2345; --text: #f6f2ff; --soft: #aca3c8; --dim: #6f6790;
+  --amber: #ffb020; --pink: #ff2bd6; --violet: #6c3cff; --good: #2fe0a0; --bad: #ff4d6d;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 15px/1.4 ui-sans-serif, system-ui, -apple-system, sans-serif; }
+.app { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; height: 100dvh; padding: 16px 20px; }
+.map { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 8px; min-height: 0; }
+header { display: flex; align-items: flex-start; gap: 12px; }
+h1 { margin: 0; font-size: 26px; letter-spacing: -0.5px; background: linear-gradient(90deg, #b48cff, var(--pink)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.sub { color: var(--soft); font-size: 14px; }
+#who { color: var(--text); font-weight: 650; }
+.status { margin-left: auto; color: var(--soft); font-size: 13px; padding-top: 6px; }
+.status.live { color: var(--good); }
+.status.wait { color: var(--amber); font-weight: 700; }
+.board { position: relative; min-height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+#seats { width: auto; height: auto; max-width: 100%; max-height: 100%; aspect-ratio: 1; cursor: pointer; flex: none; }
+.legend { display: flex; gap: 18px; justify-content: center; color: var(--soft); font-size: 13px; }
+.legend i { display: inline-block; width: 11px; height: 11px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
+.legend .free { background: #2a3352; }
+.legend .held { background: var(--amber); }
+.legend .sold { background: linear-gradient(90deg, hsl(160 72% 60%), hsl(230 72% 64%), hsl(290 72% 64%)); }
+.legend .mine { background: #fff; box-shadow: 0 0 0 2px var(--pink); }
+aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; overflow: auto; }
+.card { background: var(--panel); border-radius: 14px; padding: 16px 18px; }
+.card h2 { margin: 0 0 8px; font-size: 17px; }
+.hint { color: var(--soft); margin: 0 0 10px; font-size: 14px; }
+.picked { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.picked li { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.picked li span:last-child { color: var(--soft); }
+button { width: 100%; padding: 12px; border: 0; border-radius: 10px; font: inherit; font-weight: 750; font-size: 16px; color: #fff; cursor: pointer;
+  background: linear-gradient(90deg, var(--violet), var(--pink)); }
+#pay { margin-top: 12px; }
+button:disabled { background: var(--line); color: var(--dim); cursor: default; }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.steps li { display: grid; grid-template-columns: 26px 1fr; gap: 10px; align-items: start; color: var(--dim); }
+.steps li b { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: var(--line); color: var(--dim); font-size: 13px; }
+.steps li.now { color: var(--text); }
+.steps li.now b { background: var(--amber); color: var(--bg); animation: pulse 1s infinite; }
+.steps li.done { color: var(--text); }
+.steps li.done b { background: var(--good); color: var(--bg); }
+.steps li.fail { color: var(--bad); }
+.steps li.fail b { background: var(--bad); color: var(--bg); }
+.steps small { display: block; color: var(--soft); font-size: 12.5px; }
+@keyframes pulse { 50% { opacity: .55; } }
+.note { margin: 12px 0 0; color: var(--soft); font-size: 13.5px; }
+.note.good { color: var(--good); font-weight: 650; }
+.note.bad { color: var(--bad); font-weight: 650; }
+.ticket { border: 1px dashed #4a3f75; border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; display: grid; grid-template-columns: 1fr auto; gap: 2px 10px;
+  background: linear-gradient(135deg, rgba(108,60,255,.18), rgba(255,43,214,.12)); }
+.ticket b { font-size: 16px; }
+.ticket span { color: var(--soft); font-size: 12.5px; }
+.ticket .price { text-align: right; font-weight: 750; color: var(--text); font-size: 15px; }
+@media (max-width: 860px) {
+  .app { grid-template-columns: 1fr; height: auto; padding: 12px 16px; }
+  #seats { width: 100%; height: auto; }
+}

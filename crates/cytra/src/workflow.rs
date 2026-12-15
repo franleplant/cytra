@@ -289,6 +289,10 @@ fn backoff_ms(policy: &engine::RetryPolicy, attempt: u32) -> i64 {
     ms.min(86_400_000)
 }
 
+/// The error a workflow cell answers for an absent instance. Part of the
+/// wire protocol between nodes: `status_of` turns exactly this into None.
+pub const NOT_FOUND: &str = "workflow instance not found";
+
 fn error(message: impl Into<String>) -> Reply {
     Reply::Error { message: message.into() }
 }
@@ -325,9 +329,12 @@ pub async fn event(
             })?;
             Reply::Unit
         }
+        // A cell holding no instance (a create that never committed) answers
+        // the NOT_FOUND error, the wire shape every node version expects;
+        // callers that need absence as a value match it exactly.
         WorkflowOp::Status => match info(conn)? {
             Some(i) => Reply::Bytes { data: serde_json::to_vec(&i)? },
-            None => error("workflow instance not found"),
+            None => error(NOT_FOUND),
         },
         WorkflowOp::Pause => {
             let Some(inst) = current else { return Ok(error("workflow instance not found")) };

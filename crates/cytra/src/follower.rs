@@ -24,9 +24,13 @@ pub struct FollowerStore {
     // parallel. (A single lock made every cell on a node wait behind each
     // other's fsyncs.)
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    fs: Arc<dyn Fs>,
     flusher: Flusher,
     /// Cells whose directory entry this process has made durable.
     ready: Mutex<std::collections::HashSet<String>>,
+    /// Fault injection for tests: while set, every write fails as on a full
+    /// disk.
+    fail_writes: std::sync::atomic::AtomicBool,
 }
 
 /// `POST /peer/frame`: hold one frame.
@@ -76,6 +80,107 @@ pub struct ForgetReq {
     pub through: Txid,
 }
 
+/// The follower's file operations, behind a trait so a test can record the
+/// sequence of operations an answer depends on and replay every crash
+/// prefix of it (see the tests). Reads go to the file system directly.
+pub(crate) trait Fs: Send + Sync {
+    /// Create (or truncate) a file and write `bytes`; nothing synced.
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()>;
+    /// Hand a file's (or directory's) data to the device, ordered before
+    /// anything written after it. On macOS `F_BARRIERFSYNC`, or
+    /// `F_FULLFSYNC` where barriers are unsupported (logged, counted in
+    /// [`barrier_fallbacks`]). Elsewhere `fsync`, which is already stable.
+    fn barrier(&self, path: &Path) -> std::io::Result<()>;
+    /// Hand a file's or directory's data to the device. On Linux that is
+    /// stable; on macOS it may sit in the drive's cache, unordered, until
+    /// [`Fs::flush`].
+    fn fsync(&self, path: &Path) -> std::io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()>;
+    fn remove_file(&self, path: &Path) -> std::io::Result<()>;
+    /// Empty the drive's cache to stable storage (macOS `F_FULLFSYNC`):
+    /// everything handed to the device before it is stable after it.
+    fn flush(&self) -> std::io::Result<()>;
+}
+
+/// The real file system.
+struct RealFs {
+    /// The data directory, held open so a flush needs no new descriptor.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    root: std::fs::File,
+}
+
+static BARRIER_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many barriers this process had to replace with a full device flush
+/// (the file system does not support `F_BARRIERFSYNC`; the first one is
+/// logged). Each costs a whole-drive cache flush, so a non-zero count
+/// explains slow fleet acknowledgements.
+pub fn barrier_fallbacks() -> u64 {
+    BARRIER_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl RealFs {
+    fn new(root: &Path) -> std::io::Result<Self> {
+        Ok(RealFs { root: std::fs::File::open(root)? })
+    }
+}
+
+impl Fs for RealFs {
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        std::fs::File::create(path)?.write_all(bytes)
+    }
+
+    fn barrier(&self, path: &Path) -> std::io::Result<()> {
+        let f = std::fs::File::open(path)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = f.as_raw_fd();
+            match retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) }) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    if BARRIER_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "F_BARRIERFSYNC unsupported ({e}); follower writes fall back to F_FULLFSYNC, a full device flush per barrier"
+                        );
+                    }
+                    retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        f.sync_all()
+    }
+
+    fn fsync(&self, path: &Path) -> std::io::Result<()> {
+        fsync(&std::fs::File::open(path)?)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(path)
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self.root.as_raw_fd();
+            retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })?;
+        }
+        Ok(())
+    }
+}
+
 /// Hand a file's data to the device. On Linux that is durable. On macOS
 /// the data may still sit in the drive's cache until [`Flusher::flush`],
 /// which is what lets many writes share one cache flush.
@@ -103,29 +208,6 @@ fn retry_eintr(mut call: impl FnMut() -> libc::c_int) -> std::io::Result<()> {
     }
 }
 
-/// Hand a file's data to the device and order it before anything written
-/// after it, so a rename that publishes the file can never reach stable
-/// storage ahead of its contents. On macOS that is `F_BARRIERFSYNC` (an
-/// fsync plus a barrier, much cheaper than a full flush), or `F_FULLFSYNC`
-/// where barriers are unsupported. Elsewhere `fsync` is already stable.
-fn barrier(f: &std::fs::File) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd;
-        let fd = f.as_raw_fd();
-        if retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) }).is_ok() {
-            return Ok(());
-        }
-        retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })
-    }
-    #[cfg(not(target_os = "macos"))]
-    fsync(f)
-}
-
-fn fsync_dir(dir: &Path) -> std::io::Result<()> {
-    fsync(&std::fs::File::open(dir)?)
-}
-
 /// Group commit for the device cache. Every caller's writes were handed to
 /// the device (`fsync`) before it asks; the flush that answers it started
 /// after it asked, so it covers those writes. One flush answers every
@@ -133,8 +215,7 @@ fn fsync_dir(dir: &Path) -> std::io::Result<()> {
 struct Flusher {
     state: Mutex<FlushState>,
     done: std::sync::Condvar,
-    /// The data directory, held open so a flush needs no new descriptor.
-    root: std::fs::File,
+    fs: Arc<dyn Fs>,
 }
 
 #[derive(Default)]
@@ -145,12 +226,8 @@ struct FlushState {
 }
 
 impl Flusher {
-    fn new(root: &Path) -> std::io::Result<Self> {
-        Ok(Flusher {
-            state: Mutex::new(FlushState::default()),
-            done: std::sync::Condvar::new(),
-            root: std::fs::File::open(root)?,
-        })
+    fn new(fs: Arc<dyn Fs>) -> Self {
+        Flusher { state: Mutex::new(FlushState::default()), done: std::sync::Condvar::new(), fs }
     }
 
     fn flush(&self) -> std::io::Result<()> {
@@ -165,7 +242,7 @@ impl Flusher {
                 g.running = true;
                 let covers = g.asked;
                 drop(g);
-                let r = device_flush(&self.root);
+                let r = self.fs.flush();
                 g = self.state.lock().unwrap();
                 g.running = false;
                 if r.is_ok() {
@@ -180,34 +257,61 @@ impl Flusher {
     }
 }
 
-/// Empty the drive's cache to stable storage (macOS `F_FULLFSYNC`). Elsewhere
-/// `fsync` already reached stable storage.
-fn device_flush(root: &std::fs::File) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd;
-        let fd = root.as_raw_fd();
-        retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })?;
-    }
-    let _ = root;
-    Ok(())
+fn parent(path: &Path) -> &Path {
+    path.parent().unwrap_or(Path::new("."))
 }
 
-fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write a file and publish it (rename) so that everything written after
+/// this call reaches stable storage after it: the contents are ordered
+/// before the rename, and the rename before what follows (a barrier on the
+/// directory). Ordered, not yet stable: a later [`Flusher::flush`] makes it
+/// stable together with whatever was written after it.
+fn write_ordered(fs: &dyn Fs, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
+    fs.write_new(&tmp, bytes)?;
+    fs.barrier(&tmp)?;
+    fs.rename(&tmp, path)?;
+    fs.barrier(parent(path))
+}
+
+fn write_durable(fs: &dyn Fs, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs.write_new(&tmp, bytes)?;
     // The contents are ordered before the rename that publishes them.
-    barrier(&f)?;
-    std::fs::rename(&tmp, path)?;
-    fsync_dir(path.parent().unwrap_or(Path::new(".")))
+    fs.barrier(&tmp)?;
+    fs.rename(&tmp, path)?;
+    fs.fsync(parent(path))
 }
 
 impl FollowerStore {
     pub fn new(root: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&root)?;
-        let flusher = Flusher::new(&root)?;
-        Ok(FollowerStore { root, locks: Mutex::new(HashMap::new()), flusher, ready: Mutex::new(Default::default()) })
+        let fs = Arc::new(RealFs::new(&root)?);
+        Ok(Self::with_fs(root, fs))
+    }
+
+    fn with_fs(root: PathBuf, fs: Arc<dyn Fs>) -> Self {
+        FollowerStore {
+            root,
+            fs: fs.clone(),
+            flusher: Flusher::new(fs),
+            locks: Mutex::new(HashMap::new()),
+            ready: Mutex::new(Default::default()),
+            fail_writes: Default::default(),
+        }
+    }
+
+    /// Fault injection for tests: while `on`, every write to the store fails
+    /// as it would on a full disk (appends, seals and forgets refuse).
+    pub fn inject_write_failures(&self, on: bool) {
+        self.fail_writes.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("No space left on device (os error 28, injected)");
+        }
+        Ok(())
     }
 
     /// Make what `load` read stable before an answer that did not just
@@ -218,7 +322,7 @@ impl FollowerStore {
     fn settle(&self, cell: &str) -> Result<()> {
         let dir = self.dir(cell);
         if dir.exists() {
-            fsync_dir(&dir)?;
+            self.fs.fsync(&dir)?;
         }
         self.flusher.flush()?;
         Ok(())
@@ -242,9 +346,10 @@ impl FollowerStore {
     }
 
     fn save(&self, cell: &str, st: &FollowerCell) -> Result<()> {
+        self.check_writable()?;
         self.ensure_dir(cell)?;
         let dir = self.dir(cell);
-        write_durable(&dir.join("state.json"), &serde_json::to_vec(st)?)?;
+        write_durable(&*self.fs, &dir.join("state.json"), &serde_json::to_vec(st)?)?;
         self.flusher.flush()?;
         Ok(())
     }
@@ -255,10 +360,10 @@ impl FollowerStore {
         if self.ready.lock().unwrap().contains(cell) {
             return Ok(());
         }
-        std::fs::create_dir_all(self.dir(cell))?;
+        self.fs.create_dir_all(&self.dir(cell))?;
         // Every time, not only on creation: a crash after an earlier run's
         // mkdir and before its root fsync leaves the entry unsynced.
-        fsync_dir(&self.root)?;
+        self.fs.fsync(&self.root)?;
         self.ready.lock().unwrap().insert(cell.to_string());
         Ok(())
     }
@@ -278,9 +383,14 @@ impl FollowerStore {
         if let Ok(a) = &res {
             if a.appended {
                 self.ensure_dir(&r.cell)?;
-                write_durable(&self.frame_path(&r.cell, r.epoch, r.txid), &r.data).context("writing frame")?;
-                // The frame is stable before the state that claims it.
-                self.flusher.flush()?;
+                // The frame is ordered before the state that claims it, so
+                // no crash leaves a state claiming a frame that is not on
+                // stable storage, and the one flush in `save` makes both
+                // stable before the answer. (A flush between the two cost a
+                // second device-cache flush per frame; on macOS each one
+                // flushes the whole drive, for every process using it.)
+                self.check_writable()?;
+                write_ordered(&*self.fs, &self.frame_path(&r.cell, r.epoch, r.txid), &r.data).context("writing frame")?;
                 st = probe;
                 self.save(&r.cell, &st)?;
             }
@@ -331,12 +441,12 @@ impl FollowerStore {
         self.save(&r.cell, &st)?;
         if let Some((from, to)) = freed {
             for t in from + 1..=to {
-                let _ = std::fs::remove_file(self.frame_path(&r.cell, r.epoch, t));
+                let _ = self.fs.remove_file(&self.frame_path(&r.cell, r.epoch, t));
             }
         }
         for (e, frag) in older {
             for t in frag.base + 1..=frag.end {
-                let _ = std::fs::remove_file(self.frame_path(&r.cell, e, t));
+                let _ = self.fs.remove_file(&self.frame_path(&r.cell, e, t));
             }
         }
         Ok(())
@@ -350,7 +460,7 @@ mod tests {
     #[test]
     fn concurrent_flushes_all_answer_and_share_device_flushes() {
         let dir = tempfile::tempdir().unwrap();
-        let f = Arc::new(Flusher::new(dir.path()).unwrap());
+        let f = Arc::new(Flusher::new(Arc::new(RealFs::new(dir.path()).unwrap())));
         let threads: Vec<_> = (0..16)
             .map(|_| {
                 let f = f.clone();
@@ -362,6 +472,207 @@ mod tests {
         assert_eq!(g.asked, 320);
         assert_eq!(g.flushed, 320, "every ticket is covered");
         assert!(!g.running);
+    }
+
+    /// One recorded file operation, or a mark the test adds.
+    #[derive(Clone, Debug)]
+    enum Op {
+        Write(PathBuf, Vec<u8>),
+        Barrier,
+        Fsync,
+        Rename(PathBuf, PathBuf),
+        Mkdir(PathBuf),
+        Remove(PathBuf),
+        Flush,
+        /// The store answered: frames of `epoch` through `txid` are held,
+        /// and the seal mark is at least `sealed`.
+        Answered { epoch: Epoch, txid: Txid, sealed: Epoch },
+    }
+
+    /// Runs every operation on the real file system and records it.
+    struct RecFs {
+        real: RealFs,
+        ops: Mutex<Vec<Op>>,
+    }
+
+    impl RecFs {
+        fn log(&self, op: Op) {
+            self.ops.lock().unwrap().push(op);
+        }
+    }
+
+    impl Fs for RecFs {
+        fn write_new(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.log(Op::Write(path.into(), bytes.to_vec()));
+            self.real.write_new(path, bytes)
+        }
+        fn barrier(&self, path: &Path) -> std::io::Result<()> {
+            self.log(Op::Barrier);
+            self.real.barrier(path)
+        }
+        fn fsync(&self, path: &Path) -> std::io::Result<()> {
+            self.log(Op::Fsync);
+            self.real.fsync(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.log(Op::Rename(from.into(), to.into()));
+            self.real.rename(from, to)
+        }
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            self.log(Op::Mkdir(path.into()));
+            self.real.create_dir_all(path)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            self.log(Op::Remove(path.into()));
+            self.real.remove_file(path)
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            self.log(Op::Flush);
+            self.real.flush()
+        }
+    }
+
+    /// What stable storage holds after a crash.
+    #[derive(Clone, Default)]
+    struct Disk {
+        dirs: std::collections::BTreeSet<PathBuf>,
+        files: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    }
+
+    impl Disk {
+        fn apply(&mut self, op: &Op) {
+            match op {
+                Op::Write(p, b) => {
+                    self.files.insert(p.clone(), b.clone());
+                }
+                // A rename that reached stable storage ahead of the data of
+                // the file it publishes leaves the name with no contents.
+                Op::Rename(a, b) => {
+                    let data = self.files.remove(a).unwrap_or_default();
+                    self.files.insert(b.clone(), data);
+                }
+                Op::Mkdir(p) => {
+                    self.dirs.insert(p.clone());
+                }
+                Op::Remove(p) => {
+                    self.files.remove(p);
+                }
+                Op::Barrier | Op::Fsync | Op::Flush | Op::Answered { .. } => {}
+            }
+        }
+
+        /// A file survives only if its directory entry did.
+        fn read(&self, p: &Path) -> Option<&Vec<u8>> {
+            self.files.get(p).filter(|_| self.dirs.contains(super::parent(p)))
+        }
+    }
+
+    /// Every state stable storage may hold after a crash at any point of
+    /// `ops`, under barrier semantics (macOS without full flushes): a
+    /// barrier or a flush orders everything before it ahead of everything
+    /// after it, a flush also makes it stable, and an fsync guarantees
+    /// nothing. So after a crash, every operation before the last ordering
+    /// point is stable, and any subset of the ones after it.
+    fn crash_states(root: &Path, ops: &[Op], mut check: impl FnMut(usize, &Disk)) -> usize {
+        let mut base = Disk::default();
+        base.dirs.insert(root.to_path_buf());
+        let mut checked = 0;
+        let mut since: Vec<&Op> = Vec::new();
+        for (k, op) in ops.iter().enumerate() {
+            if matches!(op, Op::Barrier | Op::Flush) {
+                since.drain(..).for_each(|o| base.apply(o));
+            } else if !matches!(op, Op::Fsync | Op::Answered { .. }) {
+                since.push(op);
+            }
+            assert!(since.len() <= 12, "too many unordered operations to enumerate");
+            for mask in 0u32..(1 << since.len()) {
+                let mut d = base.clone();
+                for (i, o) in since.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        d.apply(o);
+                    }
+                }
+                check(k, &d);
+                checked += 1;
+            }
+        }
+        checked
+    }
+
+    /// Appends, a seal and a forget, with every file operation recorded and
+    /// every crash state replayed: a state never claims a frame stable
+    /// storage does not hold (with its bytes), never fails to parse, and
+    /// never loses what an answer reported. An appended frame costs one
+    /// device flush.
+    #[test]
+    fn no_crash_state_claims_an_absent_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let fs = Arc::new(RecFs { real: RealFs::new(&root).unwrap(), ops: Mutex::new(Vec::new()) });
+        let store = FollowerStore::with_fs(root.clone(), fs.clone());
+        let cell = "workflow/checkout/fl-o1";
+        let data = |epoch: Epoch, txid: Txid| vec![(epoch * 16 + txid) as u8; 64];
+        let req = |epoch, base, txid| FrameReq {
+            cell: cell.into(),
+            owner: "a".into(),
+            owner_session: format!("s{epoch}"),
+            epoch,
+            base,
+            txid,
+            data: data(epoch, txid),
+        };
+        let flushes = || fs.ops.lock().unwrap().iter().filter(|o| matches!(o, Op::Flush)).count();
+        for txid in 1..=4 {
+            let before = flushes();
+            assert!(store.append(&req(1, 0, txid)).unwrap().unwrap().appended);
+            assert_eq!(flushes() - before, 1, "frame {txid} cost one device flush");
+            fs.log(Op::Answered { epoch: 1, txid, sealed: 0 });
+        }
+        let frag = store.seal(&SealReq { cell: cell.into(), epoch: 1, seal: true }).unwrap().unwrap();
+        assert_eq!((frag.base, frag.end), (0, 4));
+        fs.log(Op::Answered { epoch: 1, txid: 4, sealed: 1 });
+        for txid in 3..=5 {
+            assert!(store.append(&req(2, 2, txid)).unwrap().unwrap().appended);
+            fs.log(Op::Answered { epoch: 2, txid, sealed: 1 });
+        }
+        // The forget drops answered frames the bucket now holds: answers are
+        // checked against crashes before it.
+        let forget_at = fs.ops.lock().unwrap().len();
+        store.forget(&ForgetReq { cell: cell.into(), epoch: 2, through: 4 }).unwrap();
+
+        let state = store.dir(cell).join("state.json");
+        let ops = fs.ops.lock().unwrap().clone();
+        let mut answered: Vec<(usize, Epoch, Txid, Epoch)> = Vec::new();
+        for (k, o) in ops.iter().enumerate() {
+            if let Op::Answered { epoch, txid, sealed } = o {
+                answered.push((k, *epoch, *txid, *sealed));
+            }
+        }
+        let n = crash_states(&root, &ops, |k, disk| {
+            let st: FollowerCell = match disk.read(&state) {
+                None => FollowerCell::default(),
+                Some(b) => serde_json::from_slice(b)
+                    .unwrap_or_else(|e| panic!("op {k}: state.json does not parse ({e}): {:?}", ops[k])),
+            };
+            for (e, f) in &st.fragments {
+                for t in f.base + 1..=f.end {
+                    assert_eq!(
+                        disk.read(&store.frame_path(cell, *e, t)),
+                        Some(&data(*e, t)),
+                        "op {k} ({:?}): the state claims frame {e}-{t}, which stable storage does not hold",
+                        ops[k]
+                    );
+                }
+            }
+            for (at, e, t, sealed) in &answered {
+                if *at < k && k < forget_at {
+                    assert!(st.sealed_to >= *sealed, "op {k}: an answered seal was lost");
+                    let end = st.fragments.get(e).map(|f| f.end);
+                    assert!(end >= Some(*t), "op {k}: answered frame {e}-{t} lost");
+                }
+            }
+        });
+        assert!(n > ops.len(), "{n} crash states");
     }
 
     #[test]

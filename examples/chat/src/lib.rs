@@ -10,6 +10,9 @@
 //!   GET  /gen?size=N                  -> N streamed bytes from the worker
 //!   GET  /fetch?url=U                 -> streaming outbound fetch: "bytes=N chunks=K"
 //!   GET  /proxy?url=U                 -> outbound fetch passed through to the client
+//!   GET  /fetch-twice?url=U&ms=N      -> two such fetches in one event, one line each
+//!   GET  /fetch-within?url=U&ms=N     -> buffered fetch with an N ms timeout:
+//!                                        "status=S body=B" or "timeout=<bool> error=E"
 //!   GET  /wsecho?url=U&text=T         -> the worker dials U, sends T, returns the reply
 //!   POST /room/<name>/dial?url=U      -> the room dials a WebSocket server (tag "upstream")
 //!   POST /room/<name>/upsend?text=T   -> the room writes, then sends T upstream
@@ -304,6 +307,27 @@ impl Worker for App {
             ["proxy"] => {
                 let url = req.query("url").ok_or_else(|| err!("url required"))?;
                 stream::fetch(Request::get(url), None)?.respond()
+            }
+            ["fetch-twice"] => {
+                // Two fetches in one event; each line: "timeout=<bool> <status or error>".
+                let url = req.query("url").ok_or_else(|| err!("url required"))?;
+                let ms: u64 = req.query("ms").and_then(|s| s.parse().ok()).unwrap_or(1000);
+                let mut out = Vec::new();
+                for _ in 0..2 {
+                    out.push(match fetch_with(Request::get(url.clone()), FetchOptions::timeout(std::time::Duration::from_millis(ms))) {
+                        Ok(r) => format!("timeout=false status={}", r.status),
+                        Err(e) => format!("timeout={} error={}", e.is_timeout(), e.0),
+                    });
+                }
+                Ok(Response::text(out.join("\n")))
+            }
+            ["fetch-within"] => {
+                let url = req.query("url").ok_or_else(|| err!("url required"))?;
+                let ms: u64 = req.query("ms").and_then(|s| s.parse().ok()).unwrap_or(1000);
+                match fetch_with(Request::get(url), FetchOptions::timeout(std::time::Duration::from_millis(ms))) {
+                    Ok(r) => Ok(Response::text(format!("status={} body={}", r.status, r.text_body()?))),
+                    Err(e) => Ok(Response::text(format!("timeout={} error={}", e.is_timeout(), e.0))),
+                }
             }
             ["wsecho"] => {
                 // A request-scoped client: send one message, wait for the reply.

@@ -131,7 +131,31 @@ impl HostEnv {
         Ok(conn)
     }
 
-    /// Whether this activation acquired own.json (reported `Acquire`).
+    /// The outcome of a CAS on own.json whose answer may have been lost: an
+    /// error (a timeout, a reset) does not say whether the write landed.
+    /// Re-read the record: if it is the one we wrote (it carries our
+    /// session), the CAS applied, and the protocol reports its step
+    /// (`Acquire`, `Settle`, ...) as for any applied CAS, so a later
+    /// `Resume` always follows a traced `Acquire`. Any other record is a
+    /// conflict. If the re-read fails too, the error stands: the attempt is
+    /// abandoned (reported as a crash of local state), and conformance would
+    /// flag a resume of a record whose acquire it never saw.
+    async fn cas_outcome(&self, own: &Own, r: Result<crate::bucket::Cas>) -> Result<Cas> {
+        match r {
+            Ok(crate::bucket::Cas::Applied(t)) => Ok(Cas::Applied(t)),
+            Ok(crate::bucket::Cas::Conflict) => Ok(Cas::Conflict),
+            Err(e) => {
+                let key = own_key(&self.scope);
+                match self.ordered(|| self.node.bucket.get_json::<Own>(&key)).await {
+                    Ok(Some((cur, etag))) if cur == *own => Ok(Cas::Applied(etag)),
+                    Ok(_) => Ok(Cas::Conflict),
+                    Err(_) => Err(e),
+                }
+            }
+        }
+    }
+
+    /// Whether this activation holds own.json (reported `Acquire` or `Resume`).
     pub fn acquired(&self) -> bool {
         self.acquired.get()
     }
@@ -253,7 +277,7 @@ impl Env for HostEnv {
     }
 
     fn trace(&self, step: Step) {
-        if step.action == cytra_logic::trace::Action::Acquire {
+        if matches!(step.action, cytra_logic::trace::Action::Acquire | cytra_logic::trace::Action::Resume) {
             self.acquired.set(true);
         }
         self.node.trace(&self.scope, step);
@@ -267,20 +291,14 @@ impl Env for HostEnv {
 
     async fn own_create(&self, own: &Own) -> Result<Cas> {
         let key = own_key(&self.scope);
-        Ok(match self.ordered(|| self.node.bucket.create_json(&key, own)).await? {
-            crate::bucket::Cas::Applied(t) => Cas::Applied(t),
-            crate::bucket::Cas::Conflict => Cas::Conflict,
-        })
+        let r = self.ordered(|| self.node.bucket.create_json(&key, own)).await;
+        self.cas_outcome(own, r).await
     }
 
     async fn own_update(&self, etag: &str, own: &Own) -> Result<Cas> {
         let key = own_key(&self.scope);
-        Ok(match self.ordered(|| self.node.bucket.update_json(&key, etag, own))
-            .await?
-        {
-            crate::bucket::Cas::Applied(t) => Cas::Applied(t),
-            crate::bucket::Cas::Conflict => Cas::Conflict,
-        })
+        let r = self.ordered(|| self.node.bucket.update_json(&key, etag, own)).await;
+        self.cas_outcome(own, r).await
     }
 
     async fn owner_live(&self, own: &Own) -> Result<bool> {

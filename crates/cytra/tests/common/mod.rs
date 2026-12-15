@@ -103,6 +103,8 @@ pub struct Fleet {
     pub dir: tempfile::TempDir,
     pub bucket: Bucket,
     pub engine: Arc<Engine>,
+    /// The local S3 server's address (bucket `fleet`).
+    pub s3: SocketAddr,
 }
 
 impl Fleet {
@@ -179,7 +181,7 @@ impl Fleet {
             prefix: String::new(),
             name: "fleet".into(),
         };
-        Fleet { dir, bucket, engine: Engine::new().unwrap() }
+        Fleet { dir, bucket, engine: Engine::new().unwrap(), s3: addr }
     }
 
     /// Wait until `n` serves deployment `version`.

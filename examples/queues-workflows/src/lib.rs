@@ -5,6 +5,7 @@
 //!   GET  /sink                       every delivery and step side effect
 //!   POST /wf/<BINDING>?id=<id>       params JSON -> creates an instance
 //!   GET  /wf/<BINDING>/<id>          instance status
+//!   GET  /wf-find/<BINDING>/<id>     "none", or the status (Workflow::find)
 //!   POST /wf/<BINDING>/<id>/<pause|resume|terminate>
 //!   POST /wf/<BINDING>/<id>/event/<type>   JSON payload -> sendEvent
 //!
@@ -274,6 +275,10 @@ impl Worker for App {
                     Err(e) => Ok(Response::new(409, e.0)),
                 }
             }
+            ("GET", ["wf-find", binding, id]) => match Workflow::new(binding).find(id)? {
+                Some(inst) => Ok(Response::text(inst.status()?.status.as_str())),
+                None => Ok(Response::text("none")),
+            },
             ("GET", ["wf", binding, id]) => match Workflow::new(binding).get(id) {
                 Ok(inst) => {
                     let s = inst.status()?;

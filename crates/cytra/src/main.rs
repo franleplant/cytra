@@ -323,21 +323,8 @@ async fn main() -> Result<()> {
         Cmd::Diagnose { bucket } => diagnose(bucket.open()?).await,
         Cmd::Cells { bucket, class } => {
             let b = bucket.open()?;
-            for (key, _) in b.list("cells/").await? {
-                let Some(scope_key) = key.strip_prefix("cells/").and_then(|k| k.strip_suffix("/own.json")) else { continue };
-                let Some(scope) = Scope::from_key(scope_key) else { continue };
-                if let (Some(want), Scope::Actor { class: c, .. }) = (&class, &scope) {
-                    if c != want {
-                        continue;
-                    }
-                }
-                let rec = b.get_json::<OwnRecord>(&key).await?.map(|(r, _)| r);
-                let owner = match &rec {
-                    Some(r) if r.node.is_empty() => format!("released (epoch {})", r.epoch),
-                    Some(r) => format!("{} (epoch {})", r.node, r.epoch),
-                    None => "-".into(),
-                };
-                println!("{}\t{owner}", scope.display());
+            for (scope, rec) in cytra::cells::list(&b, class.as_deref()).await? {
+                println!("{}\t{}", scope.display(), cytra::cells::owner_text(&rec));
             }
             Ok(())
         }

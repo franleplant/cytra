@@ -5,9 +5,11 @@ cytra makes the promises celld makes:
 - **An acknowledged write is durable.** A cell answers only after its write
   is proven: in the bucket with own.json re-read (the bucket proof), or on
   disk at every follower named in own.json (the fleet proof).
-- **A cell has one writer at a time.** Every activation advances the epoch
-  by a conditional write; a stale owner can only write into a superseded
-  epoch prefix.
+- **A cell has one writer at a time.** Every acquire advances the epoch by
+  a conditional write (an activation that finds its own unsettled record,
+  left by an earlier attempt whose recovery could not finish, resumes it
+  instead: nothing was written in that epoch); a stale owner can only write
+  into a superseded epoch prefix.
 - **A cell with data can always be restored**, and a paged owner never
   loses an object it still reads.
 
@@ -41,6 +43,7 @@ pinned verdict:
 | `BreakReread` (acknowledge without re-reading own.json) | simulation | `NoLostAck` violated |
 | `BreakLink` (accept a chain link without clipping to the cut) | simulation, 4 epochs | `NoFault` violated |
 | `BreakGCReread`, `BreakGCPinned`, `BreakPruneReread` | simulation | `NoFault` violated |
+| `BreakResume` (resume an epoch that already restored, wrote or uploaded) | simulation | `NoLostAck` violated |
 | `BreakAckOne`, `BreakNoSeal`, `BreakRecGate`, `BreakReconfTier`, `BreakSealCheck` | simulation | `NoLostAck` violated |
 | `BreakNoMarker` with `BreakGCOwnTop` | simulation | pass (see below) |
 

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orbit Hall tickets</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main class="app">
+  <section class="map">
+    <header>
+      <div>
+        <h1>The Velvet Satellites</h1>
+        <div class="sub">Orbit Hall · one night only · <span id="who"></span></div>
+      </div>
+      <span class="status" id="status">connecting…</span>
+    </header>
+    <div class="board"><canvas id="seats" width="900" height="900"></canvas></div>
+    <div class="legend">
+      <span><i class="free"></i>available</span><span><i class="held"></i>held</span>
+      <span><i class="sold"></i>sold</span><span><i class="mine"></i>yours</span>
+      <span>floor $180 · 101-105 $120 · 201-205 $75</span>
+    </div>
+  </section>
+  <aside>
+    <div class="card" id="pick">
+      <h2>Your seats</h2>
+      <p class="hint" id="hint">Pick up to 4 seats in one section.</p>
+      <ul class="picked" id="picked"></ul>
+      <button id="buy" disabled>Buy</button>
+    </div>
+    <div class="card order" id="order" hidden>
+      <h2 id="order-title">Checkout</h2>
+      <ol class="steps" id="steps"></ol>
+      <p class="note" id="order-note"></p>
+      <button id="pay" hidden>Pay</button>
+    </div>
+    <div class="card" id="wallet" hidden>
+      <h2>Your tickets</h2>
+      <div id="tickets"></div>
+    </div>
+  </aside>
+</main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -48,6 +48,9 @@ CellPersistence CellPersistence_BreakLink4            sim:2000000:60    NoFault
 CellPersistence CellPersistence_BreakGCReread         sim:300000:40     NoFault
 CellPersistence CellPersistence_BreakGCPinned         sim:300000:40     NoFault
 CellPersistence CellPersistence_BreakPruneReread      sim:1000000:50    NoFault
+# Resume (an abandoned activation continued) is safe only before its epoch
+# restored, wrote or uploaded anything.
+CellPersistence CellPersistence_BreakResume           sim:300000:40     NoLostAck
 # Redundant guards: with atomic listings the own.json re-read alone keeps GC
 # safe, so removing both the marker and the own-top guard passes (README).
 CellPersistence CellPersistence_BreakNoMarkerGCOwnTop sim:300000:40     pass

@@ -36,6 +36,7 @@ example:
     cd examples/canvas && cargo build --release --target wasm32-wasip2
     cd examples/saas && cargo build --release --target wasm32-wasip2
     cd examples/render && cargo build --release --target wasm32-wasip2
+    cd examples/tickets && cargo build --release --target wasm32-wasip2
 
 # The chat app (examples/chat-app) on the dev loop.
 chat:
@@ -77,3 +78,9 @@ render-demo:
     cargo build -p cytra --release
     cd examples/render && cargo build --release --target wasm32-wasip2
     node examples/render/tools/demo.mjs
+
+# The ticket drop demo (examples/tickets): dashboard on :9500.
+tickets-demo:
+    cargo build -p cytra --release
+    cd examples/tickets && cargo build --release --target wasm32-wasip2
+    node examples/tickets/tools/demo.mjs

@@ -102,6 +102,32 @@ interface env {
   // Outbound HTTP(S) to the internet.
   http-fetch: func(req: http-request) -> result<http-response, string>;
 
+  // Options for `http-fetch-with`.
+  record fetch-options {
+    // Give up when the response (head and body) has not arrived within
+    // this many milliseconds (`AbortSignal.timeout(ms)` on Cloudflare).
+    // Never longer than what is left of the event's deadline (less a
+    // margin to act on the error); none means exactly that remainder. A
+    // request with less than the margin left is refused unsent (timeout),
+    // and after a timeout cut to the deadline no further outbound call
+    // fits in the event.
+    timeout-ms: option<u32>,
+  }
+
+  // Why `http-fetch-with` failed.
+  variant fetch-error {
+    // The timeout passed first. The request may have reached the server.
+    timeout(string),
+    // Anything else: refused, reset, egress denied, body too large, ...
+    failed(string),
+  }
+
+  // `http-fetch` with options, for a buffered response. Like `http-fetch`
+  // it is an output point: the event's earlier writes commit and are
+  // proven durable first (an error after that does not undo them), and
+  // the egress check runs, before the timeout starts.
+  http-fetch-with: func(req: http-request, options: fetch-options) -> result<http-response, fetch-error>;
+
   now-ms: func() -> s64;
   log: func(level: u8, message: string);
 }
@@ -460,6 +486,10 @@ interface workflows {
   // id already exists.
   create: func(binding: string, id: option<string>, params: list<u8>) -> result<string, string>;
   status: func(binding: string, id: string) -> result<instance-info, string>;
+  // Like `status`, but an instance that does not exist is `none`, not an
+  // error: an error is then always a failure to find out (an owner
+  // failing over, the bucket unreachable).
+  status-of: func(binding: string, id: string) -> result<option<instance-info>, string>;
   control: func(binding: string, id: string, action: instance-action) -> result<_, string>;
 }
 

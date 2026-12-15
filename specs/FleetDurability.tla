@@ -265,11 +265,28 @@ Restart(n) ==
   /\ up' = [up EXCEPT ![n] = TRUE]
   /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, acked, st, ep, upl, first, fbase, folOf, conf, owed, crashes, writers, got>>
 
+\* An activation whose recovery could not finish (a follower did not
+\* answer) is abandoned, and a later one continues the record it acquired:
+\* the record is still ours at our epoch, owes recoveries and names no
+\* followers, so nothing was written in that epoch. It recovers the owed
+\* epochs again instead of acquiring a new one. The implementation does this
+\* only in the incarnation (session) that acquired the record; the spec
+\* allows it after a crash too, a superset of the implementation's steps.
+Resume(n) ==
+  /\ st[n] = "idle" /\ up[n]
+  /\ own.owner = n /\ own.epoch = ep[n]
+  /\ own.recs # {} /\ own.fol = {}
+  /\ st' = [st EXCEPT ![n] = "recovering"]
+  /\ owed' = [owed EXCEPT ![n] = own.recs]
+  /\ got' = [got EXCEPT ![n] = {}]
+  /\ conf' = [conf EXCEPT ![n] = [f \in Nodes |-> 0]]
+  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, up, crashes, flb, folOf, writers>>
+
 Next ==
   \/ \E n \in Nodes :
        \/ Acquire(n) \/ RecoverUpload(n) \/ Settle(n) \/ Restore(n) \/ Upload(n)
        \/ ProveOpen(n) \/ Write(n) \/ Prove(n) \/ FleetAck(n)
-       \/ Reconfigure(n) \/ Release(n) \/ Crash(n) \/ Restart(n)
+       \/ Reconfigure(n) \/ Release(n) \/ Crash(n) \/ Restart(n) \/ Resume(n)
   \/ \E n, f \in Nodes : StreamFrame(n, f) \/ Seal(n, f)
 
 Spec == Init /\ [][Next]_vars

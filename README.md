@@ -188,7 +188,7 @@ The platform surface, defined in [wit/cytra.wit](wit/cytra.wit):
 | Streams | `stream::request_body()` reads a request incrementally, `stream::respond()` writes a response as it is produced, `stub.fetch_streaming()` and `stream::fetch()` stream both ways, `StreamedResponse::respond()` proxies without copying |
 | Queues | `Queue::new("BINDING").send(body, opts)` / `send_batch`, acknowledged once durable; `Worker::queue(batch)` consumes with per-message `ack`/`retry`, batching, delays, retries and a dead-letter queue; at least once, each queue is a replicated cell |
 | Workflows | `WorkflowEntrypoint::run(event, step)` with durable `step.do_`, `do_with` (retries, backoff), `sleep`, `sleep_until`, `wait_for_event`; `Workflow::new("BINDING").create/get`, `status`, `pause`, `resume`, `terminate`, `send_event`; each instance is a replicated cell, replayed on resume |
-| Other | `var()` (`var("CYTRA_NODE_ID")` names the node running the event, unless the app sets that variable), outbound `fetch()`, `log::*`, `now_ms()` |
+| Other | `var()` (`var("CYTRA_NODE_ID")` names the node running the event, unless the app sets that variable), outbound `fetch()` and `fetch_with(req, FetchOptions::timeout(d))` (buffered responses only; gives up after `d`, head and body, and never past the event's deadline, with `e.is_timeout()`; components that use it need nodes from this release), `log::*`, `now_ms()` |
 | Limits | 128 MB memory per instance; 30 s per event without progress, including time spent waiting in host calls (a streamed body resets it on progress); buffered bodies and buffered `fetch` responses up to 100 MB, streamed bodies unlimited; application SQL: one statement per call, 10 s per statement, 100,000 rows and 64 MB per result, no transaction control, ATTACH, temporary tables, virtual tables other than FTS3/4/5 and R-Tree, pragmas outside an allowlist, or `_cytra_`/`_litestream_` tables; re-entrant calls run on a second instance of the actor (shared storage, not in-memory fields), nested up to 4 deep |
 
 Application config is `cytra.json`, the analogue of `wrangler.json`:
@@ -539,6 +539,7 @@ and refuses a store that ignores conditions.
 | `examples/chat-app` | a complete chat app with a web UI, plus a correctness and latency harness |
 | `examples/canvas` | a shared pixel canvas in 16 tile cells, with a fleet demo that kills nodes and proves the picture, logs, views and leaderboard agree |
 | `examples/render` | Tessera, a render farm: each job a workflow that fans tiles out on a queue rendered in wasm on every node, with a fleet demo that kills nodes mid-render and checks every image bit-exact against a JavaScript reference |
+| `examples/tickets` | a ticket drop: 516 seats in 12 section cells, a checkout saga per order (hold, wait for payment, charge with retries and an idempotency key, confirm, ticket; release and refund on failure), with a fleet demo that kills nodes mid-checkout and checks that no seat is sold twice and every charge is a ticket or a refund |
 | `examples/queues-workflows` | a queue consumer and a workflow |
 | `examples/saas` | a subscription SaaS whose per-tenant billing is a workflow, with a fleet demo that kills nodes mid-charge and checks every invoice was charged exactly once against a mock payment provider's ledger |
 
