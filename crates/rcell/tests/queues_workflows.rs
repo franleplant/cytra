@@ -12,6 +12,7 @@ use rcell::types::{enc, Event, QueueOp, Reply, Scope};
 use rcell::Running;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -277,32 +278,41 @@ async fn queue_redelivers_after_the_owner_crashes() {
     other.node.shutdown().await;
 }
 
+fn send_op(body: &str) -> Event {
+    let messages = vec![rcell::types::QueueSend { body: body.as_bytes().to_vec(), content_type: "text".into(), delay_seconds: 0 }];
+    Event::Queue { op: QueueOp::Send { messages } }
+}
+
+fn jobs() -> Scope {
+    Scope::Queue { name: "jobs".into() }
+}
+
+fn grouped(nodes: &[&Running]) -> (u64, u64) {
+    let sum = |f: fn(&rcell::node::GroupCommitStats) -> u64| nodes.iter().map(|n| f(&n.node.group_commit)).sum();
+    (sum(|g| g.grouped_sends.load(Ordering::Relaxed)), sum(|g| g.held.load(Ordering::Relaxed)))
+}
+
 /// Sends that wait behind one another in the queue cell commit as one
 /// transaction and one proof: every one is acknowledged, stored once and
 /// delivered once, from the owner and from another node alike.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_queue_sends_group_commit() {
-    common::init_tracing();
     let fleet = qw_fleet().await;
     let a = fleet.node("a", |_| {}).await;
     let b = fleet.node("b", |_| {}).await;
+    // The queue cell is not active yet: the burst waits for its activation
+    // and is committed in a few transactions.
     let mut tasks = Vec::new();
     for i in 0..120 {
         let node = if i % 2 == 0 { a.node.clone() } else { b.node.clone() };
-        tasks.push(tokio::spawn(async move {
-            let messages = vec![rcell::types::QueueSend {
-                body: format!("burst-{i}").into_bytes(),
-                content_type: "text".into(),
-                delay_seconds: 0,
-            }];
-            node.dispatch(Scope::Queue { name: "jobs".into() }, Event::Queue { op: QueueOp::Send { messages } }, vec![])
-                .await
-        }));
+        tasks.push(tokio::spawn(async move { node.dispatch(jobs(), send_op(&format!("burst-{i}")), vec![]).await }));
     }
     for t in tasks {
         let r = t.await.unwrap();
         assert!(matches!(r, Ok(Reply::Unit)), "send not acknowledged: {r:?}");
     }
+    let (grouped_sends, _) = grouped(&[&a, &b]);
+    assert!(grouped_sends > 1, "no sends shared a transaction");
     eventually("120 deliveries", Duration::from_secs(20), async || {
         attempts_by_body(&a, "jobs").await.keys().filter(|k| k.starts_with("burst-")).count() == 120
     })
@@ -314,6 +324,93 @@ async fn concurrent_queue_sends_group_commit() {
     }
     a.node.shutdown().await;
     b.node.shutdown().await;
+}
+
+/// Other queue events interleaved with sends ([Send, Stats/Alarm, Send...]):
+/// the first non-send ends a batch, is held, and is served right after it;
+/// every event is answered and every send delivered once.
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_events_between_sends_are_held_and_served() {
+    let fleet = qw_fleet().await;
+    let a = fleet.node("a", |_| {}).await;
+    let mut tasks = Vec::new();
+    for i in 0..150 {
+        let node = a.node.clone();
+        tasks.push(tokio::spawn(async move {
+            let ev = match i % 5 {
+                1 => Event::Queue { op: QueueOp::Stats },
+                3 => Event::Alarm,
+                _ => send_op(&format!("mixed-{i}")),
+            };
+            (i, node.dispatch(jobs(), ev, vec![]).await)
+        }));
+    }
+    let mut sent = Vec::new();
+    for t in tasks {
+        let (i, r) = t.await.unwrap();
+        match i % 5 {
+            1 => assert!(matches!(r, Ok(Reply::Bytes { .. })), "stats {i}: {r:?}"),
+            3 => assert!(matches!(r, Ok(Reply::Unit)), "alarm {i}: {r:?}"),
+            _ => {
+                assert!(matches!(r, Ok(Reply::Unit)), "send {i} not acknowledged: {r:?}");
+                sent.push(format!("mixed-{i}"));
+            }
+        }
+    }
+    let (grouped_sends, held) = grouped(&[&a]);
+    assert!(grouped_sends > 1, "no sends shared a transaction");
+    assert!(held > 0, "no event was held behind a batch");
+    eventually("every send delivered", Duration::from_secs(20), async || {
+        let d = attempts_by_body(&a, "jobs").await;
+        sent.iter().all(|b| d.contains_key(b))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let by_body = attempts_by_body(&a, "jobs").await;
+    for b in &sent {
+        assert_eq!(by_body.get(b), Some(&vec![1]), "{b} delivered once");
+    }
+    a.node.shutdown().await;
+}
+
+/// A group commit whose proof fails acknowledges none of its sends, and
+/// none of them survives: the next owner restores without them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_commit_that_cannot_be_proven_acknowledges_nothing() {
+    let fleet = qw_fleet().await;
+    let outage = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let o2 = outage.clone();
+    // One node: no followers, so only the bucket can prove a write.
+    let a = fleet.node("a", move |c| c.fail_uploads = Some(o2)).await;
+    assert!(matches!(a.node.dispatch(jobs(), send_op("before"), vec![]).await, Ok(Reply::Unit)));
+
+    outage.store(true, Ordering::SeqCst);
+    let mut tasks = Vec::new();
+    for i in 0..40 {
+        let node = a.node.clone();
+        tasks.push(tokio::spawn(async move { node.dispatch(jobs(), send_op(&format!("lost-{i}")), vec![]).await }));
+    }
+    for t in tasks {
+        let r = t.await.unwrap();
+        assert!(!matches!(r, Ok(Reply::Unit)), "a send was acknowledged during the outage: {r:?}");
+    }
+    outage.store(false, Ordering::SeqCst);
+
+    // The cell fenced itself; the next dispatch restores from the bucket.
+    eventually("the queue accepts sends again", Duration::from_secs(20), async || {
+        matches!(a.node.dispatch(jobs(), send_op("after"), vec![]).await, Ok(Reply::Unit))
+    })
+    .await;
+    eventually("acknowledged sends delivered", Duration::from_secs(20), async || {
+        let d = attempts_by_body(&a, "jobs").await;
+        d.contains_key("before") && d.contains_key("after")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let by_body = attempts_by_body(&a, "jobs").await;
+    let lost: Vec<_> = by_body.keys().filter(|k| k.starts_with("lost-")).collect();
+    assert!(lost.is_empty(), "unacknowledged sends survived: {lost:?}");
+    a.node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

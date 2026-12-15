@@ -315,6 +315,12 @@ async fn run(
                     }
                 }
                 tracing::trace!(scope = %scope.display(), sends = sends.len(), "queue sends in one transaction");
+                if sends.len() > 1 {
+                    node.group_commit.grouped_sends.fetch_add(sends.len() as u64, Ordering::Relaxed);
+                }
+                if held.is_some() {
+                    node.group_commit.held.fetch_add(1, Ordering::Relaxed);
+                }
                 let outs = cell.handle_sends(&node, sends).await;
                 if cell.fenced {
                     node.remove_cell(&scope, gen);

@@ -135,6 +135,8 @@ pub struct Node {
     /// takes the ordinary path. Dispatches with a streamed body skip hints,
     /// since a refused forward may already have consumed the body.
     owner_hints: Mutex<HashMap<Scope, String>>,
+    /// Queue group-commit counters (observability and tests).
+    pub group_commit: GroupCommitStats,
     next_gen: AtomicU64,
     fenced: AtomicBool,
     lease_expires: AtomicI64,
@@ -239,6 +241,7 @@ impl Node {
             app: RwLock::new(None),
             cells: Mutex::new(HashMap::new()),
             owner_hints: Mutex::new(HashMap::new()),
+            group_commit: GroupCommitStats::default(),
             next_gen: AtomicU64::new(1),
             fenced: AtomicBool::new(false),
             lease_expires: AtomicI64::new(lease.expires_ms),
@@ -1000,6 +1003,15 @@ pub fn lease_key(node_id: &str) -> String {
 
 /// A cell's channel capacity; senders wait when it is full (backpressure).
 pub(crate) const CELL_QUEUE: usize = 1024;
+
+/// Queue group commits on this node's queue cells.
+#[derive(Default, Debug)]
+pub struct GroupCommitStats {
+    /// Sends committed in one transaction with at least one other send.
+    pub grouped_sends: AtomicU64,
+    /// Messages taken while gathering a batch and served after it.
+    pub held: AtomicU64,
+}
 
 /// Most owner hints a node keeps (the map is cleared when full).
 const MAX_OWNER_HINTS: usize = 100_000;
