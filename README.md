@@ -8,6 +8,13 @@ Self-hosted, distributed **actors written in Rust**.
 16 actors on 3 nodes while two nodes are killed with `kill -9`. 2,381 paints,
 0 lost, 0 duplicated. [Full video (48 s)](docs/media/canvas.mp4).*
 
+More demos, each run on a 3-node fleet with nodes killed mid-flight and every
+result checked at the end (click a preview for the full video):
+
+| [![Tessera render farm](docs/media/render-preview.gif)](docs/media/render.mp4) | [![Ferrylog SaaS billing](docs/media/saas-preview.gif)](docs/media/saas.mp4) | [![Orbit Hall ticket drop](docs/media/tickets-preview.gif)](docs/media/tickets.mp4) |
+|---|---|---|
+| **[Tessera](examples/render)**: a workflow per job fans 256 fractal tiles out on a queue rendered on every node. 2 kills; all 4 images bit-exact against a JavaScript renderer, 0 tiles stored twice. | **[Ferrylog](examples/saas)**: 200 tenants, a billing workflow each, against a payment provider that fails and loses answers. 483 invoices, each charged exactly once by the provider's ledger. | **[Orbit Hall](examples/tickets)**: 2,000 buyers rush 516 seats; checkout is a saga. A node is killed mid-charge and the new owner retries the same charge. 509 sold, 0 sold twice, 241 charges = 241 tickets. |
+
 cytra runs Durable-Object-style actors on your own machines, with celld's fleet
 model: nodes share nothing but an S3-compatible bucket, a conditional write gives
 one node ownership of an actor under a fencing epoch, every actor is a SQLite
