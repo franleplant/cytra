@@ -1207,6 +1207,7 @@ async fn fake_peer(fleet: &Fleet, id: &str, addr: std::net::SocketAddr, starting
         resident_cells: 1_000_000,
         capacity: 1,
         starting,
+        disk: None,
     };
     fleet.bucket.put_json(&cytra::node::lease_key(id), &lease).await.unwrap();
     // Every node refreshes its peer view each tick.
@@ -1632,6 +1633,7 @@ async fn a_starting_node_refuses_peer_dispatches() {
         resident_cells: 0,
         capacity: 0,
         starting: false,
+        disk: None,
     };
     fleet.bucket.put_json(&cytra::node::lease_key("s"), &old).await.unwrap();
     // `a` refreshes its peer view every 4 s, so it keeps the old lease.

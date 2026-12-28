@@ -6,7 +6,7 @@
 //! object_store and celld-ltx; the simulator with a simulated store whose
 //! requests interleave under a seeded scheduler.
 
-use crate::fleet::Fragment;
+use crate::fleet::{Fragment, Peer};
 use crate::gc::ListedEpoch;
 use crate::trace::Step;
 use crate::{Cas, Epoch, Me, Mutations, Own, Txid};
@@ -103,12 +103,16 @@ pub trait Env {
     async fn epoch_end(&self, epoch: Epoch) -> Result<Txid>;
 
     // Followers.
-    async fn live_nodes(&self) -> Result<Vec<String>>;
-    async fn send_frame(&self, follower: &str, epoch: Epoch, base: Txid, txid: Txid) -> Result<FrameAnswer>;
+    /// Every node with a live lease, and its follower disk.
+    async fn live_nodes(&self) -> Result<Vec<Peer>>;
+    /// Stream one frame. A follower whose disk is not `follower`'s must not
+    /// accept it (an error).
+    async fn send_frame(&self, follower: &Peer, epoch: Epoch, base: Txid, txid: Txid) -> Result<FrameAnswer>;
     /// Seal `epoch` on the follower (persisted before it answers) and return
     /// its fragment of that epoch. With `seal = false`, only read it (the
-    /// `BreakNoSeal` mutation).
-    async fn seal(&self, follower: &str, epoch: Epoch, seal: bool) -> Result<Option<Fragment>>;
+    /// `BreakNoSeal` mutation). A follower whose disk is not `follower`'s
+    /// must not answer (an error): it cannot say what the lost disk held.
+    async fn seal(&self, follower: &Peer, epoch: Epoch, seal: bool) -> Result<Option<Fragment>>;
     /// Upload the follower's frames of `epoch` above `bucket_end`, if its
     /// fragment is contiguous with the bucket. Returns the new end.
     async fn recover(&self, follower: &str, epoch: Epoch, frag: Fragment, bucket_end: Txid) -> Result<Txid>;

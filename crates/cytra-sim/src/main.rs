@@ -27,8 +27,11 @@ struct Args {
     no_gc: bool,
     #[arg(long)]
     paged: bool,
+    /// Per-mille chance that a crash also loses the node's disk.
+    #[arg(long, default_value_t = 0)]
+    disk_loss: u64,
     /// One of: skip-ack-reread, skip-gc-reread, skip-prune-reread,
-    /// ack-one-follower, recover-without-seal, drop-owed.
+    /// ack-one-follower, recover-without-seal, drop-owed, forget-disks.
     #[arg(long)]
     mutation: Option<String>,
     /// Write <seed>.cp.jsonl and <seed>.fd.jsonl traces here.
@@ -45,6 +48,7 @@ fn mutation(name: &str) -> Mutations {
         "ack-one-follower" => m.ack_one_follower = true,
         "recover-without-seal" => m.recover_without_seal = true,
         "drop-owed" => m.drop_owed = true,
+        "forget-disks" => m.forget_disks = true,
         other => panic!("unknown mutation {other}"),
     }
     m
@@ -59,17 +63,19 @@ fn main() {
         compaction: !a.no_compaction,
         gc: !a.no_gc,
         paged: a.paged,
+        disk_loss: a.disk_loss,
         mutations: a.mutation.as_deref().map(mutation).unwrap_or_default(),
         trace: a.trace_dir.is_some(),
         ..Config::default()
     };
-    let (mut acked, mut fleet, mut takeovers, mut crashes) = (0, 0, 0, 0);
+    let (mut acked, mut fleet, mut takeovers, mut crashes, mut disks) = (0, 0, 0, 0, 0);
     for seed in a.seed_start..a.seed_start + a.seeds {
         let r = run(seed, &cfg);
         acked += r.acked;
         fleet += r.fleet_acks;
         takeovers += r.takeovers;
         crashes += r.crashes;
+        disks += r.disks_lost;
         if let Some(dir) = &a.trace_dir {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(format!("{seed}.cp.jsonl")), r.trace_cp.join("\n") + "\n").unwrap();
@@ -82,7 +88,7 @@ fn main() {
         }
     }
     println!(
-        "{} seeds, no violation; {acked} writes acknowledged ({fleet} fleet proofs), {takeovers} takeovers, {crashes} crashes",
+        "{} seeds, no violation; {acked} writes acknowledged ({fleet} fleet proofs), {takeovers} takeovers, {crashes} crashes, {disks} disks lost",
         a.seeds
     );
 }

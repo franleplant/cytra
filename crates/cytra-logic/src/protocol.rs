@@ -19,7 +19,7 @@
 //! acknowledging anything more (`Fenced`).
 
 use crate::env::{ChainView, Env, FrameAnswer, Opening};
-use crate::fleet::{choose_followers, may_reconfigure, Ensemble};
+use crate::fleet::{choose_followers, may_reconfigure, Ensemble, Peer};
 use crate::ownership::{self, Acquire};
 use crate::trace::{Action, Step};
 use crate::{gc, Cas, Epoch, Own, Txid};
@@ -165,21 +165,30 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
 
     // Recover every owed epoch: seal every follower that answers and upload
     // the longest fragment that continues the bucket. One sealed follower
-    // would suffice under write-all, but a follower can lose its disk; the
-    // longest answer is never shorter than an acknowledged frame unless
-    // every answering follower lost it.
+    // suffices under write-all: every follower holds every acknowledged
+    // frame. A follower that lost its disk is not one of them (its answer is
+    // an error, see `fleet::Peer`), so a takeover whose followers all lost
+    // their disks refuses here instead of serving without those writes.
     for owed in &own.recs {
         let mut answers = Vec::new();
+        let mut silent = Vec::new();
         for f in &owed.fol {
-            let Ok(frag) = env.seal(f, owed.epoch, !m.recover_without_seal).await else { continue };
+            let peer = Peer::named(f, &owed.disks);
+            let frag = match env.seal(&peer, owed.epoch, !m.recover_without_seal).await {
+                Ok(frag) => frag,
+                Err(e) => {
+                    silent.push(format!("{f}: {e:#}"));
+                    continue;
+                }
+            };
             env.trace(Step::new(Action::Seal { follower: f.clone() }, &me.node));
             answers.push((f.clone(), frag));
         }
         if answers.is_empty() {
             bail!(
-                "epoch {} may hold acknowledged writes only its followers have, and none of {:?} answers",
+                "epoch {} may hold acknowledged writes only its followers have, and none of them can answer ({})",
                 owed.epoch,
-                owed.fol
+                silent.join("; ")
             );
         }
         let end = env.epoch_end(owed.epoch).await?;
@@ -207,7 +216,7 @@ pub async fn activate<E: Env>(env: &E, opts: &Options) -> Result<Activated> {
     } else {
         vec![]
     };
-    let settled = ownership::settle(&own, followers);
+    let settled = ownership::settle(&own, &followers, m);
     let etag = match env.own_update(&etag, &settled).await? {
         Cas::Applied(etag) => etag,
         Cas::Conflict => {
@@ -317,9 +326,10 @@ impl Cell {
             return Ok(None);
         }
         for f in ens.followers.clone() {
+            let peer = self.own.follower(&f);
             let mut next = ens.confirmed.get(&f).copied().unwrap_or(ens.base) + 1;
             while next <= to {
-                match env.send_frame(&f, self.epoch, ens.base, next).await {
+                match env.send_frame(&peer, self.epoch, ens.base, next).await {
                     // The follower reports its own append (`StreamFrame`) when
                     // it happens; an answer may be lost after it.
                     Ok(FrameAnswer::Held(end)) => {
@@ -460,7 +470,14 @@ impl Cell {
         Ok(delete)
     }
 
-    /// Replace the followers (one stopped answering). Every frame is first
+    /// Whether own.json still names the followers as `live` has them: each
+    /// alive, with the disk it was named with.
+    pub fn followers_stand(&self, live: &[Peer]) -> bool {
+        self.own.fol.iter().all(|f| live.contains(&self.own.follower(f)))
+    }
+
+    /// Replace the followers (one stopped answering, or came back with
+    /// another disk). Every frame is first
     /// proven in the bucket, so the old followers hold nothing it lacks and
     /// the new ones start empty at its end.
     pub async fn reconfigure<E: Env>(&mut self, env: &E, exclude: &[String], k: usize) -> Result<()> {
@@ -469,26 +486,23 @@ impl Cell {
             bail!("frames remain unproven; cannot change followers");
         }
         let me = env.me().clone();
-        let live: Vec<String> = env
+        let live: Vec<Peer> = env
             .live_nodes()
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|n| !exclude.contains(n))
+            .filter(|p| !exclude.contains(&p.node))
             .collect();
         let fol = choose_followers(&format!("{}@{}", me.node, self.epoch), &me.node, &live, k);
-        if fol == self.ensemble.followers {
+        let next = ownership::with_followers(&self.own, &fol, env.mutations());
+        if next == self.own {
             return Ok(());
         }
-        let next = Own {
-            fol: fol.clone(),
-            ..self.own.clone()
-        };
         match env.own_update(&self.etag, &next).await {
             Ok(Cas::Applied(etag)) => {
                 self.etag = etag;
+                self.ensemble = Ensemble::new(next.fol.clone(), self.proven);
                 self.own = next;
-                self.ensemble = Ensemble::new(fol, self.proven);
                 env.trace(Step::new(Action::Reconfigure, &me.node).own(&self.own));
                 Ok(())
             }

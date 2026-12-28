@@ -744,14 +744,15 @@ impl ActiveCell {
             self.env.forget(&self.proto.ensemble.followers, self.epoch, self.proto.proven);
         }
         if self.fleet_misses >= 3 {
-            // A follower stopped answering: replace the dead ones (after
-            // every frame is proven in the bucket; Cell::reconfigure).
+            // A follower stopped answering: replace the dead ones, and name
+            // the new disk of one that lost its own (after every frame is
+            // proven in the bucket; Cell::reconfigure).
             self.fleet_misses = 0;
             let live = self.env.live_nodes().await.unwrap_or_default();
-            let dead: Vec<String> =
-                self.proto.ensemble.followers.iter().filter(|f| !live.contains(f)).cloned().collect();
-            if !dead.is_empty() {
-                tracing::info!(scope = %self.scope.display(), ?dead, "replacing followers that stopped answering");
+            let gone = |f: &&String| !live.iter().any(|p| p.node == **f);
+            let dead: Vec<String> = self.proto.ensemble.followers.iter().filter(gone).cloned().collect();
+            if !self.proto.followers_stand(&live) {
+                tracing::info!(scope = %self.scope.display(), ?dead, "replacing followers that stopped answering or lost their disk");
                 self.proto.reconfigure(&self.env, &dead, node.cfg.followers).await?;
             }
         }

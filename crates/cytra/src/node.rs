@@ -240,6 +240,8 @@ impl Node {
             bail!("advertise address is not set");
         }
         std::fs::create_dir_all(cfg.data_dir.join("cells"))?;
+        // Before the lease, which names its disk.
+        let follower = crate::follower::FollowerStore::new(cfg.data_dir.join("follower"))?;
         bucket
             .self_test()
             .await
@@ -268,6 +270,7 @@ impl Node {
             resident_cells: 0,
             capacity: cfg.max_resident,
             starting: true,
+            disk: Some(follower.disk().to_string()),
         };
         // The new session replaces the previous one conditionally: if the
         // previous process is somehow still renewing, one of the two loses
@@ -297,7 +300,7 @@ impl Node {
             engine,
             asset_cache: crate::assets::AssetCache::new(cfg.asset_cache_bytes),
             ws: Default::default(),
-            follower: crate::follower::FollowerStore::new(cfg.data_dir.join("follower"))?,
+            follower,
             spec_trace: cfg.trace_dir.as_deref().map(crate::spectrace::sink),
             peers: RwLock::new(Vec::new()),
             seen_nonces: Mutex::new((HashMap::new(), 0)),
@@ -483,6 +486,7 @@ impl Node {
             resident_cells: 0,
             capacity: self.cfg.max_resident,
             starting: false,
+            disk: Some(self.follower.disk().to_string()),
         };
         let (bucket, key) = (self.bucket.for_leases(), lease_key(&self.cfg.node_id));
         match tokio::time::timeout(Duration::from_secs(2), bucket.update_json(&key, &etag, &tombstone)).await {
@@ -1077,6 +1081,7 @@ impl Node {
                 resident_cells: self.cells.lock().unwrap().len(),
                 capacity: self.cfg.max_resident,
                 starting: !self.is_serving(),
+                disk: Some(self.follower.disk().to_string()),
             };
             let mut etag = self.lease_etag.lock().await;
             // A renewal must land while the lease it extends is still valid:

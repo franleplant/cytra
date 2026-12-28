@@ -6,9 +6,13 @@
 //! [`FollowerCell`]: seal mark and fragments. Every answer is given only
 //! after the frame or the seal is durable, which is what makes a fleet
 //! acknowledgement as strong as the bucket's (specs/FleetDurability.tla).
+//!
+//! `disk.id` beside them is the store's identity ([`FollowerStore::disk`]):
+//! a store that lost its directory is another one, and refuses requests
+//! meant for the disk that was named in own.json.
 
 use anyhow::{Context, Result};
-use cytra_logic::fleet::{Accepted, FollowerCell, Fragment, Refusal};
+use cytra_logic::fleet::{same_disk, Accepted, FollowerCell, Fragment, Refusal};
 use cytra_logic::{Epoch, Txid};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -19,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 pub struct FollowerStore {
     root: PathBuf,
+    disk: String,
     // One lock per cell: a cell's frames and state change one request at a
     // time, while different cells, which share nothing on disk, append in
     // parallel. (A single lock made every cell on a node wait behind each
@@ -41,6 +46,9 @@ pub struct FrameReq {
     /// The owner's node session (binds the fragment to this incarnation).
     #[serde(default)]
     pub owner_session: String,
+    /// The disk own.json names for this follower.
+    #[serde(default)]
+    pub disk: Option<String>,
     pub epoch: Epoch,
     pub base: Txid,
     pub txid: Txid,
@@ -61,6 +69,9 @@ pub struct SealReq {
     pub cell: String,
     pub epoch: Epoch,
     pub seal: bool,
+    /// The disk own.json names for this follower.
+    #[serde(default)]
+    pub disk: Option<String>,
 }
 
 /// `POST /peer/fetch`: one held frame.
@@ -283,16 +294,55 @@ fn write_durable(fs: &dyn Fs, path: &Path, bytes: &[u8]) -> std::io::Result<()> 
     fs.fsync(parent(path))
 }
 
+/// Read the store's identity, or give a new store one. It is durable before
+/// the node tells anyone, so an identity in own.json outlives a power cut
+/// exactly when the store does.
+fn disk_id(fs: &dyn Fs, root: &Path) -> Result<String> {
+    let path = root.join("disk.id");
+    match std::fs::read_to_string(&path) {
+        Ok(id) if !id.is_empty() => Ok(id),
+        Ok(_) => anyhow::bail!("{} is empty", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            write_durable(fs, &path, id.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+            fs.fsync(parent(root))?;
+            fs.flush()?;
+            Ok(id)
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 impl FollowerStore {
     pub fn new(root: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&root)?;
         let fs = Arc::new(RealFs::new(&root)?);
-        Ok(Self::with_fs(root, fs))
+        let disk = disk_id(&*fs, &root)?;
+        Ok(Self::with_fs(root, disk, fs))
     }
 
-    fn with_fs(root: PathBuf, fs: Arc<dyn Fs>) -> Self {
+    /// This store's identity: random, written when the store is created, and
+    /// lost together with the frames.
+    pub fn disk(&self) -> &str {
+        &self.disk
+    }
+
+    /// Refuse a request meant for another disk under this node's name.
+    fn check_disk(&self, named: Option<&str>) -> Result<()> {
+        if !same_disk(named, &self.disk) {
+            anyhow::bail!(
+                "this node's follower disk is {}, not {}: the disk that held the frames was replaced",
+                self.disk,
+                named.unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
+
+    fn with_fs(root: PathBuf, disk: String, fs: Arc<dyn Fs>) -> Self {
         FollowerStore {
             root,
+            disk,
             fs: fs.clone(),
             flusher: Flusher::new(fs),
             locks: Mutex::new(HashMap::new()),
@@ -375,6 +425,7 @@ impl FollowerStore {
     /// Hold frame `txid` of `epoch`: the frame is on disk before the state
     /// that claims it.
     pub fn append(&self, r: &FrameReq) -> Result<Result<Accepted, Refusal>> {
+        self.check_disk(r.disk.as_deref())?;
         let lock = self.lock(&r.cell);
         let _g = lock.lock().unwrap();
         let mut st = self.load(&r.cell)?;
@@ -403,6 +454,7 @@ impl FollowerStore {
 
     /// Seal through `epoch` (persisted) and report its fragment.
     pub fn seal(&self, r: &SealReq) -> Result<Option<Fragment>> {
+        self.check_disk(r.disk.as_deref())?;
         let lock = self.lock(&r.cell);
         let _g = lock.lock().unwrap();
         let mut st = self.load(&r.cell)?;
@@ -609,13 +661,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let fs = Arc::new(RecFs { real: RealFs::new(&root).unwrap(), ops: Mutex::new(Vec::new()) });
-        let store = FollowerStore::with_fs(root.clone(), fs.clone());
+        let store = FollowerStore::with_fs(root.clone(), "d".into(), fs.clone());
         let cell = "workflow/checkout/fl-o1";
         let data = |epoch: Epoch, txid: Txid| vec![(epoch * 16 + txid) as u8; 64];
         let req = |epoch, base, txid| FrameReq {
             cell: cell.into(),
             owner: "a".into(),
             owner_session: format!("s{epoch}"),
+            disk: None,
             epoch,
             base,
             txid,
@@ -628,7 +681,7 @@ mod tests {
             assert_eq!(flushes() - before, 1, "frame {txid} cost one device flush");
             fs.log(Op::Answered { epoch: 1, txid, sealed: 0 });
         }
-        let frag = store.seal(&SealReq { cell: cell.into(), epoch: 1, seal: true }).unwrap().unwrap();
+        let frag = store.seal(&SealReq { cell: cell.into(), epoch: 1, seal: true, disk: None }).unwrap().unwrap();
         assert_eq!((frag.base, frag.end), (0, 4));
         fs.log(Op::Answered { epoch: 1, txid: 4, sealed: 1 });
         for txid in 3..=5 {
@@ -676,12 +729,42 @@ mod tests {
     }
 
     #[test]
+    fn a_store_keeps_its_identity_and_a_new_one_refuses_what_was_meant_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("follower");
+        let first = FollowerStore::new(root.clone()).unwrap().disk().to_string();
+        let frame = |disk: &str| FrameReq {
+            cell: "c".into(),
+            owner: "a".into(),
+            owner_session: "s".into(),
+            disk: Some(disk.into()),
+            epoch: 1,
+            base: 0,
+            txid: 1,
+            data: vec![1],
+        };
+        let seal = |disk: &str| SealReq { cell: "c".into(), epoch: 1, seal: true, disk: Some(disk.into()) };
+        let s = FollowerStore::new(root.clone()).unwrap();
+        assert_eq!(s.disk(), first, "a restart keeps it");
+        assert!(s.append(&frame(&first)).unwrap().is_ok());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        let s = FollowerStore::new(root).unwrap();
+        assert_ne!(s.disk(), first);
+        assert!(s.append(&frame(&first)).is_err() && s.seal(&seal(&first)).is_err());
+        assert_eq!(s.load("c").unwrap(), FollowerCell::default(), "a refused request changes nothing");
+        assert!(s.append(&frame(s.disk())).unwrap().is_ok());
+        assert_eq!(s.seal(&seal(s.disk())).unwrap(), Some(Fragment { base: 0, end: 1 }));
+    }
+
+    #[test]
     fn frames_and_seals_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let req = |txid| FrameReq {
             cell: "actor/C/x".into(),
             owner: "a".into(),
             owner_session: "s".into(),
+            disk: None,
             epoch: 3,
             base: 10,
             txid,
@@ -693,7 +776,7 @@ mod tests {
             assert!(s.append(&req(12)).unwrap().is_ok());
         }
         let s = FollowerStore::new(dir.path().into()).unwrap();
-        let frag = s.seal(&SealReq { cell: "actor/C/x".into(), epoch: 3, seal: true }).unwrap();
+        let frag = s.seal(&SealReq { cell: "actor/C/x".into(), epoch: 3, seal: true, disk: None }).unwrap();
         assert_eq!(frag, Some(Fragment { base: 10, end: 12 }));
         assert!(matches!(s.append(&req(13)).unwrap(), Err(Refusal::Sealed { .. })));
         let got = s.fetch(&FetchReq { cell: "actor/C/x".into(), epoch: 3, txid: 12 }).unwrap();
@@ -708,6 +791,7 @@ mod tests {
             cell: "c".into(),
             owner: "a".into(),
             owner_session: "s".into(),
+            disk: None,
             epoch,
             base: 0,
             txid,

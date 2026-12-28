@@ -440,6 +440,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "cytra-fuzz"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "celld-ltx",
+ "cytra-logic",
+ "cytra-sim",
+ "futures-util",
+ "libfuzzer-sys",
+ "local-s3",
+ "object_store",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "cytra-logic"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cytra-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "cytra-logic",
+ "futures-util",
+ "serde_json",
+]
+
+[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1108,6 +1145,7 @@ dependencies = [
  "clap",
  "hex",
  "httpdate",
+ "libc",
  "md-5",
  "percent-encoding",
  "quick-xml 0.37.5",
@@ -1526,43 +1564,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "cytra-fuzz"
-version = "0.0.0"
-dependencies = [
- "arbitrary",
- "celld-ltx",
- "futures-util",
- "libfuzzer-sys",
- "local-s3",
- "object_store",
- "cytra-logic",
- "cytra-sim",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "cytra-logic"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "cytra-sim"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "futures-util",
- "cytra-logic",
- "serde_json",
 ]
 
 [[package]]

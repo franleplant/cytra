@@ -427,7 +427,7 @@ mod opt_b64 {
 
 /// The ownership record `cells/<scope>/own.json` (see [`cytra_logic::Own`]).
 /// A record with an empty `node` is released: any node may acquire it at
-/// `epoch + 1`. `fol` and `recs` carry fleet durability.
+/// `epoch + 1`. `fol`, `disks` and `recs` carry fleet durability.
 pub type OwnRecord = cytra_logic::Own;
 
 /// Bytes as base64 in JSON.
@@ -452,6 +452,10 @@ pub struct NodeLease {
     /// peers hand it no queue batches yet.
     #[serde(default)]
     pub starting: bool,
+    /// The identity of the node's follower disk, for owners that name it a
+    /// follower ([`cytra_logic::fleet::Peer`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<String>,
 }
 
 /// Between nodes: dispatch an event to a cell the receiver owns.

@@ -58,6 +58,8 @@ pub enum Action {
     FleetAck,
     Reconfigure,
     Restart,
+    /// The disk of a node that is down is replaced by an empty one.
+    LoseDisk,
 }
 
 impl Action {
@@ -87,6 +89,7 @@ impl Action {
             Action::FleetAck => "FleetAck",
             Action::Reconfigure => "Reconfigure",
             Action::Restart => "Restart",
+            Action::LoseDisk => "LoseDisk",
         }
     }
 
@@ -94,7 +97,7 @@ impl Action {
         use Action::*;
         match spec {
             Spec::CellPersistence => {
-                !matches!(self, Seal { .. } | Recover | Settle | StreamFrame { .. } | FleetAck | Reconfigure | Restart)
+                !matches!(self, Seal { .. } | Recover | Settle | StreamFrame { .. } | FleetAck | Reconfigure | Restart | LoseDisk)
             }
             Spec::FleetDurability => !matches!(
                 self,

@@ -95,6 +95,98 @@ async fn a_recovery_that_cannot_finish_keeps_its_epoch() {
     f.node.shutdown().await;
 }
 
+/// A follower that comes back under its name with an empty disk does not
+/// hold what it acknowledged. The takeover must refuse to serve without
+/// those writes, not mistake the empty answer for "nothing is owed".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_back_with_an_empty_disk_does_not_pass_for_the_old_one() {
+    let fleet = Fleet::new(&[]).await;
+    let (oa, ob) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (oa2, ob2) = (oa.clone(), ob.clone());
+    let a = fleet.node("a", move |c| c.fail_uploads = Some(oa2)).await;
+    let b = fleet.node("b", move |c| c.fail_uploads = Some(ob2)).await;
+    let scope = Scope::actor("Counter", "wiped");
+    assert_eq!(post(&a, "/counter/wiped/inc").await.1, "1");
+    let rec = fleet.owner(&scope).await.unwrap();
+    let (owner, other, outage) = if rec.node == "a" { (a, b, oa) } else { (b, a, ob) };
+    let follower = other.node.cfg.node_id.clone();
+    assert_eq!(rec.fol, vec![follower.clone()]);
+    // Only the follower can prove these writes.
+    outage.store(true, Ordering::SeqCst);
+    for n in 2..=3 {
+        assert_eq!(post(&owner, "/counter/wiped/inc").await.1, n.to_string());
+    }
+    // The owner dies, and the follower returns without its disk.
+    owner.node.fence("test: simulated crash");
+    other.node.shutdown().await;
+    drop(other);
+    let dir = fleet.dir.path().join(&follower);
+    let kept = fleet.dir.path().join("kept");
+    std::fs::rename(&dir, &kept).unwrap();
+    let other = fleet.node(&follower, |_| {}).await;
+
+    let mut tries = 0;
+    let until = std::time::Instant::now() + Duration::from_secs(25);
+    while std::time::Instant::now() < until && tries < 4 {
+        let (s, body) = get(&other, "/counter/wiped").await;
+        assert_ne!(s, 200, "served without the acknowledged writes: {body}");
+        if fleet.owner(&scope).await.unwrap().node == follower {
+            tries += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(tries >= 4, "no takeover was tried");
+    assert!(!fleet.owner(&scope).await.unwrap().recs.is_empty(), "the recovery is still owed");
+
+    // The original disk is found: nothing was lost.
+    other.node.shutdown().await;
+    drop(other);
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::rename(&kept, &dir).unwrap();
+    let other = fleet.node(&follower, |_| {}).await;
+    let mut body = String::new();
+    eventually("the takeover recovers", Duration::from_secs(20), async || {
+        let (s, b) = get(&other, "/counter/wiped").await;
+        body = b;
+        s == 200
+    })
+    .await;
+    assert_eq!(value(&body), 3, "acknowledged writes lost: {body}");
+    assert!(fleet.owner(&scope).await.unwrap().recs.is_empty());
+}
+
+/// A follower that restarts with an empty disk while the owner lives holds
+/// no frame for it until the owner has named the new disk in own.json; then
+/// the fleet proof works again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followers_new_disk_is_named_before_it_counts() {
+    let fleet = Fleet::new(&[]).await;
+    let a = fleet.node("a", |_| {}).await;
+    let b = fleet.node("b", |_| {}).await;
+    let scope = Scope::actor("Counter", "swap");
+    assert_eq!(post(&a, "/counter/swap/inc").await.1, "1");
+    let before = fleet.owner(&scope).await.unwrap();
+    let (owner, other) = if before.node == "a" { (a, b) } else { (b, a) };
+    let follower = other.node.cfg.node_id.clone();
+    other.node.shutdown().await;
+    drop(other);
+    std::fs::remove_dir_all(fleet.dir.path().join(&follower)).unwrap();
+    let other = fleet.node(&follower, |_| {}).await;
+    assert_ne!(before.disks.get(&follower).map(String::as_str), Some(other.node.follower.disk()));
+
+    let mut n = 1;
+    eventually("the new disk is named", Duration::from_secs(30), async || {
+        n += 1;
+        assert_eq!(post(&owner, "/counter/swap/inc").await.1, n.to_string());
+        let now = fleet.owner(&scope).await.unwrap();
+        now.fol == [follower.clone()] && now.disks.get(&follower).map(String::as_str) == Some(other.node.follower.disk())
+    })
+    .await;
+    let rec = fleet.owner(&scope).await.unwrap();
+    assert_eq!((rec.node, rec.epoch), (before.node, before.epoch), "the same owner, in the same epoch");
+    assert_eq!(value(&get(&owner, "/counter/swap").await.1), n);
+}
+
 /// A transient full disk at the follower holds a takeover up only while it
 /// lasts: the seal cannot be written, so the recovery fails and is retried
 /// (in the same epoch); once writes succeed again, the same running nodes

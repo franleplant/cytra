@@ -18,7 +18,12 @@
 (*  - a takeover keeps owed recoveries in the record until they are        *)
 (*    uploaded (the recovery gate), so a takeover that crashes midway      *)
 (*    cannot drop them;                                                    *)
-(*  - changing followers first proves every local frame in the bucket.     *)
+(*  - changing followers first proves every local frame in the bucket;     *)
+(*  - own.json names each follower together with the identity of its       *)
+(*    disk, and only that disk may accept its frames or answer a seal.     *)
+(*    A node that lost its disk comes back under its name without the      *)
+(*    frames it acknowledged and without its seal marks; its empty answer  *)
+(*    would otherwise pass for "nothing is owed".                          *)
 (*                                                                         *)
 (* Bucket contents are simplified to a durable prefix of each epoch's log  *)
 (* (the epoch chain itself is checked in CellPersistence.tla).             *)
@@ -33,6 +38,8 @@
 (*   FleetAck     write-all acknowledgement                                *)
 (*   Upload/Prove the bucket proof                                         *)
 (*   Reconfigure  replace followers after the bucket holds every frame     *)
+(*   LoseDisk     a node's disk is replaced by an empty one while it is    *)
+(*                down (the follower store creates a new identity)         *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -41,7 +48,9 @@ CONSTANTS Nodes, None, MaxEpoch, MaxTxid, MaxCrashes, MaxFollowers,
   BreakNoSeal,       \* recovery reads a follower without sealing it
   BreakRecGate,      \* a takeover replaces owed recoveries with its own followers
   BreakReconfTier,   \* reconfigure without first proving frames in the bucket
-  BreakSealCheck     \* a follower accepts frames regardless of its seal mark
+  BreakSealCheck,    \* a follower accepts frames regardless of its seal mark
+  MaxDiskLosses,
+  BreakDiskId        \* a follower answers whatever disk own.json named
 
 Epochs == 1..MaxEpoch
 Range(s) == {s[i] : i \in DOMAIN s}
@@ -60,14 +69,24 @@ VARIABLES
   acked,
   st, ep, upl, first, fbase,
   folOf,    \* the followers a node named for its epoch (its belief)
-  conf, owed, up, crashes, writers
+  conf, owed, up, crashes, writers,
+  losses,   \* how many disks were lost
+  gone      \* [Epochs -> SUBSET Nodes]: nodes whose disk is not the one that
+            \* own.json named for the epoch (different identities, abstracted)
 
+disks == <<losses, gone>>
 vars == <<own, bucket, wlog, flog, flb, got, sealed, acked, st, ep, upl, first,
-          fbase, folOf, conf, owed, up, crashes, writers>>
+          fbase, folOf, conf, owed, up, crashes, writers, losses, gone>>
 
 Mine(n) == own.owner = n /\ own.epoch = ep[n]
 Others(n) == Nodes \ {n}
 FolChoices(n) == {s \in SUBSET Others(n) : Cardinality(s) <= MaxFollowers}
+
+\* Which of the followers named now no longer have the disk they are named
+\* with: none, or, once disks get lost, any of them (the lease that told the
+\* owner about the disk may be out of date).
+Gone(fol) == IF losses = 0 THEN {{}} ELSE SUBSET fol
+SameDisk(f, e) == BreakDiskId \/ f \notin gone[e]
 
 Init ==
   /\ own = [owner |-> None, epoch |-> 0, fol |-> {}, recs |-> {}]
@@ -88,6 +107,8 @@ Init ==
   /\ owed = [n \in Nodes |-> {}]
   /\ up = [n \in Nodes |-> TRUE]
   /\ crashes = 0
+  /\ losses = 0
+  /\ gone = [e \in Epochs |-> {}]
   /\ writers = [e \in Epochs |-> {}]
 
 \* activate(): the epoch advances; recoveries the previous owner still owed,
@@ -104,7 +125,7 @@ Acquire(n) ==
   /\ conf' = [conf EXCEPT ![n] = [f \in Nodes |-> 0]]
   /\ writers' = [writers EXCEPT ![own.epoch + 1] = @ \cup {n}]
   /\ got' = [got EXCEPT ![n] = {}]
-  /\ UNCHANGED <<bucket, wlog, flog, sealed, acked, upl, first, fbase, up, crashes, flb, folOf>>
+  /\ UNCHANGED <<bucket, wlog, flog, sealed, acked, upl, first, fbase, up, crashes, flb, folOf, disks>>
 
 \* Recovery of one owed epoch, in two requests. Seal: one of the epoch's
 \* followers persists the seal and answers with its fragment (it must be up
@@ -113,10 +134,11 @@ Seal(n, f) ==
   /\ st[n] = "recovering" /\ up[n] /\ up[f]
   /\ \E r \in owed[n] :
        /\ f \in r.fol
+       /\ SameDisk(f, r.epoch)
        \* Every follower that answers may be sealed and read.
        /\ sealed' = IF BreakNoSeal THEN sealed ELSE [sealed EXCEPT ![f] = Max(@, r.epoch)]
        /\ got' = [got EXCEPT ![n] = @ \cup {[epoch |-> r.epoch, base |-> flb[f][r.epoch], end |-> flog[f][r.epoch]]}]
-  /\ UNCHANGED <<own, bucket, wlog, flog, flb, acked, st, ep, upl, first, fbase, conf, owed, up, crashes, writers, folOf>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, flb, acked, st, ep, upl, first, fbase, conf, owed, up, crashes, writers, folOf, disks>>
 
 \* Upload one fragment read (the code takes the longest): only a fragment
 \* that continues what the bucket holds; otherwise recovery fails closed
@@ -130,7 +152,7 @@ RecoverUpload(n) ==
        /\ bucket' = [bucket EXCEPT ![g.epoch] = Max(@, g.end)]
        /\ owed' = [owed EXCEPT ![n] = @ \ {r}]
        /\ got' = [got EXCEPT ![n] = {x \in @ : x.epoch # g.epoch}]
-  /\ UNCHANGED <<own, wlog, flog, flb, sealed, acked, st, ep, upl, first, fbase, conf, up, crashes, writers, folOf>>
+  /\ UNCHANGED <<own, wlog, flog, flb, sealed, acked, st, ep, upl, first, fbase, conf, up, crashes, writers, folOf, disks>>
 
 \* Every owed recovery is in the bucket: clear `rec` and name this epoch's
 \* followers, by CAS. Followers are named before any fleet ack can count.
@@ -140,10 +162,11 @@ Settle(n) ==
      THEN \E fol \in FolChoices(n) :
             /\ own' = [own EXCEPT !.fol = fol, !.recs = {}]
             /\ folOf' = [folOf EXCEPT ![n] = fol]
+            /\ \E g \in Gone(fol) : gone' = [gone EXCEPT ![ep[n]] = g]
             /\ st' = [st EXCEPT ![n] = "restoring"]
      ELSE /\ st' = [st EXCEPT ![n] = "idle"]
-          /\ UNCHANGED <<own, folOf, got>>
-  /\ UNCHANGED <<bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, got>>
+          /\ UNCHANGED <<own, folOf, got, gone>>
+  /\ UNCHANGED <<bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, got, losses>>
 
 \* Restore the newest epoch below ours that the bucket holds; our epoch's
 \* first object is the snapshot plus a marker at cut + 1.
@@ -160,7 +183,7 @@ Restore(n) ==
         /\ fbase' = [fbase EXCEPT ![n] = Len(log) + 1]
         /\ upl' = [upl EXCEPT ![n] = 0]
   /\ st' = [st EXCEPT ![n] = "opening"]
-  /\ UNCHANGED <<own, bucket, flog, sealed, acked, ep, conf, owed, up, crashes, writers, flb, folOf, got>>
+  /\ UNCHANGED <<own, bucket, flog, sealed, acked, ep, conf, owed, up, crashes, writers, flb, folOf, got, disks>>
 
 \* The first upload is the whole image through the marker; later ones add
 \* one frame. Unconditional, into our epoch.
@@ -170,18 +193,18 @@ Upload(n) ==
   /\ LET to == IF upl[n] = 0 THEN first[n] ELSE upl[n] + 1
      IN /\ upl' = [upl EXCEPT ![n] = to]
         /\ bucket' = [bucket EXCEPT ![ep[n]] = Max(@, to)]
-  /\ UNCHANGED <<own, wlog, flog, sealed, acked, st, ep, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got>>
+  /\ UNCHANGED <<own, wlog, flog, sealed, acked, st, ep, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got, disks>>
 
 ProveOpen(n) ==
   /\ st[n] = "opening" /\ up[n] /\ upl[n] >= first[n]
   /\ st' = [st EXCEPT ![n] = IF Mine(n) THEN "active" ELSE "idle"]
-  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got, disks>>
 
 Write(n) ==
   /\ st[n] = "active" /\ up[n]
   /\ Len(wlog[ep[n]]) < MaxTxid
   /\ wlog' = [wlog EXCEPT ![ep[n]] = Append(@, <<ep[n], Len(@) + 1>>)]
-  /\ UNCHANGED <<own, bucket, flog, sealed, acked, st, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got>>
+  /\ UNCHANGED <<own, bucket, flog, sealed, acked, st, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got, disks>>
 
 \* The bucket proof.
 Prove(n) ==
@@ -191,7 +214,7 @@ Prove(n) ==
           /\ UNCHANGED st
      ELSE /\ st' = [st EXCEPT ![n] = "idle"]
           /\ UNCHANGED acked
-  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, ep, upl, first, fbase, conf, owed, up, crashes, writers, flb, folOf, got, disks>>
 
 \* The owner streams the next frame to one of its followers, which appends
 \* it (fsync) only if the epoch is above its seal mark. A follower's fragment
@@ -202,11 +225,12 @@ StreamFrame(n, f) ==
   /\ LET e == ep[n]
          have == Max(flog[f][e], fbase[n])
      IN /\ have < Len(wlog[e])
+        /\ SameDisk(f, e)
         /\ BreakSealCheck \/ e > sealed[f]
         /\ flog' = [flog EXCEPT ![f][e] = have + 1]
         /\ flb' = [flb EXCEPT ![f][e] = IF flog[f][e] = 0 THEN fbase[n] ELSE @]
         /\ conf' = [conf EXCEPT ![n][f] = have + 1]
-  /\ UNCHANGED <<own, bucket, wlog, sealed, acked, st, ep, upl, first, fbase, owed, up, crashes, writers, folOf, got>>
+  /\ UNCHANGED <<own, bucket, wlog, sealed, acked, st, ep, upl, first, fbase, owed, up, crashes, writers, folOf, got, disks>>
 
 \* The fleet proof. Write-all: every follower the owner named confirmed the
 \* frame. The owner acts on its belief; safety comes from seal marks and lost
@@ -219,7 +243,7 @@ FleetAck(n) ==
          reach == IF BreakAckOne THEN Highest(confs) ELSE Lowest(confs)
      IN /\ reach > first[n]
         /\ acked' = acked \cup {wlog[ep[n]][i] : i \in first[n]..reach}
-  /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, st, ep, upl, first, fbase, folOf, conf, owed, up, crashes, writers, got>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, st, ep, upl, first, fbase, folOf, conf, owed, up, crashes, writers, got, disks>>
 
 \* Replace the followers (one died, or none were live at activation): first
 \* every local frame is in the bucket and proven, then a CAS names the new
@@ -229,15 +253,16 @@ Reconfigure(n) ==
   /\ BreakReconfTier \/ (upl[n] = Len(wlog[ep[n]]) /\ bucket[ep[n]] >= Len(wlog[ep[n]]))
   /\ IF Mine(n)
      THEN \E fol \in FolChoices(n) :
-            /\ fol # folOf[n]
+            /\ fol # folOf[n] \/ fol \cap gone[ep[n]] # {}
+            /\ \E g \in Gone(fol) : gone' = [gone EXCEPT ![ep[n]] = g]
             /\ own' = [own EXCEPT !.fol = fol]
             /\ folOf' = [folOf EXCEPT ![n] = fol]
             /\ fbase' = [fbase EXCEPT ![n] = Len(wlog[ep[n]])]
             /\ conf' = [conf EXCEPT ![n] = [f \in Nodes |-> 0]]
             /\ UNCHANGED st
      ELSE /\ st' = [st EXCEPT ![n] = "idle"]
-          /\ UNCHANGED <<own, folOf, fbase, conf, got>>
-  /\ UNCHANGED <<bucket, wlog, flog, flb, sealed, acked, ep, upl, first, owed, up, crashes, writers, got>>
+          /\ UNCHANGED <<own, folOf, fbase, conf, got, gone>>
+  /\ UNCHANGED <<bucket, wlog, flog, flb, sealed, acked, ep, upl, first, owed, up, crashes, writers, got, losses>>
 
 \* Idle eviction: everything uploaded, then release by CAS. The bucket holds
 \* every frame, so the record names no followers.
@@ -247,7 +272,7 @@ Release(n) ==
   /\ own' = IF Mine(n) THEN [own EXCEPT !.owner = None, !.fol = {}] ELSE own
   /\ st' = [st EXCEPT ![n] = "idle"]
   /\ folOf' = [folOf EXCEPT ![n] = {}]
-  /\ UNCHANGED <<bucket, wlog, flog, flb, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, got>>
+  /\ UNCHANGED <<bucket, wlog, flog, flb, sealed, acked, ep, upl, first, fbase, conf, owed, up, crashes, writers, got, disks>>
 
 \* A process dies: its local state is gone, its disk (follower fragments and
 \* seal marks) survives. It may come back later.
@@ -259,11 +284,22 @@ Crash(n) ==
   /\ owed' = [owed EXCEPT ![n] = {}]
   /\ got' = [got EXCEPT ![n] = {}]
   /\ crashes' = crashes + 1
-  /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, acked, ep, upl, first, fbase, conf, writers>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, acked, ep, upl, first, fbase, conf, writers, disks>>
 Restart(n) ==
   /\ ~up[n]
   /\ up' = [up EXCEPT ![n] = TRUE]
-  /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, acked, st, ep, upl, first, fbase, folOf, conf, owed, crashes, writers, got>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, flb, sealed, acked, st, ep, upl, first, fbase, folOf, conf, owed, crashes, writers, got, disks>>
+
+\* The disk of a node that is down is lost: its fragments and seal marks are
+\* gone, and the empty disk it returns with is not the one any epoch named.
+LoseDisk(n) ==
+  /\ ~up[n] /\ losses < MaxDiskLosses
+  /\ losses' = losses + 1
+  /\ gone' = [e \in Epochs |-> gone[e] \cup {n}]
+  /\ flog' = [flog EXCEPT ![n] = [e \in Epochs |-> 0]]
+  /\ flb' = [flb EXCEPT ![n] = [e \in Epochs |-> 0]]
+  /\ sealed' = [sealed EXCEPT ![n] = 0]
+  /\ UNCHANGED <<own, bucket, wlog, got, acked, st, ep, upl, first, fbase, folOf, conf, owed, up, crashes, writers>>
 
 \* An activation whose recovery could not finish (a follower did not
 \* answer) is abandoned, and a later one continues the record it acquired:
@@ -280,13 +316,14 @@ Resume(n) ==
   /\ owed' = [owed EXCEPT ![n] = own.recs]
   /\ got' = [got EXCEPT ![n] = {}]
   /\ conf' = [conf EXCEPT ![n] = [f \in Nodes |-> 0]]
-  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, up, crashes, flb, folOf, writers>>
+  /\ UNCHANGED <<own, bucket, wlog, flog, sealed, acked, ep, upl, first, fbase, up, crashes, flb, folOf, writers, disks>>
 
 Next ==
   \/ \E n \in Nodes :
        \/ Acquire(n) \/ RecoverUpload(n) \/ Settle(n) \/ Restore(n) \/ Upload(n)
        \/ ProveOpen(n) \/ Write(n) \/ Prove(n) \/ FleetAck(n)
        \/ Reconfigure(n) \/ Release(n) \/ Crash(n) \/ Restart(n) \/ Resume(n)
+       \/ LoseDisk(n)
   \/ \E n, f \in Nodes : StreamFrame(n, f) \/ Seal(n, f)
 
 Spec == Init /\ [][Next]_vars

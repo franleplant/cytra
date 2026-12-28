@@ -23,7 +23,7 @@ on real nodes cover the rest. `just verify` runs all of them.
 | spec | what it models |
 | --- | --- |
 | `CellPersistence.tla` | own.json and fencing epochs, LTX uploads into epoch prefixes, restore along the epoch chain with continuation markers, the bucket proof, paged activations, in-epoch snapshots with L0 pruning, epoch GC, release, crashes |
-| `FleetDurability.tla` | follower ensembles named in own.json, write-all fleet acknowledgement, persisted seal marks, recovery that seals before it reads, the recovery gate (owed epochs stay in own.json until uploaded), follower reconfiguration |
+| `FleetDurability.tla` | follower ensembles named in own.json, write-all fleet acknowledgement, persisted seal marks, recovery that seals before it reads, the recovery gate (owed epochs stay in own.json until uploaded), follower reconfiguration, followers that lose their disk and come back under the same name |
 
 Both grant a linearizable store and allow a takeover at any moment, so
 safety rests on conditional writes and re-reads, never on leases or clocks.
@@ -37,14 +37,15 @@ pinned verdict:
 | --- | --- | --- |
 | CellPersistence, 2 nodes, 3 epochs, 3 txids, 1 crash | exhaustive | pass (13.7M distinct states) |
 | CellPersistence, 4 txids | exhaustive, once | pass (424M distinct states, before the GC-subset refinement) |
-| FleetDurability, 3 nodes, 3 epochs, 3 txids, 1 crash | exhaustive | pass (5.7M distinct states) |
-| larger bounds (two crashes, two followers) | seeded simulation | pass |
+| FleetDurability, 3 nodes, 3 epochs, 3 txids, 1 crash | exhaustive | pass (6.0M distinct states) |
+| FleetDurability with a lost disk, 3 nodes, 3 epochs, 2 txids, 1 crash | exhaustive | pass |
+| larger bounds (two crashes, two followers, two lost disks) | seeded simulation | pass |
 | `BlindAcquire` (read, then unconditional write of own.json) | simulation | `OneWriterPerEpoch` violated |
 | `BreakReread` (acknowledge without re-reading own.json) | simulation | `NoLostAck` violated |
 | `BreakLink` (accept a chain link without clipping to the cut) | simulation, 4 epochs | `NoFault` violated |
 | `BreakGCReread`, `BreakGCPinned`, `BreakPruneReread` | simulation | `NoFault` violated |
 | `BreakResume` (resume an epoch that already restored, wrote or uploaded) | simulation | `NoLostAck` violated |
-| `BreakAckOne`, `BreakNoSeal`, `BreakRecGate`, `BreakReconfTier`, `BreakSealCheck` | simulation | `NoLostAck` violated |
+| `BreakAckOne`, `BreakNoSeal`, `BreakRecGate`, `BreakReconfTier`, `BreakSealCheck`, `BreakDiskId` | simulation | `NoLostAck` violated |
 | `BreakNoMarker` with `BreakGCOwnTop` | simulation | pass (see below) |
 
 Each broken variant must keep producing its counterexample: a checker that
@@ -72,11 +73,13 @@ the bucket and celld-ltx; the simulator implements it with:
 - a seeded scheduler that interleaves the nodes at every request;
 - latency, requests that fail before reaching the store, responses lost
   after the store applied them, crashes at any scheduling point, pauses
-  long enough for a lease to lapse, and restarts.
+  long enough for a lease to lapse, restarts, and restarts with an empty
+  follower disk.
 
 Ghost state checks the promises after every step. A run is a function of
 its seed. `cargo test` runs thousands of seeds per configuration
-(persistence, paged persistence, one and two followers); `just dst 100000`
+(persistence, paged persistence, one and two followers, with and without
+lost disks); `just dst 100000`
 soaks. Each deliberately broken variant (`Mutations` in cytra-logic) must be
 caught:
 
@@ -87,6 +90,7 @@ caught:
 | fleet ack when one follower holds the frame | `NoLostAck` |
 | recovery reads a follower without sealing it | `NoLostAck` |
 | a takeover drops owed recoveries | `NoLostAck` |
+| own.json names followers without their disks | `NoLostAck` |
 
 The compaction mutation (no proof before the snapshot, no re-read before
 pruning) is not caught, and cannot be: the implementation proves every
@@ -139,7 +143,8 @@ Conformance found four disagreements between the code and the fleet spec:
 `cargo test --workspace` also runs real wasm components on in-process
 fleets: single ownership under concurrent writes, failover after a crash,
 a fenced owner never acknowledging, idle eviction and restore, fleet
-durability through an owner's upload outage and its crash, epoch GC bounding
+durability through an owner's upload outage and its crash, a follower that
+returns with an empty disk, epoch GC bounding
 the bucket, paged restore serving before hydration, re-entrant calls on
 one node and across nodes, placement, shedding and rebalancing, plus the
 platform surface (KV, R2, D1, queues, workflows, WebSockets, streams,
@@ -151,9 +156,17 @@ static assets, cron, alarms).
   node's uploads fail (peer calls use cached addresses), but no node can
   renew its lease without the bucket, so after the lease TTL every node
   fences itself, as in celld.
-- Follower disks are assumed durable (frames and seal marks are fsynced);
-  recovery seals every follower that answers and takes the longest
-  fragment, which tolerates one follower losing its disk but not all.
+- Follower disks are assumed to keep what they fsynced, or to be lost whole.
+  A follower store has a random identity (`follower/disk.id` in the data
+  directory) that own.json records with the follower's name (`disks`), so a
+  node that comes back with an empty disk does not answer for the lost one.
+  Recovery needs one original disk per owed epoch. When none is left, the
+  frames the bucket lacks are gone, and the cell refuses to activate rather
+  than serve without them. It stays down until a follower returns with its
+  disk, or an operator accepts the loss by removing the epoch from `recs` in
+  the cell's own.json. Not detected: a disk restored from an older copy or
+  cloned to another machine (the identity comes with it), and followers
+  named by a version that did not record disks.
 - Reads by a deposed owner are bounded by its lease (plus a 1 s guard
   band at takeover), not by the protocol. The node enforces the bound with
   a timer that fences it at its lease expiry and by refusing a renewal that

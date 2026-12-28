@@ -4,7 +4,7 @@
 use crate::exec::{now, poll_once, yield_now, Rng, Task, NOW};
 use anyhow::{anyhow, bail, Result};
 use cytra_logic::env::{Chain, ChainView, Env, FrameAnswer, Opening};
-use cytra_logic::fleet::{FollowerCell, Fragment, Refusal};
+use cytra_logic::fleet::{same_disk, FollowerCell, Fragment, Peer, Refusal};
 use cytra_logic::gc::ListedEpoch;
 use cytra_logic::protocol::{self, fenced_at, Activated, Options, Stage};
 use cytra_logic::trace::{self, Action, Prefix, Spec, Step};
@@ -29,6 +29,9 @@ pub struct Config {
     pub crash: u64,
     pub restart: u64,
     pub pause: u64,
+    /// Per-mille chance that a crash also loses the node's disk: it comes
+    /// back under its name with an empty one.
+    pub disk_loss: u64,
     /// Per-mille chances per store request.
     pub fail: u64,
     pub lost: u64,
@@ -52,6 +55,7 @@ impl Default for Config {
             crash: 4,
             restart: 30,
             pause: 3,
+            disk_loss: 0,
             fail: 20,
             lost: 10,
             mutations: Mutations::default(),
@@ -77,6 +81,7 @@ pub struct Report {
     pub max_epoch: Epoch,
     pub max_txid: Txid,
     pub crashes: u64,
+    pub disks_lost: u64,
     pub acked: usize,
     pub fleet_acks: u64,
     pub takeovers: u64,
@@ -110,6 +115,8 @@ struct NodeState {
     lease_until: u64,
     paused_until: usize,
     follower: FollowerCell,
+    /// How many disks the node lost: the identity of the one it has.
+    disk: u64,
     /// The node's current activation, as the ghost checks see it.
     epoch: Epoch,
     log: Option<Vec<(Epoch, Txid)>>,
@@ -131,6 +138,7 @@ struct World {
     violation: Option<Violation>,
     step: usize,
     crashes: u64,
+    disks_lost: u64,
     fleet_acks: u64,
     takeovers: u64,
     trace_cp: Vec<String>,
@@ -241,6 +249,19 @@ impl World {
             out.push(*id);
         }
         Ok(out)
+    }
+
+    /// The node a request to `peer` reaches, if it is up and still has the
+    /// disk the request is meant for.
+    fn follower(&self, peer: &Peer) -> Result<usize> {
+        let f = self.node_named(&peer.node).ok_or_else(|| anyhow!("no node {}", peer.node))?;
+        if !self.nodes[f].up {
+            bail!("follower {} is down", peer.node);
+        }
+        if !same_disk(peer.disk.as_deref(), &self.nodes[f].disk.to_string()) {
+            bail!("follower {} lost its disk", peer.node);
+        }
+        Ok(f)
     }
 
     // -- traces ------------------------------------------------------------
@@ -628,25 +649,26 @@ impl Env for SimEnv {
         Ok(self.w.borrow().epoch_end(epoch))
     }
 
-    async fn live_nodes(&self) -> Result<Vec<String>> {
+    async fn live_nodes(&self) -> Result<Vec<Peer>> {
         self.request().await?;
-        Ok(self.w.borrow().nodes.iter().filter(|n| n.up).map(|n| n.name.clone()).collect())
+        let peer = |n: &NodeState| Peer {
+            node: n.name.clone(),
+            disk: Some(n.disk.to_string()),
+        };
+        Ok(self.w.borrow().nodes.iter().filter(|n| n.up).map(peer).collect())
     }
 
-    async fn send_frame(&self, follower: &str, epoch: Epoch, base: Txid, txid: Txid) -> Result<FrameAnswer> {
+    async fn send_frame(&self, follower: &Peer, epoch: Epoch, base: Txid, txid: Txid) -> Result<FrameAnswer> {
         self.request().await?;
         let mut w = self.w.borrow_mut();
-        let f = w.node_named(follower).ok_or_else(|| anyhow!("no node {follower}"))?;
-        if !w.nodes[f].up {
-            bail!("follower {follower} is down");
-        }
+        let f = w.follower(follower)?;
         let owner = cytra_logic::fleet::owner_of(&self.me.session);
         match w.nodes[f].follower.accept(epoch, owner, base, txid) {
             Ok(a) => {
                 if a.appended {
                     let s = Step::new(
                         Action::StreamFrame {
-                            follower: follower.to_string(),
+                            follower: follower.node.clone(),
                         },
                         &self.me.node,
                     );
@@ -663,13 +685,10 @@ impl Env for SimEnv {
         }
     }
 
-    async fn seal(&self, follower: &str, epoch: Epoch, seal: bool) -> Result<Option<Fragment>> {
+    async fn seal(&self, follower: &Peer, epoch: Epoch, seal: bool) -> Result<Option<Fragment>> {
         self.request().await?;
         let mut w = self.w.borrow_mut();
-        let f = w.node_named(follower).ok_or_else(|| anyhow!("no node {follower}"))?;
-        if !w.nodes[f].up {
-            bail!("follower {follower} is down");
-        }
+        let f = w.follower(follower)?;
         let cell = &mut w.nodes[f].follower;
         Ok(if seal { cell.seal(epoch) } else { cell.fragments.get(&epoch).copied() })
     }
@@ -789,7 +808,10 @@ async fn run_cell(w: &Rc<RefCell<World>>, i: usize, env: &SimEnv, mut cell: prot
                 }
             }
             77..=80 if cfg.followers > 0 => {
-                let exclude: Vec<String> = cell.ensemble.followers.clone();
+                // Another node, or (when disks get lost) maybe the same
+                // node with the disk it has now.
+                let keep = cfg.disk_loss > 0 && w.borrow_mut().rng.below(2) == 0;
+                let exclude: Vec<String> = if keep { vec![] } else { cell.ensemble.followers.clone() };
                 cell.reconfigure(env, &exclude, cfg.followers).await?;
             }
             81..=86 => {
@@ -826,6 +848,7 @@ pub fn run(seed: u64, cfg: &Config) -> Report {
                 lease_until: 0,
                 paused_until: 0,
                 follower: FollowerCell::default(),
+                disk: 0,
                 epoch: 0,
                 log: None,
                 pinned: vec![],
@@ -837,6 +860,7 @@ pub fn run(seed: u64, cfg: &Config) -> Report {
         violation: None,
         step: 0,
         crashes: 0,
+        disks_lost: 0,
         fleet_acks: 0,
         takeovers: 0,
         trace_cp: vec![],
@@ -875,6 +899,14 @@ pub fn run(seed: u64, cfg: &Config) -> Report {
             n.log = None;
             n.pinned.clear();
             n.phase = Phase::Idle;
+            let p = ww.cfg.disk_loss;
+            if p > 0 && ww.rng.chance(p) {
+                ww.disks_lost += 1;
+                let n = &mut ww.nodes[k];
+                n.follower = FollowerCell::default();
+                n.disk += 1;
+                ww.emit(Step::new(Action::LoseDisk, &name), false, true);
+            }
             continue;
         }
         if !up {
@@ -916,6 +948,7 @@ pub fn run(seed: u64, cfg: &Config) -> Report {
         max_epoch: ww.own.as_ref().map_or(0, |(o, _)| o.epoch),
         max_txid: ww.wlog.values().map(|l| l.len() as Txid).max().unwrap_or(0),
         crashes: ww.crashes,
+        disks_lost: ww.disks_lost,
         acked: ww.acked.len(),
         fleet_acks: ww.fleet_acks,
         takeovers: ww.takeovers,

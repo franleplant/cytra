@@ -44,6 +44,16 @@ fn fleet_durability_is_safe() {
     safe(Config { followers: 2, ..Config::default() }, seeds(1000));
 }
 
+/// Nodes that come back with an empty disk under their old name. A cell
+/// whose followers all lost their disks stays down; none may come up
+/// without an acknowledged write.
+#[test]
+fn losing_follower_disks_never_loses_a_write_silently() {
+    let lossy = |followers| Config { followers, disk_loss: 300, ..Config::default() };
+    safe(lossy(1), seeds(1000));
+    safe(lossy(2), seeds(1000));
+}
+
 fn caught(name: &str, cfg: Config, invariant: &str) {
     for seed in 0..20_000 {
         if let Some(v) = run(seed, &cfg).violation {
@@ -80,6 +90,10 @@ fn every_mutation_is_caught() {
     caught("ack-one-follower", with(&fleet, |m| m.ack_one_follower = true), "NoLostAck");
     caught("recover-without-seal", with(&fleet, |m| m.recover_without_seal = true), "NoLostAck");
     caught("drop-owed", with(&fleet, |m| m.drop_owed = true), "NoLostAck");
+    for followers in [1, 2] {
+        let lossy = Config { followers, disk_loss: 300, ..fleet.clone() };
+        caught("forget-disks", with(&lossy, |m| m.forget_disks = true), "NoLostAck");
+    }
 }
 
 #[test]
