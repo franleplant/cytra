@@ -11,13 +11,15 @@
 //! - owed recoveries stay in own.json until uploaded (`BreakRecGate`,
 //!   see [`crate::ownership::owed_after`]);
 //! - followers change only after every frame is proven in the bucket
-//!   (`BreakReconfTier`, see [`may_reconfigure`]).
+//!   (`BreakReconfTier`, see [`may_reconfigure`]);
+//! - only the disk that was named counts: a follower that lost its disk is
+//!   another follower, whatever its name (`BreakDiskId`, see [`Peer`]).
 //!
 //! The follower side is [`FollowerCell`], the per-cell state a follower node
 //! persists. Frames are opaque here (LTX files in the node).
 
 use crate::placement::rendezvous;
-use crate::{Epoch, Mutations, Txid};
+use crate::{Disks, Epoch, Mutations, Txid};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -31,6 +33,38 @@ pub struct FollowerCell {
     /// Who wrote each epoch's fragment.
     #[serde(default)]
     pub owners: BTreeMap<Epoch, Owner>,
+}
+
+/// A node as a follower: its name, and the identity of the disk that holds
+/// its frames and seal marks (random, created with the follower store, gone
+/// with it).
+///
+/// Names outlive disks. A node restarted under its name with an empty disk
+/// has neither the frames it acknowledged nor its seal marks, and nothing in
+/// its answers says so: "no fragment" is also what a follower that was never
+/// sent a frame answers. So own.json names the disk too, every request
+/// carries it, and a follower with another disk refuses.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Peer {
+    pub node: String,
+    /// `None` for a follower named by a version without disk identities:
+    /// any disk answers for it, as before.
+    pub disk: Option<String>,
+}
+
+impl Peer {
+    pub fn named(node: &str, disks: &Disks) -> Self {
+        Peer {
+            node: node.to_string(),
+            disk: disks.get(node).cloned(),
+        }
+    }
+}
+
+/// Whether a follower whose disk is `actual` may answer a request meant for
+/// the disk `named`.
+pub fn same_disk(named: Option<&str>, actual: &str) -> bool {
+    named.is_none_or(|d| d == actual)
 }
 
 /// Frames `(base, end]` of one epoch.
@@ -171,9 +205,9 @@ pub fn may_reconfigure(captured: Txid, proven_in_bucket: Txid) -> bool {
 
 /// Pick up to `k` followers for a cell among live nodes, excluding `me`, by
 /// rendezvous hashing on the cell key (stable as nodes come and go).
-pub fn choose_followers(cell: &str, me: &str, live: &[String], k: usize) -> Vec<String> {
-    let mut cand: Vec<&String> = live.iter().filter(|n| n.as_str() != me).collect();
-    cand.sort_by_key(|n| std::cmp::Reverse(rendezvous(cell, n)));
+pub fn choose_followers(cell: &str, me: &str, live: &[Peer], k: usize) -> Vec<Peer> {
+    let mut cand: Vec<&Peer> = live.iter().filter(|p| p.node != me).collect();
+    cand.sort_by_key(|p| std::cmp::Reverse(rendezvous(cell, &p.node)));
     cand.into_iter().take(k).cloned().collect()
 }
 

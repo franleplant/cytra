@@ -17,7 +17,7 @@ use celld_ltx::replica::SNAPSHOT_LEVEL;
 use celld_ltx::{Db, FileInfo, ObjectStoreClient, ObjectStoreConfig, ReplicaClient, TXID};
 use object_store::ObjectStore;
 use cytra_logic::env::{Chain, ChainView, Env, FrameAnswer, Opening};
-use cytra_logic::fleet::Fragment;
+use cytra_logic::fleet::{Fragment, Peer};
 use cytra_logic::gc::ListedEpoch;
 use cytra_logic::trace::Step;
 use cytra_logic::{Cas, Epoch, Me, Own, Txid};
@@ -542,26 +542,27 @@ impl Env for HostEnv {
         Ok(t - 1)
     }
 
-    async fn live_nodes(&self) -> Result<Vec<String>> {
+    async fn live_nodes(&self) -> Result<Vec<Peer>> {
         let mut out = Vec::new();
         for (k, _) in self.node.bucket.list("nodes/").await? {
             // The clock before the read, as in `owner_live`.
             let asked = now_ms();
             if let Some((l, _)) = self.node.bucket.get_json::<NodeLease>(&k).await? {
                 if l.expires_ms > asked {
-                    out.push(l.node);
+                    out.push(Peer { node: l.node, disk: l.disk });
                 }
             }
         }
         Ok(out)
     }
 
-    async fn send_frame(&self, follower: &str, epoch: Epoch, base: Txid, txid: Txid) -> Result<FrameAnswer> {
-        let addr = self.peer_addr(follower).await?;
+    async fn send_frame(&self, follower: &Peer, epoch: Epoch, base: Txid, txid: Txid) -> Result<FrameAnswer> {
+        let addr = self.peer_addr(&follower.node).await?;
         let req = FrameReq {
             cell: self.scope.key(),
             owner: self.me.node.clone(),
             owner_session: self.me.session.clone(),
+            disk: follower.disk.clone(),
             epoch,
             base,
             txid,
@@ -575,12 +576,13 @@ impl Env for HostEnv {
         })
     }
 
-    async fn seal(&self, follower: &str, epoch: Epoch, seal: bool) -> Result<Option<Fragment>> {
-        let addr = self.peer_addr(follower).await?;
+    async fn seal(&self, follower: &Peer, epoch: Epoch, seal: bool) -> Result<Option<Fragment>> {
+        let addr = self.peer_addr(&follower.node).await?;
         let req = SealReq {
             cell: self.scope.key(),
             epoch,
             seal,
+            disk: follower.disk.clone(),
         };
         self.node.peer_call(&addr, "/peer/seal", &req).await
     }

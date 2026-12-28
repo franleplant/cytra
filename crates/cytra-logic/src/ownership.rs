@@ -4,6 +4,7 @@
 //! Spec: `Acquire` and `Settle` in specs/CellPersistence.tla and
 //! specs/FleetDurability.tla.
 
+use crate::fleet::Peer;
 use crate::{Epoch, Me, Mutations, Own, Owed};
 
 /// What a node does with the ownership record it just read.
@@ -41,8 +42,7 @@ pub fn acquire(current: Option<&Own>, me: &Me, owner_live: bool, any_data: bool,
                 node: me.node.clone(),
                 session: me.session.clone(),
                 epoch: 1,
-                fol: vec![],
-                recs: vec![],
+                ..Default::default()
             })
         };
     };
@@ -54,8 +54,8 @@ pub fn acquire(current: Option<&Own>, me: &Me, owner_live: bool, any_data: bool,
         node: me.node.clone(),
         session: me.session.clone(),
         epoch: cur.epoch + 1,
-        fol: vec![],
         recs: owed_after(cur, m),
+        ..Default::default()
     })
 }
 
@@ -64,6 +64,7 @@ pub fn owed_after(cur: &Own, m: Mutations) -> Vec<Owed> {
     let prev = (!cur.fol.is_empty()).then(|| Owed {
         epoch: cur.epoch,
         fol: cur.fol.clone(),
+        disks: cur.disks.clone(),
     });
     let mut recs: Vec<Owed> = if m.drop_owed { vec![] } else { cur.recs.clone() };
     recs.extend(prev);
@@ -74,11 +75,20 @@ pub fn owed_after(cur: &Own, m: Mutations) -> Vec<Owed> {
 
 /// After every owed recovery is in the bucket: clear `recs` and name this
 /// epoch's followers. Written by CAS on the record this node acquired.
-pub fn settle(acquired: &Own, followers: Vec<String>) -> Own {
+pub fn settle(acquired: &Own, followers: &[Peer], m: Mutations) -> Own {
     Own {
-        fol: followers,
         recs: vec![],
-        ..acquired.clone()
+        ..with_followers(acquired, followers, m)
+    }
+}
+
+/// `own` naming these followers, each with its disk.
+pub fn with_followers(own: &Own, followers: &[Peer], m: Mutations) -> Own {
+    let disk = |p: &Peer| Some((p.node.clone(), p.disk.clone()?));
+    Own {
+        fol: followers.iter().map(|p| p.node.clone()).collect(),
+        disks: if m.forget_disks { Default::default() } else { followers.iter().filter_map(disk).collect() },
+        ..own.clone()
     }
 }
 
@@ -90,8 +100,7 @@ pub fn released(acquired: &Own) -> Own {
         node: String::new(),
         session: String::new(),
         epoch: acquired.epoch,
-        fol: vec![],
-        recs: vec![],
+        ..Default::default()
     }
 }
 
@@ -111,6 +120,23 @@ mod tests {
         }
     }
 
+    fn disk(n: &str) -> crate::Disks {
+        [(n.to_string(), format!("{n}-disk"))].into()
+    }
+
+    fn owed(epoch: Epoch, n: &str) -> Owed {
+        Owed { epoch, fol: vec![n.into()], disks: disk(n) }
+    }
+
+    #[test]
+    fn followers_are_named_with_their_disks() {
+        let peers = [Peer { node: "b".into(), disk: Some("b1".into()) }, Peer { node: "c".into(), disk: None }];
+        let own = settle(&Own { epoch: 3, recs: vec![owed(2, "a")], ..Default::default() }, &peers, Mutations::default());
+        assert!(own.recs.is_empty());
+        assert_eq!(own.fol, ["b", "c"]);
+        assert_eq!([own.follower("b"), own.follower("c")], peers);
+    }
+
     #[test]
     fn create_refuses_lost_record() {
         assert_eq!(acquire(None, &me("a"), false, true, Mutations::default()), Acquire::RecordLost);
@@ -124,16 +150,15 @@ mod tests {
             session: "b-s".into(),
             epoch: 4,
             fol: vec!["c".into()],
-            recs: vec![Owed { epoch: 2, fol: vec!["a".into()] }],
+            disks: disk("c"),
+            recs: vec![owed(2, "a")],
         };
         assert_eq!(acquire(Some(&cur), &me("a"), true, true, Mutations::default()), Acquire::Remote);
         let Acquire::Swap(new) = acquire(Some(&cur), &me("a"), false, true, Mutations::default()) else { panic!() };
         assert_eq!(new.epoch, 5);
         assert!(new.fol.is_empty());
-        assert_eq!(
-            new.recs,
-            vec![Owed { epoch: 2, fol: vec!["a".into()] }, Owed { epoch: 4, fol: vec!["c".into()] }]
-        );
+        assert!(new.disks.is_empty());
+        assert_eq!(new.recs, vec![owed(2, "a"), owed(4, "c")], "each owed epoch keeps the disks it was named with");
     }
 
     #[test]
@@ -155,5 +180,9 @@ mod tests {
         let o: Own = serde_json::from_str(r#"{"node":"a","session":"s","epoch":3}"#).unwrap();
         assert_eq!(o.epoch, 3);
         assert!(o.fol.is_empty() && o.recs.is_empty());
+        // Written before followers had disk identities.
+        let o: Own = serde_json::from_str(r#"{"node":"a","epoch":3,"fol":["b"],"recs":[{"epoch":2,"fol":["c"]}]}"#).unwrap();
+        assert_eq!(o.follower("b").disk, None);
+        assert!(o.recs[0].disks.is_empty());
     }
 }

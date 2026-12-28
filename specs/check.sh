@@ -58,10 +58,13 @@ CellPersistence CellPersistence_BreakNoMarkerGCOwnTop sim:300000:40     pass
 FleetDurability FleetDurability_small                 exhaustive        pass
 FleetDurability FleetDurability                       sim:300000:50     pass
 FleetDurability FleetDurability_two                   sim:300000:60     pass
+FleetDurability FleetDurability_disk_small            exhaustive        pass
+FleetDurability FleetDurability_disk                  sim:300000:60     pass
 FleetDurability FleetDurability_BreakAckOne           sim:1000000:60    NoLostAck
 FleetDurability FleetDurability_BreakNoSeal           sim:1000000:60    NoLostAck
 FleetDurability FleetDurability_BreakRecGate          sim:1000000:60    NoLostAck
 FleetDurability FleetDurability_BreakReconfTier       sim:1000000:60    NoLostAck
 FleetDurability FleetDurability_BreakSealCheck        sim:1000000:60    NoLostAck
+FleetDurability FleetDurability_BreakDiskId           sim:1000000:60    NoLostAck
 TABLE
 exit $fail

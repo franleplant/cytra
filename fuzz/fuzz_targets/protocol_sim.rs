@@ -19,6 +19,7 @@ struct Input {
     pause: u8,
     fail: u8,
     lost: u8,
+    disk_loss: u16,
 }
 
 fuzz_target!(|i: Input| {
@@ -34,6 +35,7 @@ fuzz_target!(|i: Input| {
         pause: i.pause as u64 % 40,
         fail: i.fail as u64 % 200,
         lost: i.lost as u64 % 100,
+        disk_loss: i.disk_loss as u64 % 1_000,
         ..Config::default()
     };
     let r = run(i.seed, &cfg);

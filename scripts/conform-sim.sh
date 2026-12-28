@@ -38,5 +38,7 @@ check persistence      CellPersistence cp
 check persistence-paged CellPersistence cp --paged
 check fleet-1          FleetDurability fd --followers 1 --no-compaction --no-gc
 check fleet-2          FleetDurability fd --followers 2 --no-compaction --no-gc
+check fleet-1-disks    FleetDurability fd --followers 1 --no-compaction --no-gc --disk-loss 300
+check fleet-2-disks    FleetDurability fd --followers 2 --no-compaction --no-gc --disk-loss 300
 echo "traces in $OUT"
 exit $fail

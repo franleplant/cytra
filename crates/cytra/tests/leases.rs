@@ -585,6 +585,7 @@ async fn a_lease_renewed_during_a_slow_read_still_counts() {
         resident_cells: 1,
         capacity: 0,
         starting: false,
+        disk: None,
     };
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     // No tick: its peer refresh would read the ghost's lease too, and take the hold.

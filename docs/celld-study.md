@@ -134,7 +134,7 @@ R2, AWS S3, or any store that passes the self-test.
 
 | celld | cytra |
 | --- | --- |
-| fleet durability: follower ensemble, write-all, seal marks, recovery gate | per-cell followers named in own.json (`fol`), owed recoveries (`recs`), `FollowerCell` seal marks fsynced on the follower, fleet proof raced with the bucket proof (`cytra_logic::fleet`, `crates/cytra/src/follower.rs`) |
+| fleet durability: follower ensemble, write-all, seal marks, recovery gate | per-cell followers named in own.json (`fol`, and `disks` for the identity of each one's disk), owed recoveries (`recs`), `FollowerCell` seal marks fsynced on the follower, fleet proof raced with the bucket proof (`cytra_logic::fleet`, `crates/cytra/src/follower.rs`) |
 | epoch chains, continuation markers, paged restore | celld-ltx's `EpochChain`, `seed_continuation` and paged VFS; pages fault in through a dedicated client, hydration in the background (`replica.rs`) |
 | epoch GC (`logic/epoch_gc.rs`) | adapted as `cytra_logic::gc`, run after compaction |
 | input and output gates | outbound calls are output points; re-entrant calls run inside the waiting event (`cytra_logic::reentry`) |
